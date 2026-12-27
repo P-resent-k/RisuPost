@@ -1,0 +1,1 @@
+export{r as importBin}from"./legacy-QIutx8-O.js";
