@@ -1,0 +1,1 @@
+var e=null;function t(t){e=t}function n(t){try{return e?.(t)!==!1}catch{return!0}}export{t as n,n as t};

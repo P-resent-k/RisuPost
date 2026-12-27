@@ -1,1 +1,0 @@
-var e=null;function t(t){e=t}function n(t){if(e)try{e(t)}catch{}}export{t as n,n as t};
