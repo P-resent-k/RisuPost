@@ -49,7 +49,7 @@
 
     // svelte-ignore non_reactive_update
     let lastParsed = ''
-    let cameFromRawStreaming = false
+    let cameFromRawStreaming = $state(false)
     let lastCharArg:string|simpleCharacterArgument = null
     let lastChatId = -10
     let lastWasStreaming = false
@@ -76,8 +76,15 @@
         return typeof result === 'string' && result.trim().length > 0
     }
 
+    const isSameCharArg = (a: string | simpleCharacterArgument | null, b: string | simpleCharacterArgument | null) => {
+        if (a === b) return true
+        if (!a || !b || typeof a === 'string' || typeof b === 'string') return false
+        if (a.chaId !== b.chaId) return false
+        return isEqual(a, b)
+    }
+
     const isSameTranslationTarget = (a: TranslationRequest | null, b: TranslationRequest | null) => {
-        return !!a && !!b && a.data === b.data && a.chatID === b.chatID && isEqual(a.charArg, b.charArg)
+        return !!a && !!b && a.data === b.data && a.chatID === b.chatID && isSameCharArg(a.charArg, b.charArg)
     }
 
     const shouldQueueTranslation = (request: TranslationRequest, existing: TranslationRequest | null) => {
@@ -245,7 +252,7 @@
         let lastParsedQueue = ''
         let mode = 'notrim' as const
         try {
-            if((!isEqual(lastCharArg, charArg)) || (chatID !== lastChatId) || (lastWasStreaming && !streamingNow)){
+            if((!isSameCharArg(lastCharArg, charArg)) || (chatID !== lastChatId) || (lastWasStreaming && !streamingNow)){
                 lastParsedQueue = ''
                 lastCharArg = charArg
                 lastChatId = chatID
@@ -271,13 +278,12 @@
 
                     const lastTranslated = translated
 
-                    setTimeout(() => {
-                            translated = translateText
-                    }, 10)
-
-                    // State change of `translated` triggers markParsing again,
-                    // causing redundant translation attempts
+                    // Only schedule state update when translation mode actually flips;
+                    // avoids a per-message timer on every chat open when unchanged.
                     if (lastTranslated !== translateText) {
+                        setTimeout(() => {
+                            translated = translateText
+                        }, 10)
                         lastParsedQueue = lastParsed
                         return lastParsed;
                     }
@@ -337,7 +343,6 @@
             //since trimMarkdown is fast, we don't need to cache it
             if(hasRenderableResult(lastParsedQueue) && lastParsedQueue !== translationLoadingHTML){
                 lastParsed = lastParsedQueue
-                cameFromRawStreaming = false
             }
             lastRenderedRevision = requestedRevision
         }
@@ -448,12 +453,25 @@
         if(shouldRenderRawStreaming){
             return
         }
-        markParsingResult
-        markParsingResult.then(async () => {
+        let active = true
+        const current = markParsingResult
+        current.then(async (md) => {
+            if (!active) return
+            // Only this render may retire the raw stream. An earlier async
+            // parse can finish after the next stream has already started.
+            if (hasRenderableResult(md) && md !== translationLoadingHTML) cameFromRawStreaming = false
+            const hasHtml = typeof md === 'string' && md.length > 0
+            const needsImgCheck = hasHtml && !!DBState.db.newImageHandlingBeta && /<img\b/i.test(md)
+            const needsInlayResolve = hasHtml && /data-inlay-/i.test(md)
+            if (!needsImgCheck && !needsInlayResolve) return
             await tick() // Wait for Svelte to re-render the {:then} block into DOM
-            await checkImg()
-            if (bodyRoot) resolveInlayPlaceholders(bodyRoot)
+            if (!active) return
+            if (needsImgCheck) await checkImg()
+            if (active && needsInlayResolve && bodyRoot) resolveInlayPlaceholders(bodyRoot)
         })
+        return () => {
+            active = false
+        }
     })
 </script>
 

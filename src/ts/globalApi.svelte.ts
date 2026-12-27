@@ -405,8 +405,8 @@ export function replaceDbResources(db: Database, replacer: { [key: string]: stri
  * Checks and updates the character order in the database.
  * Ensures that all characters are properly ordered and removes any invalid entries.
  */
-export function checkCharOrder() {
-    let db = getDatabase()
+export function checkCharOrder(targetDb?: Database) {
+    let db = targetDb ?? getDatabase()
     db.characterOrder = db.characterOrder ?? []
     const ordered = new Set<string>()
     for (let i = 0; i < db.characterOrder.length; i++) {

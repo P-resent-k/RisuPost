@@ -50,6 +50,10 @@ impl Screens {
         moved
     }
 
+    pub(super) fn is_editing(&self, id: &str, serial: f64) -> bool {
+        self.reports.get(id).is_some_and(|(kind, _, n)| kind == "other" && *n == serial)
+    }
+
     pub(super) fn resting(&self) -> bool {
         !self.opening() && self.clean_background && self.reports.values().any(|(k, _, _)| k == "rest")
     }
@@ -137,6 +141,9 @@ impl Sync {
             v.presence.report(id.to_owned(), "rest", now_ms(), serial, true)
         };
         if moved {
+            if self.availability() == ("ready", true) {
+                self.shorten_quiet_backoff();
+            }
             self.notify_peers();
             self.notify_ui();
             self.pass_wake.notify_one();
@@ -144,6 +151,7 @@ impl Sync {
     }
 
     pub(super) fn availability(&self) -> (&'static str, bool) {
+        if self.state.session_lock.screen_loading() { return ("busy", false); }
         let ttl = env_num(&self.state, "POCKETRISU_SYNC_PRESENCE_TTL_MS").filter(|n| *n > 0.0).unwrap_or(DEFAULT_PRESENCE_TTL_MS);
         self.vol.lock_or_recover().presence.state(now_ms(), ttl)
     }
@@ -153,6 +161,7 @@ impl Sync {
     }
 
     pub(super) fn source_only(&self) -> bool {
+        if self.state.session_lock.screen_loading() { return false; }
         let ttl = env_num(&self.state, "POCKETRISU_SYNC_PRESENCE_TTL_MS").filter(|n| *n > 0.0).unwrap_or(DEFAULT_PRESENCE_TTL_MS);
         let mut vol = self.vol.lock_or_recover();
         vol.presence.state(now_ms(), ttl);
@@ -212,7 +221,6 @@ impl Sync {
             #[derive(Clone, Copy)]
             enum Mode { Probe, Watch, Poll(Instant) }
             let mut mode = Mode::Probe;
-            let mut established = false;
             loop {
                 let start = Instant::now();
                 let was_probe = matches!(mode, Mode::Probe);
@@ -225,9 +233,18 @@ impl Sync {
                     Mode::Poll(_) => match other.revision().await {
                         Ok(n) => Some(n),
                         Err(e) => {
-                            if established && e.offline {
-                                if let Some(s) = weak.upgrade() {
-                                    s.retry_link(&pid, other.clone(), Some(tokio::task::id()));
+                            if let Some(s) = weak.upgrade() {
+                                if e.offline {
+                                    // A standalone long-poll/revision timeout during an
+                                    // active transfer must not mark the peer offline or
+                                    // spawn a competing recovery task.
+                                    if s.has_active_transfer(&pid)
+                                        || !s.retry_link(&pid, other.clone(), Some(tokio::task::id()))
+                                    {
+                                        drop(s);
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        continue;
+                                    }
                                 }
                             }
                             break;
@@ -235,7 +252,6 @@ impl Sync {
                     },
                 };
                 if let Some(next) = update {
-                    established = true;
                     if next != last {
                         last = next;
                         let Some(s) = weak.upgrade() else { return };
@@ -253,7 +269,13 @@ impl Sync {
                     mode = Mode::Poll(Instant::now() + Duration::from_secs(60));
                 }
                 let Some(s) = weak.upgrade() else { return };
-                if s.updating() || s.is_offline_halted() { break; }
+                if s.updating()
+                    || s.locked()
+                    || s.is_offline_halted()
+                    || s.state.stopping.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
                 let key = pid.clone();
                 let current = s.blocking(move |s| s.get_peers().get(&key).clone()).await;
                 if current.get("token").as_str() != Some(&other.token) || current.get("url").as_str() != Some(&other.url) { break; }
@@ -261,8 +283,14 @@ impl Sync {
                 // lease. A wake after each save need not repeat /hello.
                 if !was_probe && !other.url.starts_with("https://") && !s.warm_path(&pid, &other.url) {
                     if let Err(e) = other.identify(&pid).await {
-                        if established && e.offline && e.code.as_deref() != Some("OTHER_DEVICE") {
-                            s.retry_link(&pid, other.clone(), Some(tokio::task::id()));
+                        if e.offline {
+                            if s.has_active_transfer(&pid)
+                                || !s.retry_link(&pid, other.clone(), Some(tokio::task::id()))
+                            {
+                                drop(s);
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                continue;
+                            }
                         }
                         break;
                     }
@@ -273,7 +301,9 @@ impl Sync {
                 let mut v = s.vol.lock_or_recover();
                 if v.watching.get(&pid).is_some_and(|(_, _, t)| t.id() == tokio::task::id()) {
                     v.watching.remove(&pid);
-                    v.verified.remove(&pid);
+                    if !v.has_active_transfer(&pid) {
+                        v.verified.remove(&pid);
+                    }
                     s.standby_wake.notify_one();
                 }
             }

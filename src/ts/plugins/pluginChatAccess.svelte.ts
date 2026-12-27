@@ -1,11 +1,13 @@
 // App side of pluginChatHydration.ts: where plugin copies get their chats
 // filled, and where plugin write-backs land in DBState and the save tracker.
 import { get } from "svelte/store"
+import { v4 as uuidv4 } from "uuid"
 import { safeSubscriber } from 'src/ts/safeSubscriber'
 import isEqual from "lodash/isEqual"
 import { isMobile } from "../platform"
 import { DBState, selectedCharID } from "../stores.svelte"
 import { normalizeChat, type Chat } from "../storage/database.svelte"
+import { notePluginCharacterAccess } from "../storage/bootCharacterIds"
 import { fetchChatFromServer, saveChatToServer } from "../storage/chatStorage"
 import { requestImmediateSave, trackCharacterForSave, trackChatForSave } from "../globalApi.svelte"
 import { chatGenKey, generationStates, isChatGenerating, isInAwaitedPluginHook, isReplyStreaming } from "../process/generationState"
@@ -132,6 +134,7 @@ export function mergePluginCharacterChats(incoming: any, stored: any): ChatMerge
 
 /** After a character write-back is in DBState: queue what the save effect will not see. */
 export function trackPluginCharacterWrite(chaId: string, entries: ChatMergeEntry[]) {
+    notePluginCharacterAccess()
     if (!chaId) return
     const index = charIndexOf(chaId)
     trackMergedWrites(chaId, entries, { trackCharacter: index !== -1 && index !== get(selectedCharID) })
@@ -153,6 +156,9 @@ export function applyPluginCharacterWrite(index: number, incoming: any) {
  */
 export function mergePluginCharactersArray(incoming: any[]): () => void {
     if (!Array.isArray(incoming)) return () => {}
+    // Unmatched characters have no pending writes below, but may still
+    // need IDs before the initial save tracker is installed.
+    notePluginCharacterAccess()
     const storedById = new Map<string, any>()
     for (const character of DBState.db.characters ?? []) {
         if (character?.chaId && !storedById.has(character.chaId)) storedById.set(character.chaId, character)
@@ -252,6 +258,7 @@ function applyHeldChatWrite(chaId: string, chatId: string, incoming: PluginChat,
     }
     const { chat, outcome } = mergePluginChat(merged, stored, { ...mergeContext(chaId), isGenerating: () => false })
     if (outcome === 'changed' || outcome === 'new') {
+        notePluginCharacterAccess()
         char.chats[chatIndex] = normalizeChat(chat as Partial<Chat>)
     }
     trackMergedWrites(chaId, [{ chatId, outcome, incoming: merged }], { trackCharacter: charIndex !== get(selectedCharID) })
@@ -272,6 +279,12 @@ export async function applyPluginChatWrite(charIndex: number, chatIndex: number,
     // bodies by id.
     if (!chat.id && slot.id) chat.id = slot.id
     const chaId = char.chaId
+    // A plugin may copy an entire room to another slot. Never POST the
+    // copy under its source's ID while startup validation is still pending.
+    if (chat.id && chat.id !== slot.id && !isPlaceholderChat(chat)
+        && char.chats.some((other, index) => index !== chatIndex && other?.id === chat.id)) {
+        chat = { ...chat, id: slot.id || uuidv4() }
+    }
     const sameChat = chat.id === slot.id
     if (isPlaceholderChat(chat)) {
         // Only stub fields (name, folder, …) can be applied from a
@@ -295,6 +308,7 @@ export async function applyPluginChatWrite(charIndex: number, chatIndex: number,
         trackMergedWrites(chaId, [], { trackCharacter: charIndex !== get(selectedCharID) })
         return
     }
+    notePluginCharacterAccess()
     char.chats[chatIndex] = normalizeChat(out as Partial<Chat>)
     const saved = char.chats[chatIndex]
     if (!sameChat && slot.id) pluginChatHydrator.invalidate(chaId, slot.id)

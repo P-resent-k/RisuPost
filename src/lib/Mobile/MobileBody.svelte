@@ -1,8 +1,8 @@
 <script lang="ts">
-    import { MobileGUIStack, MobileSearch, MobileSideBar, selectedCharID } from "src/ts/stores.svelte";
-    import Settings from "../Setting/Settings.svelte";
+    import { MobileGUIStack, MobileSearch, MobileSideBar, selectedCharID, SettingsMenuIndex } from "src/ts/stores.svelte";
+    import LazyPanel from '../UI/LazyPanel.svelte'
+    import { panels } from '../UI/lazyPanel'
     import MainMenu from "../UI/MainMenu.svelte";
-    import CharacterManager from "../CharacterManager/CharacterManager.svelte";
     import ChatScreen from "../ChatScreens/ChatScreen.svelte";
     import CharConfig from "../SideBars/CharConfig.svelte";
     import { WrenchIcon } from "@lucide/svelte";
@@ -52,8 +52,10 @@
     {:else if $MobileGUIStack === 0}
         <MainMenu />
     {:else if $MobileGUIStack === 1}
-        <CharacterManager inline externalSearch={$MobileSearch} />
+        <LazyPanel source={panels.characters} inline inputs={{ inline: true, externalSearch: $MobileSearch }}
+            close={() => { $MobileGUIStack = 0 }} />
     {:else if $MobileGUIStack === 2}
-        <Settings />
+        <LazyPanel source={panels.settings} inline resetKey={$SettingsMenuIndex}
+            close={() => { $MobileGUIStack = 0; $SettingsMenuIndex = -1 }} />
     {/if}
 </div>

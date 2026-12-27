@@ -75,6 +75,102 @@ describe('chat delta sync — loading', () => {
         const broken: ChatCopyStore = { get: async () => { throw new Error('quota') }, put: async () => { throw new Error('quota') } }
         expect(await createChatDeltaSync(server.transport, broken).fetchChat('char', 0, 'chat')).toEqual(server.stored)
     })
+
+    test('a corrupted cached message is never merged or saved even if the server accepts its stored fingerprints', async () => {
+        const server = fakeServer(chatOf(60))
+        const chat = structuredClone(server.stored)
+        const fingerprints = messageFingerprints(chat.message)
+        chat.message[17].data = 'corrupted cached body'
+        server.stored.message.push(msg(60))
+        const copies = { ...memoryCopies(), getEntry: async () => ({ chat, fingerprints }) }
+        const sync = createChatDeltaSync(server.transport, copies)
+        const fetched = await sync.fetchChat('char', 0, 'chat')
+        expect(fetched).toEqual(server.stored)
+        expect(vi.mocked(server.transport.fetchChatContentDelta).mock.calls.map(args => args[3]?.count ?? null)).toEqual([60, null])
+        expect(copies.map.get('char|chat')).toEqual(server.stored)
+        fetched!.message.push(msg(61))
+        await sync.saveChat('char', 0, 'chat', fetched!)
+        expect(server.stored.message[17]).toEqual(msg(17))
+        expect(server.stored.message).toHaveLength(62)
+    })
+
+    test('a malformed fingerprint in the middle of an entry is discarded and repaired', async () => {
+        const server = fakeServer(chatOf(60))
+        const chat = structuredClone(server.stored)
+        const fingerprints = messageFingerprints(chat.message)
+        fingerprints[15] = { toString: 0 } as any
+        const copies = { ...memoryCopies(), getEntry: async () => ({ chat, fingerprints }), put: vi.fn(async () => {}) }
+        expect(await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')).toEqual(server.stored)
+        expect(copies.put).toHaveBeenCalledWith('char|chat', server.stored, messageFingerprints(server.stored.message))
+    })
+
+    test('a wrongly sized delta is never treated as a complete chat', async () => {
+        const server = fakeServer(chatOf(60))
+        const copies = memoryCopies()
+        copies.map.set('char|chat', structuredClone(server.stored))
+        const sync = createChatDeltaSync(server.transport, copies)
+        const fetch = vi.mocked(server.transport.fetchChatContentDelta)
+        const partial = { chat: chatOf(1), deltaBase: 59 }
+        fetch.mockResolvedValueOnce(partial)
+        expect(await sync.fetchChat('char', 0, 'chat')).toEqual(server.stored)
+        expect(fetch.mock.calls[1][3]).toBeNull()
+        fetch.mockResolvedValueOnce(partial).mockResolvedValueOnce(partial)
+        await expect(sync.fetchChat('char', 0, 'chat')).rejects.toThrow(/delta/i)
+        expect(fetch).toHaveBeenCalledTimes(4)
+        expect(copies.map.get('char|chat')).toEqual(server.stored)
+    })
+
+    test('a stalled copy store cannot hold up chat hydration or accumulate pending writes', async () => {
+        vi.useFakeTimers()
+        try {
+            const server = fakeServer(chatOf(60))
+            const stalled = { get: () => new Promise<null>(() => {}), put: vi.fn(async () => {}) }
+            const pending = createChatDeltaSync(server.transport, stalled).fetchChat('char', 0, 'chat')
+            await vi.advanceTimersByTimeAsync(1_000)
+            expect(server.transport.fetchChatContentDelta).toHaveBeenCalledTimes(1)
+            expect(await pending).toEqual(server.stored)
+            expect(stalled.put).not.toHaveBeenCalled()
+        } finally { vi.useRealTimers() }
+    })
+
+    test('getEntry reuses stored fingerprints, upgrades legacy copies once, and skips redundant writes when unchanged', async () => {
+        const server = fakeServer(chatOf(60))
+        const entries = new Map<string, { chat: any, fingerprints?: string[] }>()
+        let puts = 0
+        const copies: ChatCopyStore = {
+            syncSnapshotPut: true,
+            get: async (k) => entries.get(k)?.chat ? structuredClone(entries.get(k)!.chat) : null,
+            getEntry: async (k) => {
+                const e = entries.get(k)
+                return e ? { chat: structuredClone(e.chat), fingerprints: e.fingerprints?.slice() } : null
+            },
+            put: async (k, chat, fingerprints) => {
+                puts++
+                entries.set(k, { chat: structuredClone(chat), fingerprints: fingerprints?.slice() })
+            },
+        }
+        // Seed a legacy entry without fingerprints: first load upgrades it with fingerprints.
+        entries.set('char|chat', { chat: structuredClone(server.stored) })
+        const first = await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')
+        await settle()
+        expect(first).toEqual(server.stored)
+        expect(puts).toBe(1)
+        expect(entries.get('char|chat')?.fingerprints).toEqual(messageFingerprints(server.stored.message))
+
+        // Second load with unchanged server: reuses stored fingerprints and skips rewriting IDB.
+        const second = await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')
+        await settle()
+        expect(second).toEqual(server.stored)
+        expect(puts).toBe(1)
+
+        // Third load after new messages arrive: sends delta base from cached fingerprints and updates entry.
+        server.stored = { ...server.stored, message: [...server.stored.message, msg(60)] }
+        const third = await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')
+        await settle()
+        expect(third).toEqual(server.stored)
+        expect(puts).toBe(2)
+        expect(entries.get('char|chat')?.fingerprints).toEqual(messageFingerprints(server.stored.message))
+    })
 })
 
 describe('chat delta sync — saving', () => {

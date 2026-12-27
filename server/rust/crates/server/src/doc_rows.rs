@@ -167,6 +167,12 @@ pub(crate) fn view_chat(ch: &Value) -> Value {
     if o.len() >= 64 || o.has_duplicate_keys() || !ch.get("message").is_arr() {
         return ch.clone();
     }
+    if o.len() <= STUB_KEYS.len() + 1
+        && ch.get("message").as_arr().is_some_and(|m| m.is_empty())
+        && o.iter().all(|(k, _)| k.as_str() == "message" || STUB_KEYS.contains(&k.as_str()))
+    {
+        return ch.clone();
+    }
     let mut e = Vec::with_capacity(7);
     for (k, v) in o.iter() {
         if k.as_str() == "message" {
@@ -308,8 +314,127 @@ pub(crate) fn chat_size(c: &Connection, cha: &str, chat: &str) -> KvResult<Optio
     c.prepare_cached("SELECT size FROM doc_rows WHERE id=?")?.query_row([key], |r| r.get(0)).optional()
 }
 
+/// Primary-key lookup of a single split chat row's `(row_key, content_hash)`.
+pub(crate) fn chat_row_hash(kv: &Kv, cha: &str, chat: &str) -> KvResult<Option<(String, String)>> {
+    let key = row_key(&RowId::Chat(cha.to_owned(), chat.to_owned()));
+    let c = kv.lock();
+    let hash: Option<String> = c.prepare_cached("SELECT hash FROM doc_rows WHERE id = ?")?.query_row([&key], |r| r.get(0)).optional()?;
+    Ok(hash.map(|h| (key, h)))
+}
+
+/// Outcome of reading a single chat by character ID and index directly from rows.
+pub(crate) enum ChatAtIndex {
+    NoDb,
+    NotFound,
+    IdMismatch,
+    Found(Value),
+}
+
+fn read_live_row_unlocked(kv: &Kv, id: &str, normalize: bool) -> KvResult<Option<Value>> {
+    let raw = {
+        let c = kv.lock();
+        let hash: Option<String> = c.prepare_cached("SELECT hash FROM doc_rows WHERE id = ?")?.query_row([id], |r| r.get(0)).optional()?;
+        let Some(h) = hash else { return Ok(None) };
+        let Some((size, data)) = read_blob_raw(&c, &h)? else {
+            return Err(kerr(format!("document row {id}: content {h} is missing")));
+        };
+        (h, size, data)
+    };
+    let verified = verify_blob(&raw.0, raw.1, raw.2)?;
+    RowSource::decode(id, &Bytes::from(verified), normalize).map(Some)
+}
+
+/// Looks up one chat `(cha, index)` from the row store without encoding or
+/// decoding the full document. Mirrors the fallback semantics of `chat_content_get`.
+pub(crate) fn read_chat_at_index(kv: &Kv, cha: &str, index: Option<usize>, expected: Option<&str>) -> KvResult<ChatAtIndex> {
+    let root_raw = {
+        let c = kv.lock();
+        if !read_meta(&c)?.map(|m| meta_has_doc(&m)).unwrap_or(false) {
+            return Ok(ChatAtIndex::NoDb);
+        }
+        let hash: Option<String> = c.prepare_cached("SELECT hash FROM doc_rows WHERE id = ?")?.query_row([ROOT_ROW], |r| r.get(0)).optional()?;
+        let Some(h) = hash else {
+            return Err(kerr(format!("document row {ROOT_ROW} is missing")));
+        };
+        let Some((size, data)) = read_blob_raw(&c, &h)? else {
+            return Err(kerr(format!("document row {ROOT_ROW}: content {h} is missing")));
+        };
+        (h, size, data)
+    };
+    let Some(i) = index else { return Ok(ChatAtIndex::NotFound) };
+    let root_bytes = verify_blob(&root_raw.0, root_raw.1, root_raw.2)?;
+    let root = RowSource::decode(ROOT_ROW, &Bytes::from(root_bytes), false)?;
+    if root.at(0).as_f64() != Some(LAYOUT) {
+        return Err(kerr("document root row has an unknown layout"));
+    }
+    let check_inline = |chat: Value| -> ChatAtIndex {
+        if !chat.truthy() {
+            return ChatAtIndex::NotFound;
+        }
+        if let Some(exp) = expected {
+            if chat.get("id").as_str() != Some(exp) {
+                return ChatAtIndex::IdMismatch;
+            }
+        }
+        ChatAtIndex::Found(chat)
+    };
+    let keys = root.at(1);
+    let rest = root.at(2);
+    if !keys.is_arr() {
+        let ch = rest.get("characters").as_arr().and_then(|a| a.iter().find(|c| c.get("chaId").as_str() == Some(cha)));
+        return Ok(match ch {
+            Some(c) => check_inline(c.get("chats").at(i).clone()),
+            None => ChatAtIndex::NotFound,
+        });
+    }
+    let Some(slots) = root.at(3).as_arr() else {
+        let ch = rest.get("characters").as_arr().and_then(|a| a.iter().find(|c| c.get("chaId").as_str() == Some(cha)));
+        return Ok(match ch {
+            Some(c) => check_inline(c.get("chats").at(i).clone()),
+            None => ChatAtIndex::NotFound,
+        });
+    };
+    for slot in slots {
+        if let Some(id) = slot.as_str() {
+            if id != cha {
+                continue;
+            }
+            let char_key = row_key(&RowId::Character(id.to_owned()));
+            let Some(row) = read_live_row_unlocked(kv, &char_key, false)? else {
+                return Err(kerr(format!("document row {char_key} is missing")));
+            };
+            let ch = row.at(1);
+            if let (Some(cs), Some(elems)) = (row.at(2).as_arr(), ch.get("chats").as_arr()) {
+                if cs.len() != elems.len() {
+                    return Err(kerr(format!("character row {id}: chat list does not match")));
+                }
+                if i >= elems.len() {
+                    return Ok(ChatAtIndex::NotFound);
+                }
+                if let Some(chat_id) = cs[i].as_str() {
+                    if let Some(exp) = expected {
+                        if chat_id != exp {
+                            return Ok(ChatAtIndex::IdMismatch);
+                        }
+                    }
+                    let chat_key = row_key(&RowId::Chat(id.to_owned(), chat_id.to_owned()));
+                    let Some(chat) = read_live_row_unlocked(kv, &chat_key, false)? else {
+                        return Err(kerr(format!("document row {chat_key} is missing")));
+                    };
+                    return Ok(check_inline(chat));
+                }
+                return Ok(check_inline(elems[i].clone()));
+            }
+            return Ok(check_inline(ch.get("chats").at(i).clone()));
+        } else if slot.at(0).get("chaId").as_str() == Some(cha) {
+            return Ok(check_inline(slot.at(0).get("chats").at(i).clone()));
+        }
+    }
+    Ok(ChatAtIndex::NotFound)
+}
+
 /// Where a compose reads rows from: the live map or a snapshot's.
-pub(crate) struct RowSource {
+pub struct RowSource {
     map: HashMap<String, (String, usize)>,
     /// Sum of the row sizes (about the legacy encoding's size).
     size: u64,
@@ -325,20 +450,28 @@ impl RowSource {
         })?.collect::<KvResult<_>>()?;
         Ok(RowSource { map, size })
     }
+    pub(crate) fn total_size(&self) -> u64 {
+        self.size
+    }
     fn snapshot(c: &Connection, snap: &str) -> KvResult<RowSource> {
+        let mut size = 0u64;
+        // LEFT JOIN preserves rows whose blob is missing so callers fail loudly
+        // instead of silently omitting damaged/missing rows.
         let map = c
-            .prepare_cached("SELECT id, hash FROM doc_snapshot_rows WHERE snap = ?")?
-            .query_map([snap], |r| Ok((r.get(0)?, (r.get(1)?, 0))))?
+            .prepare_cached("SELECT s.id, s.hash, COALESCE(b.size, 0) FROM doc_snapshot_rows s LEFT JOIN doc_blobs b ON b.hash = s.hash WHERE s.snap = ?")?
+            .query_map([snap], |r| {
+                let bytes: i64 = r.get(2)?;
+                let bytes = bytes.max(0) as usize;
+                size = size.saturating_add(bytes as u64);
+                Ok((r.get(0)?, (r.get(1)?, bytes)))
+            })?
             .collect::<KvResult<_>>()?;
-        let size: i64 = c
-            .prepare_cached("SELECT COALESCE(SUM(b.size), 0) FROM doc_snapshot_rows s JOIN doc_blobs b ON b.hash = s.hash WHERE s.snap = ?")?
-            .query_row([snap], |r| r.get(0))?;
-        Ok(RowSource { map, size: size.max(0) as u64 })
+        Ok(RowSource { map, size })
     }
     pub(crate) fn hash(&self, id: &str) -> Option<&str> {
         self.map.get(id).map(|(hash, _)| hash.as_str())
     }
-    /// A transfer hint for live rows only. Snapshots do not need sizes.
+    /// Stored byte size of a row when known (> 0).
     pub(crate) fn live_size(&self, id: &str) -> Option<usize> {
         self.map.get(id).map(|(_, size)| *size).filter(|n| *n > 0)
     }
@@ -349,11 +482,20 @@ impl RowSource {
         let b = read_blob(c, h)?.ok_or_else(|| kerr(format!("document row {id}: content {h} is missing")))?;
         Ok(Bytes::from(b))
     }
+    /// Fetches raw bytes under a minimal `kv.lock()` and verifies SHA-256 outside the lock.
+    pub(crate) fn verified_bytes_unlocked(&self, kv: &Kv, id: &str) -> KvResult<Bytes> {
+        let Some(h) = self.hash(id) else { return Err(kerr(format!("document row {id} is missing"))) };
+        let b = read_blob_unlocked(kv, h)?.ok_or_else(|| kerr(format!("document row {id}: content {h} is missing")))?;
+        Ok(Bytes::from(b))
+    }
     pub(crate) fn decode(id: &str, bytes: &Bytes, normalize: bool) -> KvResult<Value> {
         risusave::unpack_with(bytes, normalize, !normalize).map_err(|e| kerr(format!("document row {id} does not decode: {}", e.0)))
     }
     pub(crate) fn read(&self, c: &Connection, id: &str, normalize: bool) -> KvResult<Value> {
         Self::decode(id, &self.verified_bytes(c, id)?, normalize)
+    }
+    pub(crate) fn read_unlocked(&self, kv: &Kv, id: &str, normalize: bool) -> KvResult<Value> {
+        Self::decode(id, &self.verified_bytes_unlocked(kv, id)?, normalize)
     }
 }
 
@@ -488,6 +630,270 @@ pub(crate) fn encode_rows(c: &Connection, src: &RowSource) -> KvResult<Vec<u8>> 
     Ok(out)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const DECODE_BATCH_BYTES: usize = 2 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const DECODE_BATCH_BYTES: usize = 4 << 20;
+const DECODE_BATCH_ROWS: usize = 64;
+const PARALLEL_DECODE_MIN_BYTES: usize = 256 << 10;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const DECODE_THREADS_MAX: usize = 2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const DECODE_THREADS_MAX: usize = 4;
+
+/// Fetches raw blobs in bounded batches under brief `kv.lock()` windows, then
+/// verifies SHA-256 and unpacks msgpack outside `kv.lock()` (parallelized across
+/// a small scoped thread pool for multi-row batches above the threshold).
+fn decode_rows_batched(kv: &Kv, src: &RowSource, keys: &[String], normalize: bool) -> KvResult<Vec<Value>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(DECODE_THREADS_MAX);
+    let mut out = Vec::with_capacity(keys.len());
+    let mut pos = 0usize;
+    while pos < keys.len() {
+        let start = pos;
+        let mut est_bytes = 0usize;
+        while pos < keys.len() && (pos - start) < DECODE_BATCH_ROWS {
+            let sz = src.live_size(&keys[pos]).unwrap_or(0);
+            if pos > start && est_bytes.saturating_add(sz) > DECODE_BATCH_BYTES {
+                break;
+            }
+            est_bytes = est_bytes.saturating_add(sz);
+            pos += 1;
+        }
+        let slice = &keys[start..pos];
+        let mut raw_batch: Vec<(&str, &str, i64, Vec<u8>)> = Vec::with_capacity(slice.len());
+        let mut actual_bytes = 0usize;
+        {
+            let c = kv.lock();
+            for id in slice {
+                let Some(h) = src.hash(id) else {
+                    return Err(kerr(format!("document row {id} is missing")));
+                };
+                let Some((size, data)) = read_blob_raw(&c, h)? else {
+                    return Err(kerr(format!("document row {id}: content {h} is missing")));
+                };
+                actual_bytes = actual_bytes.saturating_add(data.len());
+                raw_batch.push((id.as_str(), h, size, data));
+            }
+        }
+        if threads >= 2 && raw_batch.len() >= 2 && actual_bytes >= PARALLEL_DECODE_MIN_BYTES {
+            let n_workers = threads.min(raw_batch.len());
+            let per = raw_batch.len().div_ceil(n_workers);
+            let mut chunks: Vec<Vec<(&str, &str, i64, Vec<u8>)>> = Vec::with_capacity(n_workers);
+            let mut iter = raw_batch.into_iter();
+            while chunks.len() < n_workers {
+                let chunk: Vec<_> = iter.by_ref().take(per).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            let results: Vec<KvResult<Vec<Value>>> = std::thread::scope(|sc| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        sc.spawn(move || {
+                            let mut part = Vec::with_capacity(chunk.len());
+                            for (id, h, size, data) in chunk {
+                                let verified = verify_blob(h, size, data)?;
+                                part.push(RowSource::decode(id, &Bytes::from(verified), normalize)?);
+                            }
+                            Ok(part)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(kerr("row decode worker panicked")))).collect()
+            });
+            for r in results {
+                out.extend(r?);
+            }
+        } else {
+            for (id, h, size, data) in raw_batch {
+                let verified = verify_blob(h, size, data)?;
+                out.push(RowSource::decode(id, &Bytes::from(verified), normalize)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compose_chars_unlocked(kv: &Kv, src: &RowSource, slots: &[Value], normalize: bool, shape: Shape) -> KvResult<Value> {
+    let mut char_keys: Vec<String> = Vec::new();
+    for s in slots {
+        if let Some(id) = s.as_str() {
+            char_keys.push(row_key(&RowId::Character(id.to_string())));
+        }
+    }
+    let decoded_chars = decode_rows_batched(kv, src, &char_keys, normalize)?;
+    if shape == Shape::View {
+        let mut out = Vec::with_capacity(slots.len());
+        let mut ci = 0usize;
+        for s in slots {
+            if let Some(id) = s.as_str() {
+                let row = &decoded_chars[ci];
+                ci += 1;
+                let mut ch = row.at(1).clone();
+                if let (Some(cs), Some(elems)) = (row.at(2).as_arr(), ch.get("chats").as_arr()) {
+                    if cs.len() != elems.len() {
+                        return Err(kerr(format!("character row {id}: chat list does not match")));
+                    }
+                    // Fast path: when every chat is split, `elems` already holds view_chat outlines.
+                    if cs.iter().any(|slot| slot.as_str().is_none()) {
+                        let chats: Vec<Value> = cs
+                            .iter()
+                            .zip(elems.iter())
+                            .map(|(slot, el)| if slot.as_str().is_some() { el.clone() } else { view_chat(el) })
+                            .collect();
+                        ch.set("chats", Value::from(chats));
+                    }
+                } else {
+                    ch = view_char(&ch);
+                }
+                out.push(ch);
+            } else {
+                out.push(view_char(s.at(0)));
+            }
+        }
+        return Ok(Value::from(out));
+    }
+
+    // Shape::Full: validate character chat lists first, batch-decode all split chats,
+    // then assemble characters in original slot order.
+    let mut chat_keys: Vec<String> = Vec::new();
+    let mut ci = 0usize;
+    for s in slots {
+        if let Some(id) = s.as_str() {
+            let row = &decoded_chars[ci];
+            ci += 1;
+            if let (Some(cs), Some(elems)) = (row.at(2).as_arr(), row.at(1).get("chats").as_arr()) {
+                if cs.len() != elems.len() {
+                    return Err(kerr(format!("character row {id}: chat list does not match")));
+                }
+                for slot in cs {
+                    if let Some(chat) = slot.as_str() {
+                        chat_keys.push(row_key(&RowId::Chat(id.to_string(), chat.to_string())));
+                    }
+                }
+            }
+        }
+    }
+    let mut decoded_chats = decode_rows_batched(kv, src, &chat_keys, normalize)?.into_iter();
+    let mut out = Vec::with_capacity(slots.len());
+    let mut ci = 0usize;
+    for s in slots {
+        if s.as_str().is_some() {
+            let row = &decoded_chars[ci];
+            ci += 1;
+            let mut ch = row.at(1).clone();
+            if let (Some(cs), Some(elems)) = (row.at(2).as_arr(), ch.get("chats").as_arr()) {
+                let mut chats = Vec::with_capacity(elems.len());
+                for (slot, el) in cs.iter().zip(elems.iter()) {
+                    if slot.as_str().is_some() {
+                        chats.push(decoded_chats.next().expect("decoded chat count matches"));
+                    } else {
+                        chats.push(el.clone());
+                    }
+                }
+                ch.set("chats", Value::from(chats));
+            }
+            out.push(ch);
+        } else {
+            out.push(s.at(0).clone());
+        }
+    }
+    Ok(Value::from(out))
+}
+
+/// [`compose`] without holding `kv.lock()` across SHA-256 verification and
+/// msgpack decoding.
+fn compose_unlocked_from_root(kv: &Kv, src: &RowSource, root: Value, normalize: bool, shape: Shape) -> KvResult<Value> {
+    if root.at(0).as_f64() != Some(LAYOUT) {
+        return Err(kerr("document root row has an unknown layout"));
+    }
+    let keys = root.at(1);
+    let rest = root.at(2);
+    let Some(keys) = keys.as_arr() else {
+        return Ok(if shape == Shape::View { view_root(rest) } else { rest.clone() });
+    };
+    let extracted: HashSet<&str> = root.at(4).as_arr().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    let chars = root.at(3);
+    let mut rootkey_ids: Vec<String> = Vec::new();
+    for k in keys.iter() {
+        let Some(k) = k.as_jsstr() else { return Err(kerr("document root row: a key is not a string")) };
+        if extracted.contains(k.as_str()) {
+            rootkey_ids.push(row_key(&RowId::RootKey(k.to_string())));
+        }
+    }
+    let mut rootkey_vals = decode_rows_batched(kv, src, &rootkey_ids, normalize)?.into_iter();
+    let mut entries: Vec<(JsStr, Value)> = Vec::with_capacity(keys.len());
+    for k in keys.iter() {
+        let k = k.as_jsstr().expect("validated string key");
+        let v = if extracted.contains(k.as_str()) {
+            rootkey_vals.next().expect("decoded rootkey count matches")
+        } else if k.as_str() == "characters" && chars.is_arr() {
+            compose_chars_unlocked(kv, src, chars.as_arr().unwrap(), normalize, shape)?
+        } else {
+            match rest.as_obj().and_then(|o| o.get(k)) {
+                Some(v) => v.clone(),
+                None if normalize => continue,
+                None => return Err(kerr(format!("document root row: {k} is missing"))),
+            }
+        };
+        if normalize && v.is_undefined() {
+            continue;
+        }
+        entries.push((k.clone(), v));
+    }
+    Ok(Value::from(Obj::from_entries_raw(entries)))
+}
+
+/// [`pack_full`] without holding `kv.lock()` across SHA-256, decoding, and packing.
+fn pack_full_unlocked<O: risusave::PackOut + ?Sized>(kv: &Kv, src: &RowSource, out: &mut O) -> KvResult<()> {
+    out.extend_from_slice(&risusave::MAGIC);
+    let root = src.read_unlocked(kv, ROOT_ROW, false)?;
+    if root.at(0).as_f64() != Some(LAYOUT) {
+        return Err(kerr("document root row has an unknown layout"));
+    }
+    let keys = root.at(1);
+    let rest = root.at(2);
+    let Some(keys) = keys.as_arr() else {
+        risusave::pack_into(out, rest);
+        return Ok(());
+    };
+    let extracted: HashSet<&str> = root.at(4).as_arr().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    let chars = root.at(3);
+    risusave::pack_map_header(out, keys.len());
+    for k in keys.iter() {
+        let Some(k) = k.as_jsstr() else { return Err(kerr("document root row: a key is not a string")) };
+        risusave::pack_into(out, &Value::Str(k.clone()));
+        if extracted.contains(k.as_str()) {
+            risusave::pack_into(out, &src.read_unlocked(kv, &row_key(&RowId::RootKey(k.to_string())), false)?);
+        } else if k.as_str() == "characters" && chars.is_arr() {
+            let slots = chars.as_arr().unwrap();
+            risusave::pack_arr_header(out, slots.len());
+            for slot in slots.iter() {
+                let one = compose_chars_unlocked(kv, src, std::slice::from_ref(slot), false, Shape::Full)?;
+                risusave::pack_into(out, one.at(0));
+            }
+        } else {
+            match rest.as_obj().and_then(|o| o.get(k)) {
+                Some(v) => risusave::pack_into(out, v),
+                None => return Err(kerr(format!("document root row: {k} is missing"))),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_rows_unlocked(kv: &Kv, src: &RowSource) -> KvResult<Vec<u8>> {
+    let mut out = Vec::with_capacity((src.size + src.size / 8 + 4096).min(usize::MAX as u64) as usize);
+    pack_full_unlocked(kv, src, &mut out)?;
+    Ok(out)
+}
+
 fn compose_chars(c: &Connection, src: &RowSource, slots: &[Value], normalize: bool, shape: Shape) -> KvResult<Value> {
     let mut out = Vec::with_capacity(slots.len());
     for s in slots {
@@ -554,7 +960,7 @@ pub fn has_rows(c: &Connection) -> KvResult<bool> {
     Ok(c.prepare_cached("SELECT 1 FROM doc_rows UNION ALL SELECT 1 FROM doc_blobs LIMIT 1")?.query_row([], |_| Ok(())).optional()?.is_some())
 }
 
-fn read_blob(c: &Connection, hash: &str) -> KvResult<Option<Vec<u8>>> {
+fn read_blob_raw(c: &Connection, hash: &str) -> KvResult<Option<(i64, Vec<u8>)>> {
     let row: Option<(i64, Option<Vec<u8>>)> =
         c.prepare_cached("SELECT size, data FROM doc_blobs WHERE hash = ?")?.query_row([hash], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let Some((size, data)) = row else { return Ok(None) };
@@ -573,10 +979,30 @@ fn read_blob(c: &Connection, hash: &str) -> KvResult<Option<Vec<u8>>> {
             out
         }
     };
+    Ok(Some((size, out)))
+}
+
+fn verify_blob(hash: &str, size: i64, out: Vec<u8>) -> KvResult<Vec<u8>> {
     if out.len() as i64 != size || sha_hex(&out) != hash {
         return Err(kerr(format!("document content {hash} is damaged ({} of {size} bytes, hash differs)", out.len())));
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+fn read_blob(c: &Connection, hash: &str) -> KvResult<Option<Vec<u8>>> {
+    let Some((size, out)) = read_blob_raw(c, hash)? else { return Ok(None) };
+    verify_blob(hash, size, out).map(Some)
+}
+
+/// Fetches a blob under a minimal `kv.lock()` and verifies its SHA-256 outside
+/// the SQLite lock so concurrent readers are never blocked by hashing.
+pub(crate) fn read_blob_unlocked(kv: &Kv, hash: &str) -> KvResult<Option<Vec<u8>>> {
+    let raw = {
+        let c = kv.lock();
+        read_blob_raw(&c, hash)?
+    };
+    let Some((size, out)) = raw else { return Ok(None) };
+    verify_blob(hash, size, out).map(Some)
 }
 
 fn put_blob(c: &Connection, hash: &str, bytes: &[u8], threshold: usize) -> KvResult<()> {
@@ -845,13 +1271,41 @@ impl RowsDoc {
     }
 
     /// The document rebuilt from the live rows (None: there is none).
+    /// Releases `kv.lock()` before SHA-256 verification and msgpack decoding.
     pub fn compose_live(&self, normalize: bool, shape: Shape) -> KvResult<Option<Value>> {
+        let Some((src, root_raw, _fp)) = self.snapshot_live_root()? else { return Ok(None) };
+        let verified = verify_blob(&root_raw.0, root_raw.1, root_raw.2)?;
+        let root = RowSource::decode(ROOT_ROW, &Bytes::from(verified), normalize)?;
+        compose_unlocked_from_root(&self.kv, &src, root, normalize, shape).map(Some)
+    }
+
+    /// Loads the normalized view together with its [`RowSource`] and document
+    /// fingerprint in one `doc/meta` + `doc_rows` scan, without holding
+    /// `kv.lock()` across verification or decoding.
+    pub(crate) fn load_view_with_meta(&self) -> KvResult<Option<(Value, RowSource, Vec<u8>)>> {
+        let Some((src, root_raw, fp)) = self.snapshot_live_root()? else { return Ok(None) };
+        let verified = verify_blob(&root_raw.0, root_raw.1, root_raw.2)?;
+        let root = RowSource::decode(ROOT_ROW, &Bytes::from(verified), true)?;
+        let view = compose_unlocked_from_root(&self.kv, &src, root, true, Shape::View)?;
+        Ok(Some((view, src, fp)))
+    }
+
+    fn snapshot_live_root(&self) -> KvResult<Option<(RowSource, (String, i64, Vec<u8>), Vec<u8>)>> {
         let c = self.kv.lock();
-        if !read_meta(&c)?.map(|m| meta_has_doc(&m)).unwrap_or(false) {
+        let Some(meta) = read_meta(&c)? else { return Ok(None) };
+        if !meta_has_doc(&meta) {
             return Ok(None);
         }
+        let mut fp = b"D".to_vec();
+        fp.extend_from_slice(meta.get("content").and_then(|v| v.as_str()).unwrap_or("").as_bytes());
         let src = RowSource::live(&c)?;
-        compose(&c, &src, normalize, shape).map(Some)
+        let Some(root_hash) = src.hash(ROOT_ROW).map(str::to_owned) else {
+            return Err(kerr(format!("document row {ROOT_ROW} is missing")));
+        };
+        let Some((size, data)) = read_blob_raw(&c, &root_hash)? else {
+            return Err(kerr(format!("document row {ROOT_ROW}: content {root_hash} is missing")));
+        };
+        Ok(Some((src, (root_hash, size, data), fp)))
     }
 
     fn snap_is_marker(c: &Connection, key: &str) -> KvResult<Option<bool>> {
@@ -912,12 +1366,14 @@ impl DocStore for RowsDoc {
         self.kv.updated_at(DOC_META_KEY)
     }
     fn read_encoded(&self) -> KvResult<Option<Vec<u8>>> {
-        let c = self.kv.lock();
-        if !read_meta(&c)?.map(|m| meta_has_doc(&m)).unwrap_or(false) {
-            return Ok(None);
-        }
-        let src = RowSource::live(&c)?;
-        encode_rows(&c, &src).map(Some)
+        let src = {
+            let c = self.kv.lock();
+            if !read_meta(&c)?.map(|m| meta_has_doc(&m)).unwrap_or(false) {
+                return Ok(None);
+            }
+            RowSource::live(&c)?
+        };
+        encode_rows_unlocked(&self.kv, &src).map(Some)
     }
     fn prepare(&self, full: &Value) -> PreparedDoc {
         PreparedDoc::from_split(split(full, &|_| true))
@@ -1057,6 +1513,9 @@ impl DocStore for RowsDoc {
         }
     }
     fn read_snapshot_encoded(&self, key: &str) -> KvResult<Option<Vec<u8>>> {
+        // Hold `kv.lock()` across the whole snapshot read so concurrent snapshot
+        // deletion, GC, overwrite, or revert cannot remove blobs mid-read, and
+        // stream one character at a time via `encode_rows` for bounded RAM.
         let c = self.kv.lock();
         match Self::snap_is_marker(&c, key)? {
             Some(true) => {
@@ -1078,6 +1537,9 @@ impl DocStore for RowsDoc {
     }
     fn load_view_value(&self) -> KvResult<Option<Value>> {
         self.compose_live(true, Shape::View)
+    }
+    fn load_view_with_rows(&self) -> KvResult<Option<(Value, Option<RowSource>, Option<Vec<u8>>)>> {
+        Ok(self.load_view_with_meta()?.map(|(v, src, fp)| (v, Some(src), Some(fp))))
     }
     fn status(&self) -> serde_json::Value {
         RowsDoc::status(self)

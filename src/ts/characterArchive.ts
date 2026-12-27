@@ -405,7 +405,7 @@ export async function promptActivateCharacter(chaId: string, arg: { reseter?: ()
     try {
         const index = await withOverlay(() => activateCharacter(chaId))
         if (index < 0) return false
-        changeChar(index, arg)
+        await changeChar(index, arg)
         return true
     } catch (error) {
         if (error instanceof CharacterArchiveError

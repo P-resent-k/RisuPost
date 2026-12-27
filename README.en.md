@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">Open in browser</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">Download</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.2">1.6.2 notes</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.3">1.6.3 notes</a> ·
   <a href="docs/en/post-tools.md">Guide</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">Issues</a><br />
   <a href="README.md">한국어</a> · <strong>English</strong>
@@ -28,11 +28,11 @@ Installed apps store your library on their built-in server. The browser edition 
 
 [Install](#install-and-start-a-chat) · [Sync](#switch-devices) · [Long chats](#long-chats-and-large-characters) · [Backups](#backups-and-updates) · [Build](#building-from-source)
 
-## What's new in 1.6.2
+## What's new in 1.6.3
 
-- **Leave your chat open.** Update both devices and enable [automatic sync](docs/en/post-tools.md). A device on Home can now receive replies as soon as the other device saves them. Changes on both devices wait for a safe merge.
-- **Keep reading after switching devices.** When you activate the other device, the previous screen retains a read-only snapshot. Select **Activate here** to resume editing.
-- **Keep the composer in view at larger UI scales.** Both interfaces account for the window, keyboard and scale when placing the input and send button.
+- **Sync keeps looking for your other device after four quick retries.** Update both apps and enable [automatic sync](docs/en/post-tools.md#switching-devices). Each device can send and receive saved changes from Home, Device sync or the resting screen.
+- **Large transfers resume after an interruption.** With 1.6.3 or later on both devices, images and attachments over 8 MiB move in chunks. Open the transfer details to see names, direction, current bytes and overall progress.
+- **Long conversations show the latest messages first.** Starting the app and opening a chat take fewer repeated reads and calculations.
 
 ## Continue your story
 
@@ -92,7 +92,7 @@ The Mac app uses an ad hoc signature. It has no Developer ID signature or Apple 
 3. **Create a character or drop in a card** in PNG or `.charx` format. You can also drop in `.risum` modules and `.risup` presets. Windows can open associated files with a double-click.
 4. **Send a message.** You can visit another chat or the home screen during generation. The floating card shows progress and a word count. Move it, collapse it, or use it to stop generation.
 
-New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.6.2_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
+New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.6.3_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
 
 <details>
 <summary>See the home and chat screens on PC and phone</summary>

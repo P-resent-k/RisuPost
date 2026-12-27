@@ -84,10 +84,26 @@ fn etag_value(e: &Option<String>) -> Value {
 
 /// GET /api/read for `database/database.bin`.
 pub async fn read_db(s: AppState, h: HeaderMap) -> Resp {
+    enum ReadPlan {
+        Empty,
+        NotModified { etag: String },
+        Ready { bytes: Bytes, etag: String },
+        Encode { view: Value, cached_bytes: Option<Bytes>, cached_etag: Option<String> },
+    }
     let t0 = Instant::now();
     let epoch_requested = header_str(&h, "x-risu-sync-epoch") == Some("1");
+    let session = header_str(&h, "x-session-id").unwrap_or("");
+    let boot_page = header_str(&h, "x-risu-boot-id").unwrap_or("");
+    s.session_lock.reading_view(session, boot_page);
+    let inm = header_str(&h, "if-none-match").map(|v| {
+        let v = v.trim();
+        let v = v.strip_prefix("W/").unwrap_or(v);
+        v.trim_matches('"').to_string()
+    });
+    let inm_for_queue = inm.clone();
+    let s_for_warm = s.clone();
     let r = s
-        .with_db(move |ctx, st| -> Result<_, DbError> {
+        .with_db(move |ctx, st| -> Result<(ReadPlan, Option<u64>), DbError> {
             // Bind the startup view to its sync epoch inside the same storage
             // queue. A status request made after decoding can be one sync late.
             let epoch = epoch_requested.then(|| {
@@ -98,34 +114,85 @@ pub async fn read_db(s: AppState, h: HeaderMap) -> Resp {
             // (No blob → load_cache_if_missing is false: no separate size query,
             // which on a cold disk walked every chunk row before the read did.)
             if st.cache.is_none() && !ctx.load_cache_if_missing(st, true)? {
-                return Ok((None, epoch));
+                return Ok((ReadPlan::Empty, epoch));
             }
-            let t = Instant::now();
-            let b = ctx.view_bytes(st).unwrap_or_default();
-            let e = ctx.refresh_etag(st).unwrap_or_default();
-            log::debug!("[Read] view encode + etag ({} bytes): {} ms", b.len(), t.elapsed().as_millis());
-            Ok((Some((b, e, ctx.claim_warm(st))), epoch))
+            let cached_etag = ctx.cached_etag(st);
+            // Start the background warmer immediately before releasing `storage_queue`
+            // so neither `ReadPlan::Encode`'s second `with_db` wait nor request
+            // cancellation can ever leave a `WarmFiller` unstarted while another
+            // request holds `storage_queue` waiting on `WarmSlot::take_waiting`.
+            if let Some((raw, filler)) = ctx.claim_warm(st) {
+                start_warm_chat_store(s_for_warm, raw, filler);
+            }
+            if let Some(etag) = &cached_etag {
+                if !etag.is_empty() && inm_for_queue.as_deref() == Some(etag.as_str()) {
+                    return Ok((ReadPlan::NotModified { etag: etag.clone() }, epoch));
+                }
+            }
+            let cached_bytes = ctx.cached_view_bytes(st);
+            if let (Some(bytes), Some(etag)) = (&cached_bytes, &cached_etag) {
+                return Ok((ReadPlan::Ready { bytes: bytes.clone(), etag: etag.clone() }, epoch));
+            }
+            let view = st.cache.clone().unwrap_or_default();
+            Ok((ReadPlan::Encode { view, cached_bytes, cached_etag }, epoch))
         })
         .await;
-    let (view, epoch) = match r {
+    let (plan, epoch) = match r {
         Ok(pair) => pair,
         Err(e) => {
             log::error!("[Read] Failed to strip chats from database.bin: {e}");
             return err500(e);
         }
     };
-    let mut response = match view {
-        None => express::send_empty(200),
-        Some((b, etag, warm)) => {
-            if let Some((raw, filler)) = warm {
-                tokio::spawn(warm_chat_store(s.clone(), raw, filler));
+    let mut response = match plan {
+        ReadPlan::Empty => express::send_empty(200),
+        ReadPlan::NotModified { etag } => {
+            let mut resp = express::end(304);
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert("x-db-etag", hv);
             }
-            let inm = header_str(&h, "if-none-match").map(|v| {
-                let v = v.trim();
-                let v = v.strip_prefix("W/").unwrap_or(v);
-                v.trim_matches('"')
-            });
-            let mut resp = if !etag.is_empty() && inm == Some(etag.as_str()) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("W/\"{etag}\"")) {
+                resp.headers_mut().insert(axum::http::header::ETAG, hv);
+            }
+            resp
+        }
+        ReadPlan::Ready { bytes, etag } => {
+            let mut resp = if !etag.is_empty() && inm.as_deref() == Some(etag.as_str()) {
+                express::end(304)
+            } else {
+                express::bytes(200, "application/octet-stream", bytes)
+            };
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert("x-db-etag", hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&format!("W/\"{etag}\"")) {
+                resp.headers_mut().insert(axum::http::header::ETAG, hv);
+            }
+            resp
+        }
+        ReadPlan::Encode { view, cached_bytes, cached_etag } => {
+            // Encode the client view and compute MD5 outside `storage_queue` so
+            // concurrent chat reads and patches do not stall behind multi-MB encoding.
+            let view_for_encode = view.clone();
+            let t = Instant::now();
+            let (b, etag) = match tokio::task::spawn_blocking(move || {
+                let b = cached_bytes.unwrap_or_else(|| Bytes::from(risusave::encode_legacy(&view_for_encode)));
+                let e = cached_etag.unwrap_or_else(|| hex::encode(md5_digest(&b)));
+                (b, e)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => return err500(format!("view encode task failed: {e}")),
+            };
+            log::debug!("[Read] view encode + etag ({} bytes): {} ms", b.len(), t.elapsed().as_millis());
+            let b_cache = b.clone();
+            let e_cache = etag.clone();
+            s.with_db(move |ctx, st| {
+                ctx.cache_encoded_view(st, view, b_cache, e_cache);
+            })
+            .await;
+            let mut resp = if !etag.is_empty() && inm.as_deref() == Some(etag.as_str()) {
                 express::end(304)
             } else {
                 express::bytes(200, "application/octet-stream", b)
@@ -144,28 +211,32 @@ pub async fn read_db(s: AppState, h: HeaderMap) -> Resp {
     if let Some(n) = epoch {
         response.headers_mut().insert("x-risu-sync-epoch", HeaderValue::from(n));
     }
+    // Encoding a very large view can consume most of the boot grace period.
+    // Refresh only this pending document, never a newer page in the same tab.
+    s.session_lock.reading_view(session, boot_page);
     // Authentication and the sync epoch must be checked on each read.
     response.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     response
 }
 
-/// After a view-only load: decode the chat bodies off the storage queue (the
-/// screen's next requests are not held up by it), then install them in the
-/// queue if database.bin did not change meanwhile. Whoever needs them first
-/// (`ensure_chat_store`) waits for this decode instead of making a second
-/// copy; if it fails (the filler is dropped unfilled) they decode themselves.
-/// The decode itself never takes the queue.
-async fn warm_chat_store(s: AppState, raw: Bytes, filler: crate::db::WarmFiller) {
+/// After a view-only load: start decoding the chat bodies immediately on a
+/// dedicated OS thread (outside `storage_queue` and outside the blocking pool),
+/// then install them in the queue if database.bin did not change meanwhile.
+/// Starting the decode synchronously before returning ensures no later queue
+/// wait or caller cancellation can deadlock `ensure_chat_store`.
+fn start_warm_chat_store(s: AppState, raw: Bytes, filler: crate::db::WarmFiller) {
     let t = Instant::now();
-    let done = filler.decode_in_background(raw).await;
-    if !matches!(done, Ok(true)) {
-        return;
-    }
-    log::debug!("[Load] chat bodies decoded in the background: {} ms", t.elapsed().as_millis());
-    let r = s.with_db(|ctx, st| ctx.install_warm(st)).await;
-    if let Err(e) = r {
-        log::warn!("[Load] Loading chat bodies in the background failed; they load when first needed: {e}");
-    }
+    let done = filler.decode_in_background(raw);
+    tokio::spawn(async move {
+        if !matches!(done.await, Ok(true)) {
+            return;
+        }
+        log::debug!("[Load] chat bodies decoded in the background: {} ms", t.elapsed().as_millis());
+        let r = s.with_db(|ctx, st| ctx.install_warm(st)).await;
+        if let Err(e) = r {
+            log::warn!("[Load] Loading chat bodies in the background failed; they load when first needed: {e}");
+        }
+    });
 }
 
 /// POST /api/write for `database/database.bin` (caller checked auth + session).
@@ -251,7 +322,8 @@ pub async fn write_db(s: AppState, h: HeaderMap, body: Bytes) -> Resp {
             let view = ctx.strip_for_client(&full, true)?.normalized();
             ctx.bind_written_rooms(st, &written, &full, &view);
             lap("strip view", &t);
-            let etag = hex::encode(md5_digest(&risusave::encode_legacy(&view)));
+            let view_bytes = Bytes::from(risusave::encode_legacy(&view));
+            let etag = hex::encode(md5_digest(&view_bytes));
             let mut hashes = RootHashes::build(&view);
             let server_hash = hex(hashes.compose(&view));
             let (kh, ch, dup) = hash_diagnostics(&view, &mut hashes);
@@ -261,6 +333,7 @@ pub async fn write_db(s: AppState, h: HeaderMap, body: Bytes) -> Resp {
             extra.insert("characterHashes", ch);
             extra.insert("duplicateCharIds", dup);
             ctx.set_cache(st, view.clone(), Some(hashes));
+            ctx.cache_encoded_view(st, view.clone(), view_bytes, etag.clone());
             lap("etag+hashes", &t);
             Ok(Ok((view, etag, Value::from(extra))))
         })();
@@ -705,55 +778,200 @@ fn send_chat(h: &HeaderMap, chat: &Value, cache_ctx: Option<(&str, &str)>) -> Re
 }
 
 pub async fn chat_content_get(State(s): State<AppState>, Path((cha, idx)): Path<(String, String)>, req: Request) -> Resp {
+    enum ChatPlan {
+        Ready { chat: Value, cache_id: Option<String> },
+        RowBlob { key: String, hash: String, id: String },
+        Resp(Resp),
+        Fallback,
+    }
     if let Err(r) = s.check_auth(req.headers()) {
         return r;
     }
     let h = req.headers().clone();
     let expected = header_str(&h, "x-chat-id").filter(|v| !v.is_empty()).map(str::to_string);
     let index = parse_int(&idx);
-    s.with_db(move |ctx, st| {
-        let r = (|| -> Result<Resp, DbError> {
-            if let Some(id) = &expected {
-                if let Some(mut body) = ctx.deferred_chat(st, &cha, id)? {
-                    if !ctx.restore_cold_chat(&mut body) {
-                        return Ok(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"})));
+    let cha1 = cha.clone();
+    let expected1 = expected.clone();
+    let plan = s
+        .with_db(move |ctx, st| -> Result<ChatPlan, DbError> {
+            ctx.refuse_if_locked()?;
+            // On a cold or recently-trimmed row store, load only the view + lazy_rows
+            // instead of falling through to ensure_chat_store (which decodes every chat).
+            // Never short-circuit to 404 when retained_chats still hold in-memory
+            // unlisted posts or pending activations (e.g. on an empty Rows document
+            // after release_all_caches) that ensure_chat_store must restore.
+            if st.chat_store.is_none()
+                && !st.has_lazy_rows()
+                && st.cache.is_none()
+                && !st.has_retained_chats()
+                && ctx.doc.kind() != crate::doc_store::DocKind::Legacy
+                && !ctx.load_cache_if_missing(st, false)?
+            {
+                return Ok(ChatPlan::Resp(express::json(404, &serde_json::json!({"error": "Database not found"}))));
+            }
+            let lookup_id = expected1.clone().or_else(|| {
+                let i = index?;
+                let view = st.cache.as_ref()?;
+                if !st.has_lazy_rows() && st.chat_store.is_none() {
+                    return None;
+                }
+                view.get("characters")
+                    .as_arr()?
+                    .iter()
+                    .find(|c| c.get("chaId").as_str() == Some(cha1.as_str()))?
+                    .get("chats")
+                    .at(i)
+                    .get("id")
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            if let Some(id) = lookup_id {
+                match ctx.plan_deferred_chat(st, &cha1, &id)? {
+                    crate::db::DeferredChatPlan::InMemory(chat) => {
+                        return Ok(ChatPlan::Ready { chat, cache_id: Some(id) });
                     }
-                    return Ok(send_chat(&h, &body, Some((cha.as_str(), id.as_str()))));
+                    crate::db::DeferredChatPlan::DiskRow { key, hash } => {
+                        return Ok(ChatPlan::RowBlob { key, hash, id });
+                    }
+                    crate::db::DeferredChatPlan::Missing => {}
+                }
+                if ctx.can_direct_read_chat_row(st) {
+                    if let Some((key, hash)) = crate::doc_rows::chat_row_hash(&ctx.kv, &cha1, &id)? {
+                        return Ok(ChatPlan::RowBlob { key, hash, id });
+                    }
+                }
+                if let Some(chat) = st.chat_store.as_mut().and_then(|s| s.get_mut(&cha1)).and_then(|m| m.get_mut(&id)) {
+                    if ctx.is_cold_chat(chat) && !ctx.restore_cold_chat(chat) {
+                        return Ok(ChatPlan::Resp(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
+                    }
+                    return Ok(ChatPlan::Ready { chat: chat.clone(), cache_id: Some(id) });
+                }
+            }
+            Ok(ChatPlan::Fallback)
+        })
+        .await;
+    let plan = match plan {
+        Ok(p) => p,
+        Err(e) => return err500(e),
+    };
+    match plan {
+        ChatPlan::Resp(resp) => return resp,
+        ChatPlan::Ready { mut chat, cache_id } => {
+            let db = s.db.clone();
+            return match tokio::task::spawn_blocking(move || {
+                if db.is_cold_chat(&chat) && !db.restore_cold_chat(&mut chat) {
+                    return express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}));
+                }
+                send_chat(&h, &chat, cache_id.as_deref().map(|id| (cha.as_str(), id)))
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(e) => err500(format!("chat encode task failed: {e}")),
+            };
+        }
+        ChatPlan::RowBlob { key, hash, id } => {
+            let db = s.db.clone();
+            let h2 = h.clone();
+            let cha2 = cha.clone();
+            let decoded = tokio::task::spawn_blocking(move || -> Result<Option<Resp>, DbError> {
+                // Content-addressed blob fetch + SHA-256 + msgpack decode + encode
+                // all run outside `storage_queue`. If a concurrent write+GC deleted
+                // this old blob, return Ok(None) to fall back and read the latest row.
+                let Some(raw) = crate::doc_rows::read_blob_unlocked(&db.kv, &hash)? else {
+                    return Ok(None);
+                };
+                let mut body = crate::doc_rows::RowSource::decode(&key, &Bytes::from(raw), true)?;
+                if body.get("id").as_str() != Some(id.as_str()) || !body.get("message").is_arr() || body.get("_stub").truthy() {
+                    return Err("chat body does not match its row".to_owned().into());
+                }
+                if db.is_cold_chat(&body) && !db.restore_cold_chat(&mut body) {
+                    return Ok(Some(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
+                }
+                Ok(Some(send_chat(&h2, &body, Some((cha2.as_str(), id.as_str())))))
+            })
+            .await;
+            match decoded {
+                Ok(Ok(Some(resp))) => return resp,
+                Ok(Ok(None)) => {} // concurrent GC of old hash: fall through to Fallback under queue
+                Ok(Err(e)) => return err500(e),
+                Err(e) => return err500(format!("chat read task failed: {e}")),
+            }
+        }
+        ChatPlan::Fallback => {}
+    }
+
+    let cha2 = cha.clone();
+    let fallback = s
+        .with_db(move |ctx, st| -> Result<Result<(Value, Option<String>), Resp>, DbError> {
+            // If a dirty PATCH is pending on `st.cache` (e.g. deleting or replacing
+            // a chat), flush it before falling back to disk / `ensure_chat_store`
+            // so we never serve the stale pre-PATCH body.
+            if ctx.persist_pending() && !ctx.has_clean_row_view(st) && st.cache.is_some() {
+                ctx.flush_pending(st)?;
+            }
+            if let Some(id) = &expected {
+                if let Some(mut body) = ctx.deferred_chat(st, &cha2, id)? {
+                    if ctx.is_cold_chat(&body) && !ctx.restore_cold_chat(&mut body) {
+                        return Ok(Err(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
+                    }
+                    return Ok(Ok((body, Some(id.clone()))));
                 }
             }
             ctx.ensure_chat_store(st)?;
             if let Some(id) = &expected {
-                let found = st.chat_store.as_mut().and_then(|s| s.get_mut(&cha)).and_then(|m| m.get_mut(id));
+                let found = st.chat_store.as_mut().and_then(|s| s.get_mut(&cha2)).and_then(|m| m.get_mut(id));
                 if let Some(chat) = found {
-                    if !ctx.restore_cold_chat(chat) {
-                        return Ok(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"})));
+                    if ctx.is_cold_chat(chat) && !ctx.restore_cold_chat(chat) {
+                        return Ok(Err(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
                     }
-                    return Ok(send_chat(&h, chat, Some((cha.as_str(), id.as_str()))));
+                    return Ok(Ok((chat.clone(), Some(id.clone()))));
                 }
             }
+            if ctx.doc.kind() != crate::doc_store::DocKind::Legacy {
+                return match crate::doc_rows::read_chat_at_index(&ctx.kv, &cha2, index, expected.as_deref())? {
+                    crate::doc_rows::ChatAtIndex::NoDb => Ok(Err(express::json(404, &serde_json::json!({"error": "Database not found"})))),
+                    crate::doc_rows::ChatAtIndex::NotFound => Ok(Err(express::json(404, &serde_json::json!({"error": "Chat not found"})))),
+                    crate::doc_rows::ChatAtIndex::IdMismatch => Ok(Err(express::json(409, &serde_json::json!({"error": "Chat ID mismatch — index may have shifted"})))),
+                    crate::doc_rows::ChatAtIndex::Found(mut chat) => {
+                        if ctx.is_cold_chat(&chat) && !ctx.restore_cold_chat(&mut chat) {
+                            return Ok(Err(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
+                        }
+                        let cid = expected.clone().or_else(|| chat.get("id").as_str().map(str::to_string));
+                        Ok(Ok((chat, cid)))
+                    }
+                };
+            }
             let Some(raw) = ctx.doc.read_encoded()? else {
-                return Ok(express::json(404, &serde_json::json!({"error": "Database not found"})));
+                return Ok(Err(express::json(404, &serde_json::json!({"error": "Database not found"}))));
             };
             let db = risusave::decode(&Bytes::from(raw), &DecodeOptions::default())?;
-            let ch = db.get("characters").as_arr().and_then(|a| a.iter().find(|c| c.get("chaId").as_str() == Some(cha.as_str())).cloned());
+            let ch = db.get("characters").as_arr().and_then(|a| a.iter().find(|c| c.get("chaId").as_str() == Some(cha2.as_str())).cloned());
             let mut chat = match (ch, index) {
                 (Some(c), Some(i)) if c.get("chats").at(i).truthy() => c.get("chats").at(i).clone(),
-                _ => return Ok(express::json(404, &serde_json::json!({"error": "Chat not found"}))),
+                _ => return Ok(Err(express::json(404, &serde_json::json!({"error": "Chat not found"})))),
             };
             if let Some(id) = &expected {
                 if chat.get("id").as_str() != Some(id.as_str()) {
-                    return Ok(express::json(409, &serde_json::json!({"error": "Chat ID mismatch — index may have shifted"})));
+                    return Ok(Err(express::json(409, &serde_json::json!({"error": "Chat ID mismatch — index may have shifted"}))));
                 }
             }
-            if !ctx.restore_cold_chat(&mut chat) {
-                return Ok(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"})));
+            if ctx.is_cold_chat(&chat) && !ctx.restore_cold_chat(&mut chat) {
+                return Ok(Err(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
             }
-            let cid = expected.as_deref().or_else(|| chat.get("id").as_str());
-            Ok(send_chat(&h, &chat, cid.map(|id| (cha.as_str(), id))))
-        })();
-        r.unwrap_or_else(err500)
-    })
-    .await
+            let cid = expected.clone().or_else(|| chat.get("id").as_str().map(str::to_string));
+            Ok(Ok((chat, cid)))
+        })
+        .await;
+    match fallback {
+        Ok(Err(resp)) => resp,
+        Ok(Ok((chat, cid))) => match tokio::task::spawn_blocking(move || send_chat(&h, &chat, cid.as_deref().map(|id| (cha.as_str(), id)))).await {
+            Ok(resp) => resp,
+            Err(e) => err500(format!("chat encode task failed: {e}")),
+        },
+        Err(e) => err500(e),
+    }
 }
 
 fn parse_int(s: &str) -> Option<usize> {
@@ -777,19 +995,31 @@ pub async fn chat_content_post(State(s): State<AppState>, Path((cha, _idx)): Pat
     };
     let h = parts.headers;
     let expected = header_str(&h, "x-chat-id").filter(|v| !v.is_empty()).map(str::to_string);
+    // Decode incoming binary chat payloads outside `storage_queue`.
+    let decoded = match body {
+        JsBody::Raw(b) => match tokio::task::spawn_blocking(move || risusave::decode(&b, &DecodeOptions::default())).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) => return express::json(400, &serde_json::json!({"error": "Invalid binary chat data"})),
+            Err(e) => return err500(format!("chat decode task failed: {e}")),
+        },
+        JsBody::Json(v) => v,
+        JsBody::Text(t) => Value::from(t),
+        JsBody::Empty => Value::new_obj(),
+    };
+    let Some(chat_id) = expected.filter(|_| decoded.truthy()) else {
+        return express::json(400, &serde_json::json!({"error": "Chat data and x-chat-id required"}));
+    };
     s.with_db(move |ctx, st| {
-        let mut chat = match body {
-            JsBody::Raw(b) => match risusave::decode(&b, &DecodeOptions::default()) {
-                Ok(v) => v,
-                Err(_) => return express::json(400, &serde_json::json!({"error": "Invalid binary chat data"})),
-            },
-            JsBody::Json(v) => v,
-            JsBody::Text(t) => Value::from(t),
-            JsBody::Empty => Value::new_obj(),
-        };
-        let Some(chat_id) = expected.filter(|_| chat.truthy()) else {
-            return express::json(400, &serde_json::json!({"error": "Chat data and x-chat-id required"}));
-        };
+        let mut chat = decoded;
+        if st.chat_store.is_none()
+            && !st.has_lazy_rows()
+            && st.cache.is_none()
+            && ctx.doc.kind() != crate::doc_store::DocKind::Legacy
+        {
+            if let Err(e) = ctx.load_cache_if_missing(st, false) {
+                return err500(e);
+            }
+        }
         let deferred = chat.get("id").as_str() == Some(chat_id.as_str()) && chat.get("message").is_arr()
             && !chat.get("_stub").truthy() && ctx.has_deferred_chat(st, &cha, &chat_id);
         if !deferred {
@@ -1461,4 +1691,524 @@ pub async fn archive_delete(State(s): State<AppState>, Path(cha): Path<String>, 
         r.unwrap_or_else(err500)
     })
     .await
+}
+
+#[cfg(test)]
+mod perf_regression_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::server::{build_app, init_state, runtime};
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_cfg(dir: &std::path::Path) -> Config {
+        let env = [
+            ("PORT", "0"),
+            ("POCKETRISU_HOST", "127.0.0.1"),
+            ("RISU_UPDATE_CHECK", "false"),
+            ("RISU_TUNNEL_DISABLED", "true"),
+            ("RISUPOST_DOC_FORMAT", "rows"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        Config::from_map(env, dir.to_path_buf())
+    }
+
+    async fn req_raw(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> (u16, HeaderMap, Bytes) {
+        let mut b = http::Request::builder().method(method).uri(path).header("x-session-id", "perf-test");
+        if let Some(t) = token {
+            b = b.header("risu-auth", t);
+        }
+        for (k, v) in extra_headers {
+            b = b.header(*k, *v);
+        }
+        let mut req = b.header("content-length", body.len()).body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50001))));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes)
+    }
+
+    fn make_chat(id: &str, text: &str) -> Value {
+        jsobj! {
+            "id" => id,
+            "name" => format!("Chat {id}"),
+            "message" => Value::from(vec![
+                jsobj! {"role" => "user", "data" => text, "chatId" => format!("m-{id}-0"), "time" => 1.0},
+                jsobj! {"role" => "char", "data" => format!("reply-{text}"), "chatId" => format!("m-{id}-1"), "time" => 2.0}
+            ]),
+            "note" => "",
+            "localLore" => Value::new_arr(),
+            "lastDate" => 1_700_000_000_000.0
+        }
+    }
+
+    fn large_row_doc(with_inline_wide_chat: bool) -> Value {
+        let chars: Vec<Value> = (0..6)
+            .map(|ci| {
+                let mut chats: Vec<Value> = (0..3).map(|k| make_chat(&format!("c{ci}-{k}"), &format!("hello-{ci}-{k}"))).collect();
+                if with_inline_wide_chat && ci == 5 {
+                    let mut wide = make_chat("wide-inline", "wide-msg");
+                    for x in 0..70 {
+                        wide.set(&format!("k{x}"), Value::Num(x as f64));
+                    }
+                    chats.push(wide);
+                }
+                jsobj! {
+                    "chaId" => format!("c{ci}"),
+                    "name" => format!("Char {ci}"),
+                    "desc" => "desc",
+                    "chats" => Value::from(chats)
+                }
+            })
+            .collect();
+        jsobj! {
+            "characters" => Value::from(chars),
+            "botPresets" => Value::from(vec![jsobj! {"id" => "p1", "name" => "Default"}]),
+            "pluginCustomStorage" => Value::new_obj(),
+            "language" => "ko"
+        }
+    }
+
+    async fn setup_auth(app: &axum::Router) -> String {
+        let pw = "0123456789abcdef";
+        let (st, _, _) = req_raw(
+            app,
+            "POST",
+            "/api/set_password",
+            None,
+            &[("content-type", "application/json")],
+            Bytes::from(serde_json::json!({"password": pw}).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _, body) = req_raw(
+            app,
+            "POST",
+            "/api/login",
+            None,
+            &[("content-type", "application/json")],
+            Bytes::from(serde_json::json!({"password": pw}).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        v["token"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn read_db_and_chat_content_fast_paths_avoid_full_hydration() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-perf-routes-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = tokio::task::spawn_blocking({
+                let dir = folder.0.clone();
+                move || init_state(test_cfg(&dir))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+            let doc = large_row_doc(false);
+            state.db.doc.write(&state.db.doc.prepare(&doc)).unwrap();
+            let app = build_app(state.clone());
+            let token = setup_auth(&app).await;
+            let db_hex = hex::encode(DB_BLOB_KEY.as_bytes());
+
+            // 1. First GET /api/read returns 200 + ETag and enters lazy_rows without chat_store.
+            let (st, hdrs, bytes) = req_raw(&app, "GET", "/api/read", Some(&token), &[("file-path", &db_hex)], Bytes::new()).await;
+            assert_eq!(st, 200);
+            assert!(!bytes.is_empty());
+            let etag = hdrs.get("x-db-etag").unwrap().to_str().unwrap().to_string();
+            assert!(state.with_db(|_, st| st.chat_store.is_none()).await);
+
+            // 2. Simulate mobile view_bytes trim: conditional GET /api/read returns 304
+            //    from cached view_etag without re-encoding view_bytes.
+            state.with_db(|ctx, st| ctx.release_derived(st)).await;
+            let (st, _, body304) = req_raw(
+                &app,
+                "GET",
+                "/api/read",
+                Some(&token),
+                &[("file-path", &db_hex), ("if-none-match", &format!("W/\"{etag}\""))],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, 304);
+            assert!(body304.is_empty());
+            assert!(state.with_db(|ctx, st| ctx.cached_view_bytes(st).is_none()).await);
+
+            // 3. After full cache eviction (e.g. mobile VACUUM), GET /api/chat-content
+            //    loads view + lazy_rows and serves the single chat without materializing chat_store.
+            state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+            let (st, _, chat_bytes) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c2/1",
+                Some(&token),
+                &[("x-chat-id", "c2-1")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let decoded = risusave::decode(&chat_bytes, &DecodeOptions::default()).unwrap();
+            assert_eq!(decoded.get("message").at(0).get("data").as_str(), Some("hello-2-1"));
+            assert!(state.with_db(|_, st| st.chat_store.is_none()).await, "cold chat read must stay lazy");
+
+            // 4. Index-only GET (no x-chat-id), 409 mismatch, and 404 missing stay lazy / fast.
+            let (st, _, idx_bytes) = req_raw(&app, "GET", "/api/chat-content/c1/2", Some(&token), &[], Bytes::new()).await;
+            assert_eq!(st, 200);
+            let decoded = risusave::decode(&idx_bytes, &DecodeOptions::default()).unwrap();
+            assert_eq!(decoded.get("id").as_str(), Some("c1-2"));
+            assert!(state.with_db(|_, st| st.chat_store.is_none()).await, "index-only GET on lazy view stays lazy");
+
+            // 5. Cold POST /api/chat-content stays lazy without materializing chat_store.
+            state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+            let updated_chat = make_chat("c0-0", "updated-cold-post");
+            let encoded_post = Bytes::from(risusave::encode_legacy(&updated_chat));
+            let (st, _, _) = req_raw(
+                &app,
+                "POST",
+                "/api/chat-content/c0/0",
+                Some(&token),
+                &[
+                    ("content-type", "application/octet-stream"),
+                    ("x-chat-id", "c0-0"),
+                    ("x-user-active", "1"),
+                ],
+                encoded_post,
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(state.with_db(|_, st| st.chat_store.is_none()).await, "cold chat POST must stay lazy");
+
+            // Reading back immediately returns the staged write.
+            let (st, _, got_bytes) = req_raw(&app, "GET", "/api/chat-content/c0/0", Some(&token), &[("x-chat-id", "c0-0")], Bytes::new()).await;
+            assert_eq!(st, 200);
+            let got = risusave::decode(&got_bytes, &DecodeOptions::default()).unwrap();
+            assert_eq!(got.get("message").at(0).get("data").as_str(), Some("updated-cold-post"));
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn direct_row_chat_read_works_when_lazy_rows_is_disabled_by_inline_chat() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-perf-direct-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = tokio::task::spawn_blocking({
+                let dir = folder.0.clone();
+                move || init_state(test_cfg(&dir))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+            let doc = large_row_doc(true); // includes a 70-key inline chat so lazy_rows is None
+            state.db.doc.write(&state.db.doc.prepare(&doc)).unwrap();
+            let app = build_app(state.clone());
+            let token = setup_auth(&app).await;
+
+            // Load view only (without spawning warm_chat_store) to verify direct PK row read.
+            state.with_db(|ctx, st| assert!(ctx.load_cache_if_missing(st, false).unwrap())).await;
+            assert!(state.with_db(|ctx, st| ctx.can_direct_read_chat_row(st)).await);
+
+            let (st, _, bytes) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c3/2",
+                Some(&token),
+                &[("x-chat-id", "c3-2")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let got = risusave::decode(&bytes, &DecodeOptions::default()).unwrap();
+            assert_eq!(got.get("message").at(0).get("data").as_str(), Some("hello-3-2"));
+            assert!(state.with_db(|_, st| st.chat_store.is_none()).await, "direct split-row read avoids full hydration");
+
+            // 409 mismatch & 404 missing on row store work cleanly.
+            let (st, _, _) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c3/0",
+                Some(&token),
+                &[("x-chat-id", "wrong-id")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, 409);
+
+            let (st, _, _) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c3/99",
+                Some(&token),
+                &[("x-chat-id", "missing-id")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, 404);
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn read_db_encode_and_concurrent_ensure_chat_store_do_not_deadlock() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-warm-deadlock-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = tokio::task::spawn_blocking({
+                let dir = folder.0.clone();
+                move || init_state(test_cfg(&dir))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+            // Inline wide chat disables lazy_rows so claim_warm returns Some((raw, filler));
+            // add ~3 MiB of non-chat view payload so ReadPlan::Encode spends real time in spawn_blocking.
+            let mut doc = large_row_doc(true);
+            doc.set("bigSetting", Value::from("x".repeat(3 * 1024 * 1024)));
+            state.db.doc.write(&state.db.doc.prepare(&doc)).unwrap();
+            let app = build_app(state.clone());
+            let token = setup_auth(&app).await;
+            let db_hex = hex::encode(DB_BLOB_KEY.as_bytes());
+
+            for delay_ms in [1u64, 3, 6] {
+                state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+                let app1 = app.clone();
+                let tok1 = token.clone();
+                let hex1 = db_hex.clone();
+                let read_task = tokio::spawn(async move {
+                    req_raw(&app1, "GET", "/api/read", Some(&tok1), &[("file-path", &hex1)], Bytes::new()).await
+                });
+                let st2 = state.clone();
+                let ensure_task = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    st2.with_db(|ctx, st| ctx.ensure_chat_store(st)).await
+                });
+
+                let (read_res, ensure_res) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(read_task, ensure_task)
+                })
+                .await
+                .expect("read_db + ensure_chat_store deadlocked");
+                let (status, _, body) = read_res.unwrap();
+                assert_eq!(status, 200);
+                assert!(!body.is_empty());
+                ensure_res.unwrap().unwrap();
+                assert!(state.with_db(|_, st| st.chat_store.is_some()).await);
+            }
+
+            // Cancellation safety: aborting read_db mid-encode must never wedge ensure_chat_store.
+            state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+            let app1 = app.clone();
+            let tok1 = token.clone();
+            let hex1 = db_hex.clone();
+            let read_task = tokio::spawn(async move {
+                req_raw(&app1, "GET", "/api/read", Some(&tok1), &[("file-path", &hex1)], Bytes::new()).await
+            });
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            read_task.abort();
+            let _ = read_task.await;
+            let ensure_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                state.with_db(|ctx, st| ctx.ensure_chat_store(st)),
+            )
+            .await
+            .expect("ensure_chat_store deadlocked after aborted read_db");
+            ensure_res.unwrap();
+            assert!(state.with_db(|_, st| st.chat_store.is_some()).await);
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn dirty_patch_deleting_or_replacing_chat_does_not_serve_stale_disk_row() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-dirty-patch-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = tokio::task::spawn_blocking({
+                let dir = folder.0.clone();
+                move || init_state(test_cfg(&dir))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+            let doc = large_row_doc(true); // lazy_rows is None -> direct row read path
+            state.db.doc.write(&state.db.doc.prepare(&doc)).unwrap();
+            let app = build_app(state.clone());
+            let token = setup_auth(&app).await;
+            let db_hex = hex::encode(DB_BLOB_KEY.as_bytes());
+
+            // Load view only and verify direct read is initially eligible.
+            let expected_hash = state
+                .with_db(|ctx, st| {
+                    assert!(ctx.load_cache_if_missing(st, false).unwrap());
+                    assert!(ctx.can_direct_read_chat_row(st));
+                    hex(ctx.view_hash(st).unwrap())
+                })
+                .await;
+
+            // Dirty PATCH: delete c3-2 and replace c3-1 with a new full chat body.
+            let replacement = serde_json::json!({
+                "id": "c3-1",
+                "name": "Replaced c3-1",
+                "message": [{"role": "user", "data": "replaced-by-patch", "chatId": "m-rep-0", "time": 10.0}],
+                "note": "",
+                "localLore": [],
+                "lastDate": 1_700_000_000_123.0
+            });
+            let patch_body = serde_json::json!({
+                "expectedHash": expected_hash,
+                "patch": [
+                    {"op": "remove", "path": "/characters/3/chats/2"},
+                    {"op": "replace", "path": "/characters/3/chats/1", "value": replacement}
+                ]
+            });
+            let (st, _, resp_bytes) = req_raw(
+                &app,
+                "POST",
+                "/api/patch",
+                Some(&token),
+                &[
+                    ("file-path", &db_hex),
+                    ("content-type", "application/json"),
+                    ("x-user-active", "1"),
+                ],
+                Bytes::from(patch_body.to_string()),
+            )
+            .await;
+            assert_eq!(st, 200, "patch failed: {}", String::from_utf8_lossy(&resp_bytes));
+
+            // Before the debounced persist runs, direct row reads MUST be disabled.
+            assert!(
+                !state.with_db(|ctx, st| ctx.can_direct_read_chat_row(st)).await,
+                "dirty PATCH must disable can_direct_read_chat_row"
+            );
+
+            // Deleted chat c3-2 must NOT return stale on-disk body.
+            let (st_del, _, _) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c3/2",
+                Some(&token),
+                &[("x-chat-id", "c3-2")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st_del, 404, "deleted chat must not serve stale on-disk row");
+
+            // Replaced chat c3-1 must return the new body, not stale disk "hello-3-1".
+            let (st_rep, _, rep_bytes) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c3/1",
+                Some(&token),
+                &[("x-chat-id", "c3-1")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st_rep, 200);
+            let got = risusave::decode(&rep_bytes, &DecodeOptions::default()).unwrap();
+            assert_eq!(got.get("message").at(0).get("data").as_str(), Some("replaced-by-patch"));
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn empty_rows_doc_retained_unlisted_post_survives_release_all_caches_on_chat_content_get() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-empty-retained-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = tokio::task::spawn_blocking({
+                let dir = folder.0.clone();
+                move || init_state(test_cfg(&dir))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+            // Empty Rows document (no doc/root written yet).
+            assert_eq!(state.db.doc.size().unwrap(), None);
+            let app = build_app(state.clone());
+            let token = setup_auth(&app).await;
+
+            // POST an unlisted chat on the empty Rows store.
+            let posted = make_chat("unlisted-empty-0", "kept-across-eviction");
+            let encoded = Bytes::from(risusave::encode_legacy(&posted));
+            let (st, _, _) = req_raw(
+                &app,
+                "POST",
+                "/api/chat-content/c0/0",
+                Some(&token),
+                &[
+                    ("content-type", "application/octet-stream"),
+                    ("x-chat-id", "unlisted-empty-0"),
+                    ("x-user-active", "1"),
+                ],
+                encoded,
+            )
+            .await;
+            assert_eq!(st, 200);
+
+            // Evict caches (moves unlisted_posts into retained_chats, drops chat_store).
+            state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+            assert!(state.with_db(|_, st| st.chat_store.is_none() && st.cache.is_none()).await);
+
+            // GET must restore retained_chats and return 200, not early 404.
+            let (st, _, body) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c0/0",
+                Some(&token),
+                &[("x-chat-id", "unlisted-empty-0")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st, 200, "retained unlisted post on empty Rows doc must not 404");
+            let got = risusave::decode(&body, &DecodeOptions::default()).unwrap();
+            assert_eq!(got.get("message").at(0).get("data").as_str(), Some("kept-across-eviction"));
+
+            // Non-existent chat on the still-empty Rows doc still returns 404.
+            let (st_missing, _, _) = req_raw(
+                &app,
+                "GET",
+                "/api/chat-content/c0/1",
+                Some(&token),
+                &[("x-chat-id", "no-such-chat")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st_missing, 404);
+        });
+        drop(rt);
+    }
 }

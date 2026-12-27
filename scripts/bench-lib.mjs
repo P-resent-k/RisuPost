@@ -20,7 +20,9 @@ import { createRequire } from 'node:module'
 try { os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL) } catch { }
 
 export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-export const W1 = path.join(REPO, '.claude/scratch/0.8.0/w1')
+export const W1 = process.env.RISUPOST_BENCH_DIR
+    ? path.resolve(process.env.RISUPOST_BENCH_DIR)
+    : path.join(REPO, '.claude/scratch/0.8.0/w1')
 export const DEFAULT_SERVER = process.env.RISUPOST_BENCH_SERVER
     ? path.resolve(process.env.RISUPOST_BENCH_SERVER)
     : path.join(REPO, 'server/rust/target/release', process.platform === 'win32' ? 'risupost-server.exe' : 'risupost-server')
@@ -75,7 +77,7 @@ export async function startServer({ exe = DEFAULT_SERVER, port, data, appRoot, e
     const env = {
         ...process.env, PORT: String(port), POCKETRISU_HOST: '127.0.0.1', POCKETRISU_APP_ROOT: appRoot,
         RISU_UPDATE_CHECK: 'false', RISU_TUNNEL_DISABLED: 'true', RISUPOST_DEFAULT_DATA_DIR: data,
-        RISUPOST_EXIT_ON_STDIN_CLOSE: '1', POCKETRISU_SYNC_INTERVAL_MS: '86400000',
+        RISUPOST_EXIT_ON_STDIN_CLOSE: '1', POCKETRISU_SYNC_INTERVAL_MS: '86400000', RISUPOST_SYNC_LOOPBACK_ONLY: '1',
         POCKETRISU_SYNC_DISCOVERY_PORT: String(port + 7), POCKETRISU_SHELL_TOKEN: shellToken,
         ...extraEnv,
     }

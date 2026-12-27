@@ -305,15 +305,20 @@ impl Kv {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Like `lock`, but let a reader choose another connection if this one is busy.
+    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, Connection>> {
+        match self.conn.try_lock() {
+            Ok(c) => Some(c),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// `PRAGMA shrink_memory` on the main connection (drops its page cache;
     /// SQLite reloads pages on demand). Skipped, returning false, when the
     /// connection is busy: memory-pressure callers must not wait on a query.
     pub fn try_shrink_memory(&self) -> bool {
-        let c = match self.conn.try_lock() {
-            Ok(c) => c,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
+        let Some(c) = self.try_lock() else { return false };
         c.execute_batch("PRAGMA shrink_memory").is_ok()
     }
 
@@ -1069,6 +1074,7 @@ pub mod raw {
                 .prepare_cached(
                     "SELECT key, CASE WHEN typeof(value) = 'blob' AND LENGTH(value) = 13 AND value = ? \
                      THEN COALESCE((SELECT SUM(LENGTH(c.data)) FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = kv.key), LENGTH(value)) \
+                     WHEN typeof(value) = 'text' THEN LENGTH(CAST(value AS BLOB)) \
                      ELSE LENGTH(value) END as size \
                      FROM kv WHERE key >= ? AND key < ?",
                 )?
@@ -1078,6 +1084,7 @@ pub mod raw {
                 .prepare_cached(
                     "SELECT key, CASE WHEN typeof(value) = 'blob' AND LENGTH(value) = 13 AND value = ? \
                      THEN COALESCE((SELECT SUM(LENGTH(c.data)) FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = kv.key), LENGTH(value)) \
+                     WHEN typeof(value) = 'text' THEN LENGTH(CAST(value AS BLOB)) \
                      ELSE LENGTH(value) END as size \
                      FROM kv WHERE key LIKE ? ESCAPE '\\'",
                 )?

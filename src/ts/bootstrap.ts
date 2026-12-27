@@ -1,5 +1,6 @@
 import { standaloneWeb } from './web/standalone'
 import { afterFirstPaint } from './gui/firstPaint'
+import { assignBootCharacterIds } from './storage/bootCharacterIds'
 import { migrateLegacyTrash } from "./characterArchive";
 import { changeFullscreen, checkNullish } from "./util"
 import { v4 as uuidv4 } from 'uuid';
@@ -13,6 +14,7 @@ import { isNewStorageFormatError } from "./storage/newStorageFormat";
 import { recordDbTransferSize } from "./transferSize";
 import { mobileShell, mobilePluginBoot } from './native/mobileWork'
 import { loadPlugins } from "./plugins/plugins.svelte";
+import { takeReopenTarget } from "./sync/editorEntry";
 import { alertError, alertMd, waitAlert, alertConfirm, alertInput, notifyInfo } from "./alert";
 import { autoEnablePlainDisplay } from "./gui/plainDisplay.svelte";
 import { characterURLImport } from "./characterCards";
@@ -32,6 +34,7 @@ import {
     forageStorage,
     saveDb,
     setPatchSyncBaseline,
+    setPatchSyncBaselineBytes,
     getDbBackups,
     checkCharOrder
 } from "./globalApi.svelte";
@@ -78,6 +81,9 @@ export async function loadData() {
                 }
             } catch { /* sessionStorage unavailable */ }
             let createdFreshDatabase = false
+            let checkedCharacters: ReturnType<typeof assignBootCharacterIds> | undefined
+            let bootReminderPrefetch: Promise<boolean> | null = null
+            const safeModeBoot = isSafeModeBoot()
             if (standaloneWeb) {
                 bootMark('import-status')
                 await forageStorage.Init()
@@ -90,8 +96,9 @@ export async function loadData() {
                 for (const char of normalized.characters) {
                     char.chats = convertStubsToPlaceholders(char.chats)
                 }
+                checkedCharacters = assignBootCharacterIds(normalized.characters)
+                checkCharOrder(normalized)
                 setDatabaseLite(normalized)
-                checkCharOrder()
                 if (normalized.didFirstSetup) characterURLImport()
             } else {
                 await forageStorage.Init()
@@ -108,6 +115,14 @@ export async function loadData() {
                     skipBootReminder = true
                 }
 
+                // Overlap the lightweight boot-reminder status check with
+                // database.bin download + decode instead of waiting serially
+                // right before revealing the UI.
+                const bootReminderAbort = new AbortController()
+                if (!skipBootReminder) {
+                    bootReminderPrefetch = prefetchBootBackupReminder(bootReminderAbort.signal)
+                }
+
                 LoadingStatusState.text = "Loading Local Save File..."
                 let gotStorage: Uint8Array
                 if (bootFlags?.accountImportBlocking === false) {
@@ -115,6 +130,7 @@ export async function loadData() {
                     try {
                         gotStorage = await forageStorage.getItem('database/database.bin', true) as unknown as Uint8Array
                     } catch (error) {
+                        bootReminderAbort.abort()
                         if (isNewStorageFormatError(error)) {
                             newStorageFormatBlocking.set(true)
                             return
@@ -137,10 +153,12 @@ export async function loadData() {
                     bootMark('import-status')
                     bootMeasure('account-import-status', 'storage-init', 'import-status')
                     if (importStatus?.blocking) {
+                        bootReminderAbort.abort()
                         accountImportBlocking.set(true)
                         return
                     }
                     if ('error' in dbResult) {
+                        bootReminderAbort.abort()
                         // 0.8.6: data in 0.9.0+'s storage format. Stop here: no
                         // fresh database, no save loop, no plugins; only the notice.
                         if (isNewStorageFormatError(dbResult.error)) {
@@ -166,20 +184,28 @@ export async function loadData() {
                     if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw new Error('Invalid database root')
                     bootMark('decoded')
                     bootMeasure('decode', 'decode-begin', 'decoded')
-                    // setPatchSyncBaseline owns its defensive clone and must see the
-                    // raw decoded shape before format normalization or stub expansion.
-                    setPatchSyncBaseline(decoded)
+                    // Overlap plugin storage index fetch with DB normalization
+                    // when enabled plugins will need it.
+                    if (!safeModeBoot && Array.isArray((decoded as any).plugins) && (decoded as any).plugins.some((p: any) => p?.enabled)) {
+                        void import('./plugins/pluginStorageStore').then((m) => m.init()).catch(() => {})
+                    }
+                    // Capture boot IDs now and defer decoding the patch baseline
+                    // from raw bytes until after first paint (avoids cloning a
+                    // 120MB DB object graph synchronously on the boot path).
+                    setPatchSyncBaselineBytes(bytes, decoded)
                     bootMark('baseline-set')
                     bootMeasure('patch-baseline', 'decoded', 'baseline-set')
-                    // Prepare defaults, normalize format, and convert chat stubs on the plain
-                    // object BEFORE setDatabaseLite() so Svelte 5 proxies are built once.
+                    // Prepare defaults, normalize format, assign IDs, order, and convert
+                    // chat stubs on the plain object BEFORE setDatabaseLite() so Svelte 5
+                    // proxies are built once and never eagerly materialized for thousands of chats.
                     const prepared = prepareDatabase(decoded)
                     const normalized = await checkNewFormat(prepared)
                     for (const char of normalized.characters) {
                         char.chats = convertStubsToPlaceholders(char.chats)
                     }
+                    checkedCharacters = assignBootCharacterIds(normalized.characters)
+                    checkCharOrder(normalized)
                     setDatabaseLite(normalized)
-                    checkCharOrder()
                     bootMark('db-set')
                     bootMeasure('set-database', 'baseline-set', 'db-set')
                 }
@@ -270,7 +296,6 @@ export async function loadData() {
             bootMark('fresh-done')
             bootMeasure('fresh-database-setup', 'db-ready', 'fresh-done')
             LoadingStatusState.text = "Loading Plugins..."
-            const safeModeBoot = isSafeModeBoot()
             if (safeModeBoot) {
                 SafeModeStore.set(true)
             }
@@ -340,7 +365,7 @@ export async function loadData() {
             // the load briefly to ask whether to back up now. Skipped on
             // post-sync reloads and when shell-login already reported it off.
             try {
-                if (!standaloneWeb && !skipBootReminder) await maybeRunBootBackupReminder()
+                if (!standaloneWeb && !skipBootReminder) await maybeRunBootBackupReminder(bootReminderPrefetch)
             } catch (err) {
                 console.warn('[bootstrap] boot backup reminder failed:', err)
             }
@@ -389,9 +414,9 @@ export async function loadData() {
             // the canonical changeChar path so lazy chat hydration, toggles,
             // and chat UI initialization still run normally.
             try {
-                const lastChaId = db.nodeOnlyRestoreLastChat
+                const lastChaId = takeReopenTarget() ?? (db.nodeOnlyRestoreLastChat
                     ? localStorage.getItem('risu-last-active-character')
-                    : null
+                    : null)
                 const restoreIndex = lastChaId
                     ? DBState.db.characters.findIndex((char) => char?.chaId === lastChaId)
                     : -1
@@ -408,7 +433,7 @@ export async function loadData() {
             } catch { /* best effort only */ }
 
             startObserveDom()
-            assignIds()
+            assignBootCharacterIds(DBState.db.characters, checkedCharacters)
             registerModelDynamic()
             // Subscribe to edits now, defer the expensive baseline hashing
             // and housekeeping without depending on a visible window.
@@ -451,11 +476,30 @@ export async function loadData() {
  */
 async function fetchWithTimeout(input: RequestInfo, init: RequestInit = {}, ms = 5000): Promise<Response> {
     const controller = new AbortController()
+    const outerSignal = init.signal
+    const onOuterAbort = () => controller.abort()
+    if (outerSignal) {
+        if (outerSignal.aborted) controller.abort()
+        else outerSignal.addEventListener('abort', onOuterAbort, { once: true })
+    }
     const timer = setTimeout(() => controller.abort(), ms)
     try {
         return await fetch(input, { ...init, signal: controller.signal })
     } finally {
         clearTimeout(timer)
+        outerSignal?.removeEventListener('abort', onOuterAbort)
+    }
+}
+
+async function prefetchBootBackupReminder(signal?: AbortSignal): Promise<boolean> {
+    try {
+        const auth = await forageStorage.createAuth()
+        const res = await fetchWithTimeout('/api/backup/boot-reminder', { headers: { 'risu-auth': auth }, signal })
+        if (!res.ok) return false
+        const json = await res.json()
+        return !!json.enabled
+    } catch {
+        return false  // Non-fatal — skip the prompt if the endpoint is unreachable / slow.
     }
 }
 
@@ -464,17 +508,8 @@ async function fetchWithTimeout(input: RequestInfo, init: RequestInit = {}, ms =
  * confirm dialog before the main UI loads. Confirming runs SaveServerBackup
  * synchronously (its alertWait progress overlays the loading screen).
  */
-async function maybeRunBootBackupReminder() {
-    let enabled = false
-    try {
-        const auth = await forageStorage.createAuth()
-        const res = await fetchWithTimeout('/api/backup/boot-reminder', { headers: { 'risu-auth': auth } })
-        if (!res.ok) return
-        const json = await res.json()
-        enabled = !!json.enabled
-    } catch {
-        return  // Non-fatal — skip the prompt if the endpoint is unreachable / slow.
-    }
+async function maybeRunBootBackupReminder(prefetched?: Promise<boolean> | null) {
+    const enabled = prefetched ? await prefetched : await prefetchBootBackupReminder()
     if (!enabled) return
 
     // Best-effort stats fetch. The prompt component renders whatever we can
@@ -808,38 +843,5 @@ async function cleanChunks(allowed: () => boolean) {
             if (body?.error) message += ` ${body.error}`
         } catch { /* non-json error body */ }
         throw new Error(message)
-    }
-}
-
-
-/**
- * Assigns unique IDs to characters and chats.
- */
-function assignIds() {
-    if (!DBState?.db?.characters) {
-        return
-    }
-    const assignedIds = new Set<string>()
-    for (let i = 0; i < DBState.db.characters.length; i++) {
-        const cha = DBState.db.characters[i]
-        if (!cha.chaId) {
-            cha.chaId = uuidv4()
-        }
-        if (assignedIds.has(cha.chaId)) {
-            console.warn(`Duplicate chaId found: ${cha.chaId}. Assigning new ID.`);
-            cha.chaId = uuidv4();
-        }
-        assignedIds.add(cha.chaId)
-        for (let i2 = 0; i2 < cha.chats.length; i2++) {
-            const chat = cha.chats[i2]
-            if (!chat.id) {
-                chat.id = uuidv4()
-            }
-            if (assignedIds.has(chat.id)) {
-                console.warn(`Duplicate chat ID found: ${chat.id}. Assigning new ID.`);
-                chat.id = uuidv4();
-            }
-            assignedIds.add(chat.id)
-        }
     }
 }

@@ -109,7 +109,10 @@ final class RisuPostUITests: XCTestCase {
     }
 
     private func waitReadyOrStillLoaded(_ app: XCUIApplication) {
-        _ = app.descendants(matching: .any)["risupost.ready"].waitForExistence(timeout: 30)
+        XCTAssertTrue(app.descendants(matching: .any)["risupost.ready"].waitForExistence(timeout: 30),
+                      "the page did not become ready after returning to the foreground")
+        let retry = app.buttons["risupost.retry"]
+        XCTAssertFalse(retry.exists && retry.isHittable)
     }
 
     func test3RelaunchKeepsData() {
@@ -120,7 +123,15 @@ final class RisuPostUITests: XCTestCase {
         first.terminate()
         let app = launch(reset: false)
         waitReady(app, "09-relaunched")
+        // Return before the idle timer twice on the same server token, then
+        // give stale work time to fire before checking the resumed screen.
+        for _ in 0..<2 {
+            XCUIDevice.shared.press(.home)
+            app.activate()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        }
         Thread.sleep(forTimeInterval: 5)
+        waitReadyOrStillLoaded(app)
         shot(app, "10-relaunched-home")
         XCTAssertNil(webButton(app, Self.welcome), "the first-run choice came back: the saved data was not kept")
         XCTAssertNil(webButton(app, Self.startFresh), "the first-run choice came back: the saved data was not kept")

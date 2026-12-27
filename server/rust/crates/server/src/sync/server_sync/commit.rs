@@ -27,6 +27,14 @@ fn increment(c: &Connection, key: &str, threshold: usize) -> KvResult<()> {
     set(c, key, &Value::Num(n + 1.0), threshold)
 }
 
+fn has_document_in(c: &Connection, doc: &dyn crate::doc_store::DocStore) -> KvResult<bool> {
+    if doc.kind() == crate::doc_store::DocKind::Legacy {
+        c.prepare_cached("SELECT 1 FROM kv WHERE key=?")?.exists([crate::kv::DB_BLOB_KEY])
+    } else {
+        Ok(crate::doc_rows::read_meta(c)?.is_some_and(|m| m.get("doc").and_then(|d| d.as_bool()).unwrap_or(false)))
+    }
+}
+
 impl ServerHost<'_> {
     pub(super) fn commit(&self, document: bool, write: impl FnOnce(&Connection) -> KvResult<()>) -> Result<(), String> {
         self.ctx.refuse_if_locked().map_err(|e| e.message)?;
@@ -39,7 +47,6 @@ impl ServerHost<'_> {
         }
         let threshold = kv.threshold();
         let doc = &self.ctx.doc;
-        let has_document = document && doc.exists().map_err(|e| e.to_string())?;
         if !self.sync.writes_allowed() || self.pending.guard.as_ref().is_some_and(|guard| !guard()) {
             return Err("Sync paused before commit".into());
         }
@@ -48,6 +55,7 @@ impl ServerHost<'_> {
             if self.at.is_some_and(|stamp| !stamp.matches(self.ctx, at)) {
                 return Err(crate::doc_rows::kerr("sync source changed before commit"));
             }
+            let has_document = document && has_document_in(c, doc.as_ref())?;
             let mut undo = None;
             if has_document {
                 let version = format!("{}:{}", at.data, doc.generation());
@@ -59,7 +67,7 @@ impl ServerHost<'_> {
                     undo::snapshot(c, doc.as_ref())?;
                     let mut plugins = at.plugins.to_string();
                     if saved.as_ref().and_then(|v| v.get("plugins").as_str()) != Some(plugins.as_str()) {
-                        crate::plugin_storage::snapshot_to(c, SYNC_UNDO_ID)?;
+                        undo::snapshot_plugins(c)?;
                         plugins = revisions::Revisions::read(c)?.plugins.to_string();
                     }
                     undo = Some(jsobj! {"at" => now_ms(), "plugins" => plugins});

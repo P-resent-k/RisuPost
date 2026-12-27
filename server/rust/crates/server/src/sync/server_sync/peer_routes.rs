@@ -41,9 +41,11 @@ fn authorize_device(s: &Sync, h: &axum::http::HeaderMap) -> Result<Value, Resp> 
     let device = if token.is_empty() { None } else { s.meta("tokens").map(|t| t.get(&sha256_hex(token)).clone()).filter(|d| d.truthy()) };
     match device {
         Some(d) => {
-            let was_halted = {
+            let can_wake = !s.locked() && !s.updating() && s.paused_since().is_none();
+            let (was_halted, woke_peer) = {
                 let mut vol = s.vol.lock_or_recover();
-                vol.inbound_seen.insert(d.get("deviceId").as_str().unwrap_or("").to_string(), now_ms());
+                let did = d.get("deviceId").as_str().unwrap_or("");
+                vol.inbound_seen.insert(did.to_string(), now_ms());
                 vol.offline_strikes = 0;
                 vol.resume_epoch = vol.resume_epoch.wrapping_add(1);
                 let prev = vol.offline_halted;
@@ -51,10 +53,19 @@ fn authorize_device(s: &Sync, h: &axum::http::HeaderMap) -> Result<Value, Resp> 
                     vol.offline_halted = false;
                     vol.relocated_at.clear();
                 }
-                prev
+                let woke_peer = can_wake
+                    && !did.is_empty()
+                    && vol.retries.get_mut(did).is_some_and(|r| r.allow_inbound_wake(Instant::now()));
+                if woke_peer {
+                    vol.relocated_at.remove(did);
+                }
+                (prev, woke_peer)
             };
-            if was_halted {
+            if was_halted || woke_peer {
                 s.pass_wake.notify_one();
+            }
+            if was_halted {
+                s.notify_quiet();
                 s.standby_wake.notify_one();
                 s.question_wake.notify_one();
                 s.notify_ui();
@@ -107,6 +118,12 @@ async fn peer_gate(s: &Arc<Sync>, h: &axum::http::HeaderMap, refuse_paused: bool
 async fn read_packed(req: Request) -> Result<Value, Resp> {
     let (parts, b) = req.into_parts();
     match crate::body::parse_js(&parts.headers, b).await? {
+        crate::body::JsBody::Raw(bytes) if bytes.len() >= 64 * 1024 => {
+            tokio::task::spawn_blocking(move || crate::risusave::unpack(&bytes, false))
+                .await
+                .map_err(|_| express::error(500, "Cannot decode sync body"))?
+                .map_err(|e| express::error(500, e.0))
+        }
         crate::body::JsBody::Raw(bytes) => crate::risusave::unpack(&bytes, false).map_err(|e| express::error(500, e.0)),
         _ => Err(express::error(500, "Data read, but end of buffer not reached")),
     }
@@ -227,6 +244,7 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
     }
     let vol = s.vol.lock_or_recover();
     let decision = vol.inbound_decisions.get(&did).cloned().unwrap_or(Value::Null);
+    let peer_pass = can_sync && !ask && vol.turns.offered(&s.device_id, &did);
     let question = vol.inbound_questions.get(&did).map(|q| q.get("signature").clone()).filter(|v| !v.is_undefined()).unwrap_or(Value::Null);
     drop(vol);
     // lastUsedAt / now: when this device was last used, and its clock now
@@ -237,11 +255,13 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
             "version" => dv.as_str(), "protocol" => PROTOCOL as f64, "addresses" => addresses, "ask" => ask,
             "mode" => mode, "screen" => screen, "canSync" => can_sync, "watchRevision" => revision as f64,
             "resting" => resting,
+            "peerPass" => if peer_pass { Value::Bool(true) } else { Value::Undefined },
             "sendOnly" => if header_str(req.headers(), "x-risu-send-only") == Some("1") { Value::Bool(s.source_only()) } else { Value::Undefined },
             "activeDevice" => active, "handoffReady" => received,
             "draftTransfer" => if drafts { Value::Num(1.0) } else { Value::Undefined },
             "draftOffered" => if offered { Value::Bool(true) } else { Value::Undefined },
             "chatBlocks" => if header_str(req.headers(), "x-risu-chat-blocks") == Some("1") && s.state.db.doc.kind() != crate::doc_store::DocKind::Legacy { Value::Num(1.0) } else { Value::Undefined },
+            "blobSegments" => if header_str(req.headers(), segments::CAPABILITY_HEADER) == Some("1") { Value::Num(1.0) } else { Value::Undefined },
             "lastUsedAt" => last_used.map(Value::Num).unwrap_or(Value::Null), "now" => now_ms(),
             "decision" => decision, "question" => question,
         },
@@ -396,7 +416,7 @@ async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp 
 /// `{expect, upserts, removes}` as sent; anything malformed is refused whole.
 /// Decoding a large request can take seconds. Recheck the exact pairing
 /// that authorized it at the point where a worker can actually write.
-struct PeerPermit {
+pub(super) struct PeerPermit {
     token_key: String,
     device_id: String,
 }
@@ -409,7 +429,7 @@ impl PeerPermit {
         }
     }
 
-    fn paired(&self, s: &Sync) -> bool {
+    pub(super) fn paired(&self, s: &Sync) -> bool {
         !self.device_id.is_empty() && s.meta("tokens").is_some_and(|tokens| {
             tokens.get(&self.token_key).get("deviceId").as_str() == Some(self.device_id.as_str())
         })
@@ -570,20 +590,47 @@ async fn blobs_list(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
     let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
     let _meter = s.incoming_meter(&device, &req);
-    match local_blobs(&s).list().await {
-        Ok(l) => packed(&l.to_value()),
-        Err(e) => err_resp(e),
+    if let Err(e) = s.flush_before_files().await {
+        if e.code.as_deref() == Some("SYNC_PAUSED") {
+            return json_resp(409, jsobj! {"error" => "Sync paused before saving", "code" => "SYNC_PAUSED"});
+        }
+        // Keep local filesystem details out of responses to the peer.
+        log::warn!("[Sync] Could not save before file exchange: {}", e.message);
+        return err_resp("Could not save local changes before file transfer");
     }
+    let cursor = header_str(req.headers(), catalog::HEADER).map(str::to_owned);
+    s.blocking(move |s| {
+        let catalog = match s.file_catalog() {
+            Ok(c) => c,
+            Err(e) => return err_resp(e),
+        };
+        match catalog.response(cursor.as_deref()) {
+            Ok(v) => {
+                let mut response = packed(&v);
+                response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+                response.headers_mut().append(axum::http::header::VARY, axum::http::HeaderValue::from_static(catalog::HEADER));
+                response
+            }
+            Err(e) => express::error(400, e.message),
+        }
+    }).await
 }
 
 async fn blobs_read(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
     let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
     let meter = s.incoming_meter(&device, &req);
+    let is_segment = header_str(req.headers(), segments::SEGMENT_HEADER) == Some("1");
+    if is_segment && segments::request_too_large(req.headers()) {
+        return segments::reject_oversized(req).await;
+    }
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if is_segment || body.has("segment") {
+        return segments::handle_read(&s, &device, meter, body).await;
+    }
     let names = |k: &str| -> Vec<String> { body.get(k).as_arr().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
     let lb = local_blobs(&s);
     let (a, i) = (names("assets"), names("inlays"));
@@ -632,10 +679,17 @@ async fn blobs_write(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     };
     let permit = PeerPermit::new(req.headers(), &device);
     let meter = s.incoming_meter(&device, &req);
+    let is_segment = header_str(req.headers(), segments::SEGMENT_HEADER) == Some("1");
+    if is_segment && segments::request_too_large(req.headers()) {
+        return segments::reject_oversized(req).await;
+    }
     let body = match read_packed(meter.receive(req)).await {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if is_segment || body.has("segment") {
+        return segments::handle_write(&s, &device, permit, body).await;
+    }
     let (Ok(a), Ok(i)) = (blobs::payload_of(&body, Kind::Assets), blobs::payload_of(&body, Kind::Inlays)) else {
         return json_resp(400, jsobj! {"error" => "Malformed sync file payload"});
     };
@@ -686,11 +740,15 @@ async fn confirm_base(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let Some(frame) = s.cache.lock_or_reset().exchange.confirmed(&peer, &body) else {
         return json_resp(200, jsobj! {"ok" => false});
     };
+    let Ok(check) = metadata::read_condition(&body) else {
+        return json_resp(400, jsobj! {"error" => "Malformed sync base condition"});
+    };
     match s.blocking(move |s| {
         if !permit.paired(s) { return Err("Pairing removed before confirmation".into()); }
-        s.save_agreement(&peer, Arc::new(frame.base()))
+        s.save_agreement(&peer, Arc::new(frame.base()), check)
     }).await {
-        Ok(()) => json_resp(200, jsobj! {"ok" => true}),
+        Ok(true) => json_resp(200, jsobj! {"ok" => true}),
+        Ok(false) => json_resp(200, jsobj! {"ok" => false, "stale" => true}),
         Err(e) => err_resp(e),
     }
 }
@@ -709,14 +767,18 @@ async fn base_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     };
     let did = device.get("deviceId").as_str().unwrap_or("").to_string();
     let base = body.get("base").clone();
-    if !base.as_obj().is_some_and(|b| !b.has_duplicate_keys() && b.values().all(|v| v.as_str().is_some())) {
+    let Ok(check) = metadata::read_condition(&body) else {
+        return json_resp(400, jsobj! {"error" => "Malformed sync base condition"});
+    };
+    let Ok(base) = metadata::parse_base(&base) else {
         return json_resp(400, jsobj! {"error" => "Malformed sync base"});
-    }
+    };
     match s.blocking(move |s| {
         if !permit.paired(s) { return Err("Pairing removed before confirmation".into()); }
-        save_meta(s.kv(), &format!("base/{did}"), &base)
+        s.save_agreement(&did, base, check)
     }).await {
-        Ok(()) => json_resp(200, jsobj! {"ok" => true}),
+        Ok(true) => json_resp(200, jsobj! {"ok" => true}),
+        Ok(false) => json_resp(200, jsobj! {"ok" => false, "stale" => true}),
         Err(e) => err_resp(e),
     }
 }

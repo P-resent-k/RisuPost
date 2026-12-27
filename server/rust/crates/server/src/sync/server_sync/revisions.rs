@@ -1,9 +1,24 @@
 //! Change tracking for this SQLite connection. A sync write, a regular save,
 //! a raw plugin transaction and an import must invalidate exactly the same
 //! caches. TEMP triggers track committed changes even when two writes share
-//! the same length and timestamp. No schema migration or per-file journal.
+//! the same length and timestamp. The file key ring is bounded, rollback-safe
+//! and connection-local. No persisted log, schema migration or media payloads.
 use super::*;
 use rusqlite::{Connection, Result as SqlResult};
+
+const FILE_RING: i64 = 4096;
+type FileEdits = Vec<(String, Option<u64>)>;
+
+/// A regular ready-screen heartbeat can repair a lost save notification.
+/// No per-screen scans and no wakeup for index, undo, history or base writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Observation {
+    data: Revision,
+    files: Revision,
+    pointers: i64,
+    document: u64,
+    inlays: u64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Revision {
@@ -15,6 +30,37 @@ pub(super) struct Revision {
 impl Revision {
     pub(super) fn followed_by(self, next: Self) -> bool {
         self.instance == next.instance && self.external == next.external && self.serial.checked_add(1) == Some(next.serial)
+    }
+
+    /// Incremental refresh is optional. A missing sequence, external write,
+    /// new connection, large import or concurrent edit forces a fresh listing.
+    pub(super) fn file_edits(self, next: Self, kv: &Kv) -> SqlResult<Option<FileEdits>> {
+        use rusqlite::OptionalExtension;
+        let n = next.serial.saturating_sub(self.serial);
+        if self.instance != next.instance || self.external != next.external || !(0..=FILE_RING).contains(&n) {
+            return Ok(None);
+        }
+        if n == 0 { return Ok(Some(Vec::new())); }
+        let c = kv.lock();
+        // Mobile optimization can reset TEMP objects between the version
+        // check and this read. An unavailable ring requires a full listing.
+        if c.prepare_cached("SELECT count(*) FROM sqlite_temp_schema WHERE type='table' AND name IN ('sync_clocks', 'sync_file_ring')")?
+            .query_row([], |r| r.get::<_, i64>(0))? != 2 { return Ok(None); }
+        if Revisions::read(&c)?.files != next { return Ok(None); }
+        let mut keys = c.prepare_cached("SELECT name FROM temp.sync_file_ring WHERE seq > ? AND seq <= ?")?
+            .query_map([self.serial, next.serial], |r| r.get::<_, String>(0))?
+            .collect::<SqlResult<Vec<_>>>()?;
+        if keys.len() != n as usize { return Ok(None); }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut length = c.prepare_cached(crate::assets::LOGICAL_SIZE_SQL)?;
+        let mut changes = Vec::with_capacity(keys.len());
+        for name in keys {
+            let size = length.query_row(rusqlite::params![crate::kv::CHUNK_MARKER, &name], |r| r.get::<_, u64>(0)).optional()?;
+            changes.push((name, size));
+        }
+        if Revisions::read(&c)?.files != next { return Ok(None); }
+        Ok(Some(changes))
     }
 }
 
@@ -64,7 +110,8 @@ impl Revisions {
             "CREATE TEMP TABLE IF NOT EXISTS sync_clocks (
                 instance INTEGER, data INTEGER, files INTEGER, pointers INTEGER, idx INTEGER, bases INTEGER, plugins INTEGER
              );
-             INSERT INTO sync_clocks SELECT random(),0,0,0,0,0,0 WHERE NOT EXISTS (SELECT 1 FROM sync_clocks);",
+             INSERT INTO sync_clocks SELECT random(),0,0,0,0,0,0 WHERE NOT EXISTS (SELECT 1 FROM sync_clocks);
+             CREATE TEMP TABLE IF NOT EXISTS sync_file_ring (seq INTEGER PRIMARY KEY, name TEXT NOT NULL);",
         )?;
         for (name, event, key, condition) in [
             ("insert", "INSERT", "NEW.key", "1"),
@@ -90,6 +137,8 @@ impl Revisions {
                          pointers = pointers + ({key} = 'sync/meta/devices'),
                          idx = idx + ({key} = 'sync/meta/index'),
                          bases = bases + ({key} GLOB 'sync/meta/base/*');
+                     INSERT INTO sync_file_ring SELECT files, {key} FROM sync_clocks WHERE ({files});
+                     DELETE FROM sync_file_ring WHERE seq = (SELECT files - {FILE_RING} FROM sync_clocks);
                  END;"
             ))?;
         }
@@ -106,6 +155,16 @@ impl Revisions {
 }
 
 impl Sync {
+    pub(super) fn observe_ready_change(&self) -> bool {
+        let Ok(r) = self.revisions() else { return false };
+        let latest = Observation {
+            data: r.data, files: r.files, pointers: r.pointers,
+            document: self.state.db.doc.generation(),
+            inlays: crate::inlays::InlayStore::generation(),
+        };
+        self.vol.lock_or_recover().last_ready_observation.replace(latest) != Some(latest)
+    }
+
     pub(super) fn revisions(&self) -> Result<Revisions, String> {
         Revisions::get(self.kv()).map_err(|e| format!("read sync revisions: {e}"))
     }

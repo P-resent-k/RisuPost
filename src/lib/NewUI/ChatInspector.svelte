@@ -45,7 +45,12 @@
     // Pinned chats first; counts for unopened chats come from the server (src/ts/chatManage).
     const pins = $derived(new Set(chara?.pinnedChats ?? []))
     const chatStats = $derived(cachedChatStats(chara?.chaId))
-    $effect(() => { if (chara?.chaId && chara.chats.length >= 0) void refreshChatStats(chara.chaId) })
+    $effect(() => {
+        if (nuState.inspectorTab !== 'chats' || !chatListPrefs.showStats) return
+        if (chara?.chaId && chara.chats.length >= 0 && !chara.chats[chara.chatPage]?._placeholder) {
+            void refreshChatStats(chara.chaId)
+        }
+    })
     const chats = $derived(orderWithPins((chara?.chats ?? []).map((c, i) => ({ c, i })), (x) => !!x.c?.id && pins.has(x.c.id)))
     const shown = $derived(query ? chats.filter(x => matches(x.c.name ?? '', query)) : chats)
     const hasBranches = $derived(hasAnyBranches(chara?.chats ?? [], chara?.chatBranches))

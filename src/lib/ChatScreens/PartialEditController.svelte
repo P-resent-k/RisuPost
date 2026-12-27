@@ -63,6 +63,31 @@
             }
         }
     }
+    const viewportCallbacks = new WeakMap<Element, (intersecting: boolean) => void>()
+    let sharedViewportObserver: IntersectionObserver | null = null
+
+    function observePartialEditViewport(el: Element, cb: (intersecting: boolean) => void): () => void {
+        if (typeof IntersectionObserver === 'undefined') return () => {}
+        if (!sharedViewportObserver) {
+            sharedViewportObserver = new IntersectionObserver(
+                (entries) => {
+                    for (const entry of entries) {
+                        viewportCallbacks.get(entry.target)?.(entry.isIntersecting)
+                    }
+                },
+                {
+                    threshold: [0, 0.1, 0.5, 1.0],
+                    rootMargin: '300px',
+                }
+            )
+        }
+        viewportCallbacks.set(el, cb)
+        sharedViewportObserver.observe(el)
+        return () => {
+            viewportCallbacks.delete(el)
+            sharedViewportObserver?.unobserve(el)
+        }
+    }
 </script>
 
 <script lang="ts">
@@ -526,24 +551,16 @@
     $effect(() => {
         if (!bodyRoot || (!blockEditEnabled && !dragEditEnabled)) return;
 
-        const observer = new IntersectionObserver(
-            ([entry]) => {
-                isInViewport = entry.isIntersecting;
-                if (!entry.isIntersecting) {
-                    hideBlockButton();
-                    hideDragButton();
-                }
-            },
-            {
-                threshold: [0, 0.1, 0.5, 1.0],
-                rootMargin: '300px',
+        const stop = observePartialEditViewport(bodyRoot, (intersecting) => {
+            isInViewport = intersecting;
+            if (!intersecting) {
+                hideBlockButton();
+                hideDragButton();
             }
-        );
-
-        observer.observe(bodyRoot);
+        });
 
         return () => {
-            observer.disconnect();
+            stop();
             isInViewport = false;
         };
     });

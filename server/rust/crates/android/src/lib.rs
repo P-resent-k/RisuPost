@@ -225,3 +225,8 @@ pub extern "system" fn Java_dev_risupost_local_NativeServer_trimMemory<'l>(_env:
 pub extern "system" fn Java_dev_risupost_local_NativeServer_setScreenVisible<'l>(_env: JNIEnv<'l>, _cls: JClass<'l>, visible: jboolean) {
     risupost_server::app_shell::set_screen_visible(visible != JNI_FALSE);
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_risupost_local_NativeServer_networkAvailable<'l>(_env: JNIEnv<'l>, _cls: JClass<'l>) {
+    risupost_server::app_shell::network_available();
+}

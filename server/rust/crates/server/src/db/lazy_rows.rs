@@ -43,13 +43,42 @@ pub(super) struct LazyRows {
     pub(super) writes: ChatStore,
 }
 
+pub(crate) enum DeferredChatPlan {
+    Missing,
+    InMemory(Value),
+    DiskRow { key: String, hash: String },
+}
+
+fn has_any_stub(full: &Value) -> bool {
+    full.get("characters")
+        .as_arr()
+        .map(|chars| {
+            chars.iter().any(|c| {
+                chats_of(c).iter().any(|ch| matches!(ch.get("_stub"), Value::Bool(true)))
+            })
+        })
+        .unwrap_or(false)
+}
+
 impl LazyRows {
     pub(super) fn from_view(ctx: &DbCtx, db: &Value) -> Option<Self> {
+        Self::from_view_with_source(ctx, db, None)
+    }
+
+    pub(super) fn from_view_with_source(ctx: &DbCtx, db: &Value, source: Option<RowSource>) -> Option<Self> {
         if ctx.doc.verifies_writes() { return None; }
         let chars = db.get("characters").as_arr()?;
         let count = chars.iter().map(|c| chats_of(c).len()).sum::<usize>();
-        if count < 16 && ctx.doc.size().ok().flatten().unwrap_or(0) < 4 << 20 { return None; }
-        let source = RowSource::live(&ctx.kv.lock()).ok()?;
+        let total_size = match &source {
+            Some(s) => s.total_size(),
+            None if count >= 16 => 0,
+            None => ctx.doc.size().ok().flatten().unwrap_or(0).max(0) as u64,
+        };
+        if count < 16 && total_size < (4 << 20) { return None; }
+        let source = match source {
+            Some(s) => s,
+            None => RowSource::live(&ctx.kv.lock()).ok()?,
+        };
         let mut outlines = ChatStore::with_capacity(chars.len());
         for c in chars {
             let cha = c.get("chaId").as_str()?.to_owned();
@@ -68,11 +97,22 @@ impl LazyRows {
     fn read(&self, ctx: &DbCtx, cha: &str, id: &str) -> DbResult<Value> {
         if let Some(body) = self.writes.get(cha).and_then(|m| m.get(id)) { return Ok(body.clone()); }
         let key = row_key(&RowId::Chat(cha.to_owned(), id.to_owned()));
-        let body = self.source.read(&ctx.kv.lock(), &key, true)?;
+        let body = self.source.read_unlocked(&ctx.kv, &key, true)?;
         if body.get("id").as_str() != Some(id) || !body.get("message").is_arr() || body.get("_stub").truthy() {
             return Err("chat body does not match its row".to_owned().into());
         }
         Ok(body)
+    }
+
+    fn plan_read(&self, cha: &str, id: &str) -> DeferredChatPlan {
+        if let Some(body) = self.writes.get(cha).and_then(|m| m.get(id)) {
+            return DeferredChatPlan::InMemory(body.clone());
+        }
+        let key = row_key(&RowId::Chat(cha.to_owned(), id.to_owned()));
+        match self.source.hash(&key) {
+            Some(hash) => DeferredChatPlan::DiskRow { key, hash: hash.to_owned() },
+            None => DeferredChatPlan::Missing,
+        }
     }
 
     fn same_rooms(&self, view: &Value) -> bool {
@@ -216,15 +256,59 @@ impl DbCtx {
         true
     }
 
+    pub(crate) fn has_clean_row_view(&self, st: &DbState) -> bool {
+        st.cache.as_ref().zip(st.rows_base.as_ref()).is_some_and(|(cache, base)| {
+            base.gen == self.doc.generation() && cache.ptr_eq(&base.view)
+        })
+    }
+
     pub(crate) fn has_deferred_chat(&self, st: &DbState, cha: &str, id: &str) -> bool {
-        st.chat_store.is_none() && st.rows_base.as_ref().is_some_and(|b| b.gen == self.doc.generation())
-            && st.lazy_rows.as_ref().and_then(|r| r.outlines.get(cha)).is_some_and(|m| m.contains_key(id))
+        if st.chat_store.is_some()
+            || !st.rows_base.as_ref().is_some_and(|b| b.gen == self.doc.generation())
+            || !st.lazy_rows.as_ref().and_then(|r| r.outlines.get(cha)).is_some_and(|m| m.contains_key(id))
+        {
+            return false;
+        }
+        let Some(cache) = st.cache.as_ref() else { return false };
+        if st.rows_base.as_ref().is_some_and(|b| cache.ptr_eq(&b.view)) {
+            return true;
+        }
+        // Dirty view (e.g. pending PATCH): only serve deferred row while the chat
+        // is still present as a stub in `st.cache` (not deleted or replaced inline).
+        cache
+            .get("characters")
+            .as_arr()
+            .and_then(|chars| chars.iter().find(|c| c.get("chaId").as_str() == Some(cha)))
+            .and_then(|c| chats_of(c).iter().find(|ch| ch.get("id").as_str() == Some(id)))
+            .is_some_and(|ch| ch.get("_stub").as_bool() == Some(true) && !ch.has("message"))
     }
 
     pub(crate) fn deferred_chat(&self, st: &DbState, cha: &str, id: &str) -> DbResult<Option<Value>> {
         self.refuse_if_locked()?;
         if !self.has_deferred_chat(st, cha, id) { return Ok(None); }
         st.lazy_rows.as_ref().map(|r| r.read(self, cha, id)).transpose()
+    }
+
+    /// Resolves a deferred chat under `storage_queue` without reading or
+    /// decoding the row blob, so callers can release `storage_queue` first.
+    pub(crate) fn plan_deferred_chat(&self, st: &DbState, cha: &str, id: &str) -> DbResult<DeferredChatPlan> {
+        self.refuse_if_locked()?;
+        if !self.has_deferred_chat(st, cha, id) { return Ok(DeferredChatPlan::Missing); }
+        Ok(st.lazy_rows.as_ref().map(|r| r.plan_read(cha, id)).unwrap_or(DeferredChatPlan::Missing))
+    }
+
+    /// True when a clean, generation-matched row view can read a single split
+    /// chat row directly from `doc_rows` without waiting for `ensure_chat_store`
+    /// (e.g. while `warm_chat_store` runs or when one unusual chat disabled `lazy_rows`).
+    pub(crate) fn can_direct_read_chat_row(&self, st: &DbState) -> bool {
+        st.chat_store.is_none()
+            && st.lazy_rows.is_none()
+            && self.doc.kind() != DocKind::Legacy
+            && !self.persist_pending()
+            && !self.persist_in_flight()
+            && self.has_clean_row_view(st)
+            && !st.has_uncommitted_chats()
+            && st.retained_chats.is_empty()
     }
 
     pub(crate) fn stage_chat(&self, st: &mut DbState, cha: String, id: String, chat: Value) {
@@ -238,8 +322,7 @@ impl DbCtx {
     pub(super) fn persist_loaded_rows(&self, st: &mut DbState, view: &Value) -> DbResult<bool> {
         if st.lazy_rows.is_none() { return Ok(false); }
         let started = Instant::now();
-        if st.chat_store.is_some() || !st.pending_activations.is_empty() || !st.unlisted_posts.is_empty()
-            || !archive::find_unmerged(&self.kv, view).is_empty() {
+        if st.chat_store.is_some() || !st.pending_activations.is_empty() || !st.unlisted_posts.is_empty() {
             return Ok(false);
         }
         if self.persist_room_edits(st, view)? { return Ok(true); }
@@ -266,7 +349,7 @@ impl DbCtx {
         let hydrated_at = Instant::now();
         let full = self.manifests.hydrate(&merged)?;
         let hydrated = Instant::now();
-        if !find_stub_flag_loss(&full).is_empty() { return Ok(false); }
+        if has_any_stub(&full) || !find_stub_flag_loss(&full).is_empty() { return Ok(false); }
         let wanted: HashSet<String> = changes.rows.iter().map(row_key).collect();
         let split = doc_rows::split(&full, &|key| wanted.contains(key) || lazy.source.hash(key).is_none());
         // Check the actual result, including the splitter's inline fallback.

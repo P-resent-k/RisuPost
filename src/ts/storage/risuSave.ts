@@ -6,6 +6,10 @@ import type { Database } from "./database.svelte";
 import { forageStorage } from "./forageStorage";
 import { chatToStub } from "./chatStorage";
 import { sameJson } from "./bootSaveCheck";
+import { yieldTask } from "../gui/yieldTask";
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 
 const packr = new Packr({
     useRecords:false
@@ -13,6 +17,9 @@ const packr = new Packr({
 
 const unpackr = new Unpackr({
     int64AsType: 'number',
+    // A binary field must not expose or retain the complete database.bin
+    // through a subarray. Those bytes may still seed the patch baseline.
+    copyBuffers: true,
     useRecords:false
 })
 
@@ -382,15 +389,15 @@ export class RisuSaveEncoder {
             await checkCompressionStreams();
             const cs = new CompressionStream('gzip');
             const writer = cs.writable.getWriter();
-            writer.write(new TextEncoder().encode(arg.data));
+            writer.write(utf8Encoder.encode(arg.data));
             writer.close();
             const compressedData = await new Response(cs.readable).arrayBuffer();
             databuf = (new Uint8Array(compressedData));
         }
         else{
-            databuf = (new TextEncoder().encode(arg.data));
+            databuf = utf8Encoder.encode(arg.data);
         }
-        const nameBuf = new TextEncoder().encode(arg.name);
+        const nameBuf = utf8Encoder.encode(arg.name);
         const lengthBuf = new ArrayBuffer(4);
         new Uint32Array(lengthBuf)[0] = databuf.length;
         const arrayBuf = new ArrayBuffer(2 + 1 + nameBuf.length + 4 + databuf.length);
@@ -442,6 +449,10 @@ export class RisuSaveEncoder {
     }
 }
 
+// Legacy archives can be completed from a mutable block cache or receive
+// a generated preset ID. They must keep the exact first decoded snapshot.
+const needsDecodedSnapshot = new WeakSet<Uint8Array>()
+
 export class RisuSaveDecoder {
     private blocks: {
         name: string;
@@ -463,13 +474,15 @@ export class RisuSaveDecoder {
 
                 const nameLength = data[offset];
                 offset += 1;
-                const name = new TextDecoder().decode(data.subarray(offset, offset + nameLength));
+                const name = utf8Decoder.decode(data.subarray(offset, offset + nameLength));
                 offset += nameLength;
 
-                const newArrayBuf = new ArrayBuffer(4);
-                const lengthSubUint8Buf = data.slice(offset, offset + 4);
-                new Uint8Array(newArrayBuf).set(lengthSubUint8Buf);
-                const length = new Uint32Array(newArrayBuf)[0];
+                const length = (
+                    data[offset] |
+                    (data[offset + 1] << 8) |
+                    (data[offset + 2] << 16) |
+                    (data[offset + 3] << 24)
+                ) >>> 0;
                 offset += 4;
 
                 let blockData = data.subarray(offset, offset + length);
@@ -491,9 +504,10 @@ export class RisuSaveDecoder {
                     name,
                     type,
                     compression,
-                    content: new TextDecoder().decode(blockData)
+                    content: utf8Decoder.decode(blockData)
                 })   
             } catch (error) {
+                needsDecodedSnapshot.add(data)
                 continue
             }
         }
@@ -513,6 +527,7 @@ export class RisuSaveDecoder {
                             console.log('RisuSave directory:', directory);
                             for(const dirKey of directory){
                                 if(!loadedBlocks.has(dirKey)){
+                                    needsDecodedSnapshot.add(data)
                                     try {
                                         console.log(`Loading directory block ${dirKey} from cache`);
                                         const dirData:{
@@ -612,6 +627,7 @@ export class RisuSaveDecoder {
             }
             } catch (error) {
                 console.error(`Error processing block ${this.blocks[key].name}:`, error);
+                needsDecodedSnapshot.add(data)
 
                 if(this.blocks[key].type === RisuSaveType.ROOT){
                     throw new Error('Failed to decode root block, cannot proceed with decoding RisuSave data');
@@ -620,6 +636,7 @@ export class RisuSaveDecoder {
         }
         //to fix botpreset bugs
         if(!Array.isArray(db.botPresets) || db.botPresets.length === 0){
+            needsDecodedSnapshot.add(data)
             db.botPresets = [createBotPresetTemplate()]
             db.botPresetsId = 0
         }
@@ -628,6 +645,7 @@ export class RisuSaveDecoder {
 }
 
 export async function decodeRisuSave(data:Uint8Array){
+    const source = data
     try {
         const header = checkHeader(data)
         switch(header){
@@ -655,6 +673,7 @@ export async function decodeRisuSave(data:Uint8Array){
         return unpackr.decode(data)
     }
     catch (error) {
+        needsDecodedSnapshot.add(source)
         console.error('Error decoding RisuSave data:', error);
         try {
             console.log('risudecode')
@@ -671,6 +690,37 @@ export async function decodeRisuSave(data:Uint8Array){
             }
         }
     }
+}
+
+/**
+ * True when `decodeRisuSave(data)` is self-contained (does not read remote
+ * block files or in-memory block caches), so the raw bytes can be re-decoded
+ * lazily after first paint to seed the patch baseline without blocking boot
+ * with a synchronous full-DB structuredClone.
+ */
+export function canDecodeRisuSaveOffline(data: Uint8Array): boolean {
+    if (needsDecodedSnapshot.has(data)) return false
+    const header = checkHeader(data);
+    if (header === 'raw' || header === 'compressed' || header === 'stream') return true;
+    if (header !== 'risusave') return false;
+    let offset = magicRisuSaveHeader.length;
+    while (offset + 7 <= data.length) {
+        const type = data[offset];
+        if (type === RisuSaveType.REMOTE) return false;
+        const nameLength = data[offset + 2];
+        const lenOff = offset + 3 + nameLength;
+        if (lenOff + 4 > data.length) return false;
+        const length = (
+            data[lenOff] |
+            (data[lenOff + 1] << 8) |
+            (data[lenOff + 2] << 16) |
+            (data[lenOff + 3] << 24)
+        ) >>> 0;
+        const next = lenOff + 4 + length;
+        if (next > data.length) return false;
+        offset = next;
+    }
+    return offset === data.length;
 }
 
 function checkHeader(data: Uint8Array) {
@@ -934,15 +984,16 @@ function scriptBytes(text: string): number {
     return bytes
 }
 
+function pluginEntryBytes(plugin: any): number {
+    if (typeof plugin?.script !== 'string') return utf8ByteLength(JSON.stringify(plugin ?? null))
+    return scriptBytes(plugin.script) + utf8ByteLength(JSON.stringify({ ...plugin, script: '' }))
+}
+
 function pluginJsonBytes(plugins: any): number {
     if (!Array.isArray(plugins)) return utf8ByteLength(JSON.stringify(plugins))
-    let bytes = 0
-    const metadata = plugins.map(plugin => {
-        if (typeof plugin?.script !== 'string') return plugin
-        bytes += scriptBytes(plugin.script)
-        return { ...plugin, script: '' }
-    })
-    return bytes + utf8ByteLength(JSON.stringify(metadata))
+    let bytes = 2 + Math.max(0, plugins.length - 1) // brackets and commas
+    for (const plugin of plugins) bytes += pluginEntryBytes(plugin)
+    return bytes
 }
 
 /**
@@ -1137,66 +1188,204 @@ export class RisuSavePatcher {
         return { localHash, serverHash: remote.serverHash, roots, characters, duplicateCharIds, serverDuplicateCharIds, compositionOnly }
     }
 
-    async init(data: any) {
-        this.lastSyncedDb = normalizeJSON(data);
-        if (!Array.isArray(this.lastSyncedDb.characters)) {
-            this.lastSyncedDb.characters = [];
-        }
+    async init(data: any, allowYield?: () => boolean) {
+        const INIT_SLICE_MS = 8;
+        // Only the private, immutable boot snapshot is safe to process over
+        // multiple turns. A retry can reinitialize a live patcher used by
+        // the asset editor; keep that operation synchronous and indivisible.
+        let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0;
+        const maybeYield = () => {
+            if (!allowYield || typeof performance === 'undefined' ||
+                performance.now() - sliceStart < INIT_SLICE_MS || !allowYield()) return null;
+            return yieldTask().then(() => {
+                sliceStart = performance.now();
+            })
+        };
+
         this.hashBlocks = {};
-
-        const keys = Object.keys(this.lastSyncedDb)
-
-        for (const key of keys) {
-            if (key !== 'characters') {
-                this.hashBlocks[key] = calculateHash(this.lastSyncedDb[key]);
-            }
-        }
-        // Plugin values live in the server kv (pluginStorageStore); the DB
-        // field is always {} on the server after its boot migration. Pin the
-        // baseline to {} so hash() matches the server's calculateHash(db) and
-        // set() never diffs (or copies) whatever a stale client object holds.
-        if (Object.hasOwn(this.lastSyncedDb, 'pluginCustomStorage')) {
-            this.lastSyncedDb.pluginCustomStorage = {};
-            this.hashBlocks['pluginCustomStorage'] = calculateHash({});
-        }
-
-        for (let i = 0; i < this.lastSyncedDb.characters.length; i++) {
-            const character = this.lastSyncedDb.characters[i];
-            // Hash with stubs only (matching set()) so hashes stay in sync
-            const withStubs = { ...character, chats: (character.chats || []).map((c: any) => chatToStub(c)) };
-            this.hashBlocks[character.chaId] = calculateHash(withStubs);
-            this.lastSyncedDb.characters[i] = withStubs;
-        }
-
-        // Seed the cheap pre-check baselines from the NORMALIZED data, not the
-        // raw input. The protocol baseline (what the server holds) is always the
-        // normalizeJSON form, so a raw baseline could match a future raw string
-        // whose normalized form differs from the server's (e.g. a shared
-        // reference that normalize replaced with null then later un-shares),
-        // causing the fast path to skip a change the server still needs. Seeding
-        // from the normalized form means any normalize-affecting value (shared
-        // ref, Date, non-finite) makes raw≠baseline and falls safely to full path.
-        const { characters: _c, botPresets: _b, modules: _m, ...normRootOnly } = this.lastSyncedDb
-        this.presetBytes = utf8ByteLength(JSON.stringify(this.lastSyncedDb.botPresets ?? []))
         this.lastRootKeyJsons = new JsonSizeMap();
-        this.pluginBytes = 0
-        for (const key of Object.keys(normRootOnly)) {
-            if (key === 'plugins') this.pluginBytes = pluginJsonBytes(normRootOnly[key])
-            else this.lastRootKeyJsons.set(key, JSON.stringify(normRootOnly[key]))
-        }
         this.lastCharJsons = new JsonSizeMap();
-        for (const character of this.lastSyncedDb.characters) {
-            if (character?.chaId) this.lastCharJsons.set(character.chaId, JSON.stringify(character))
-        }
         this.lastModuleJsons = new JsonSizeMap();
         this.moduleItemHashes = new Map();
-        const normModulesInit = Array.isArray(this.lastSyncedDb.modules) ? this.lastSyncedDb.modules : []
-        for (const m of normModulesInit) {
-            if (typeof m?.id === 'string' && m.id) {
-                this.lastModuleJsons.set(m.id, JSON.stringify(m))
-                this.moduleItemHashes.set(m.id, calculateHash(m))
+        this.presetBytes = 0;
+        this.pluginBytes = 0;
+
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            this.lastSyncedDb = normalizeJSON(data);
+            if (!this.lastSyncedDb || typeof this.lastSyncedDb !== 'object') {
+                this.lastSyncedDb = { characters: [] };
+            } else if (!Array.isArray(this.lastSyncedDb.characters)) {
+                this.lastSyncedDb.characters = [];
             }
+            return;
         }
+
+        const seen = new WeakSet<object>();
+        seen.add(data);
+        const normDb: Record<string, any> = {};
+
+        for (const key in data) {
+            if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
+            const propValue = data[key];
+            if (propValue === undefined) continue;
+
+            if (key === 'pluginCustomStorage') {
+                // Plugin values live in the server kv (pluginStorageStore); the DB
+                // field is always {} on the server after its boot migration. Pin the
+                // baseline to {} so hash() matches the server's calculateHash(db) and
+                // set() never diffs (or copies) whatever a stale client object holds.
+                if (typeof propValue === 'function' || typeof propValue === 'symbol' || typeof propValue === 'bigint') {
+                    continue;
+                }
+                normDb.pluginCustomStorage = {};
+                this.hashBlocks['pluginCustomStorage'] = calculateHash({});
+                this.lastRootKeyJsons.set('pluginCustomStorage', '{}');
+                continue;
+            }
+
+            if (key === 'characters') {
+                if (Array.isArray(propValue)) {
+                    const normChars: any[] = new Array(propValue.length);
+                    for (let i = 0; i < propValue.length; i++) {
+                        const rawChar = propValue[i];
+                        let normChar: any;
+                        if (rawChar && typeof rawChar === 'object' && !Array.isArray(rawChar) &&
+                            !(rawChar instanceof Date) && !(rawChar instanceof RegExp) && !(rawChar instanceof Error) &&
+                            !seen.has(rawChar)) {
+                            // Strip chats to stubs before normalizing so any full chat
+                            // messages present in memory are not deeply normalized and thrown away.
+                            seen.add(rawChar);
+                            const out: Record<string, any> = {};
+                            for (const cKey in rawChar) {
+                                if (!Object.prototype.hasOwnProperty.call(rawChar, cKey)) continue;
+                                // Preserve the original property order, which
+                                // the next save's JSON fast path compares.
+                                if (cKey === 'chats') { out.chats = []; continue }
+                                const cVal = rawChar[cKey];
+                                if (cVal !== undefined) {
+                                    const nVal = normalizeJSON(cVal, seen);
+                                    if (nVal !== undefined) out[cKey] = nVal;
+                                }
+                            }
+                            const rawChats = rawChar.chats;
+                            if (Array.isArray(rawChats)) {
+                                const stubChats = new Array(rawChats.length);
+                                for (let j = 0; j < rawChats.length; j++) {
+                                    const rawChat = rawChats[j];
+                                    const stubbed = rawChat != null && typeof rawChat === 'object' ? chatToStub(rawChat) : rawChat;
+                                    const nStub = normalizeJSON(stubbed, seen);
+                                    stubChats[j] = nStub === undefined ? null : nStub;
+                                }
+                                out.chats = stubChats;
+                            } else {
+                                out.chats = [];
+                            }
+                            seen.delete(rawChar);
+                            normChar = out;
+                        } else {
+                            const nVal = rawChar === undefined ? null : normalizeJSON(rawChar, seen);
+                            const baseChar = nVal === undefined ? null : nVal;
+                            normChar = { ...baseChar, chats: (baseChar?.chats || []).map((c: any) => chatToStub(c)) };
+                        }
+                        this.hashBlocks[normChar.chaId] = calculateHash(normChar);
+                        normChars[i] = normChar;
+                        if (normChar?.chaId) {
+                            this.lastCharJsons.set(normChar.chaId, JSON.stringify(normChar));
+                        }
+                        const pause = maybeYield()
+                        if (pause) await pause
+                    }
+                    normDb.characters = normChars;
+                } else {
+                    const nVal = normalizeJSON(propValue, seen);
+                    if (nVal !== undefined) normDb.characters = nVal;
+                }
+                continue;
+            }
+
+            if (key === 'modules') {
+                if (Array.isArray(propValue)) {
+                    const normModules: any[] = new Array(propValue.length);
+                    let modulesHash = SEED_ARRAY;
+                    for (let i = 0; i < propValue.length; i++) {
+                        const item = propValue[i];
+                        const nItem = item === undefined ? null : normalizeJSON(item, seen);
+                        const normMod = nItem === undefined ? null : nItem;
+                        normModules[i] = normMod;
+                        // Hash each module ONCE and fold into the array hash
+                        // (identical to calculateHash(normModules)).
+                        const itemHash = calculateHash(normMod);
+                        modulesHash = (Math.imul(modulesHash, PRIME_MULTIPLIER) + itemHash) >>> 0;
+                        if (typeof normMod?.id === 'string' && normMod.id) {
+                            this.lastModuleJsons.set(normMod.id, JSON.stringify(normMod));
+                            this.moduleItemHashes.set(normMod.id, itemHash);
+                        }
+                        const pause = maybeYield()
+                        if (pause) await pause
+                    }
+                    normDb.modules = normModules;
+                    this.hashBlocks['modules'] = modulesHash;
+                } else {
+                    const nVal = normalizeJSON(propValue, seen);
+                    if (nVal !== undefined) {
+                        normDb.modules = nVal;
+                        this.hashBlocks['modules'] = calculateHash(nVal);
+                    }
+                }
+                continue;
+            }
+
+            if (key === 'botPresets' || key === 'plugins') {
+                // Keep large script and preset libraries interruptible and
+                // count JSON bytes one item at a time, without a second
+                // serialized copy of the entire library.
+                const pluginList = key === 'plugins'
+                let bytes = 0
+                if (Array.isArray(propValue)) {
+                    const normalized: any[] = new Array(propValue.length)
+                    let hash = SEED_ARRAY
+                    bytes = 2 + Math.max(0, propValue.length - 1)
+                    seen.add(propValue)
+                    for (let i = 0; i < propValue.length; i++) {
+                        const item = normalizeJSON(propValue[i], seen) ?? null
+                        normalized[i] = item
+                        hash = (Math.imul(hash, PRIME_MULTIPLIER) + calculateHash(item)) >>> 0
+                        bytes += pluginList ? pluginEntryBytes(item) : utf8ByteLength(JSON.stringify(item))
+                        const pause = maybeYield()
+                        if (pause) await pause
+                    }
+                    seen.delete(propValue)
+                    normDb[key] = normalized
+                    this.hashBlocks[key] = hash
+                } else {
+                    const nVal = normalizeJSON(propValue, seen)
+                    if (nVal === undefined) continue
+                    normDb[key] = nVal
+                    this.hashBlocks[key] = calculateHash(nVal)
+                    bytes = pluginList ? pluginJsonBytes(nVal) : utf8ByteLength(JSON.stringify(nVal ?? []))
+                }
+                if (pluginList) this.pluginBytes = bytes
+                else this.presetBytes = bytes
+                continue
+            }
+
+            const normVal = normalizeJSON(propValue, seen);
+            if (normVal === undefined) continue;
+            normDb[key] = normVal;
+            this.hashBlocks[key] = calculateHash(normVal);
+            this.lastRootKeyJsons.set(key, JSON.stringify(normVal));
+            const pause = maybeYield()
+            if (pause) await pause
+        }
+
+        seen.delete(data);
+        if (!Array.isArray(normDb.characters)) {
+            normDb.characters = [];
+        }
+        if (!Object.hasOwn(normDb, 'botPresets')) {
+            this.presetBytes = utf8ByteLength('[]');
+        }
+        this.lastSyncedDb = normDb;
     }
 
     /**

@@ -59,7 +59,6 @@ const MAX_PEER_URLS: usize = 8;
 const HISTORY_LIMIT: usize = 200;
 const DISCOVER_TIMEOUT: Duration = Duration::from_millis(1000);
 const MANUAL_DISCOVER_TIMEOUT: Duration = Duration::from_millis(1800);
-const BLOB_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(10);
 /// How long the decoded database and hash cache outlive their last use.
 const CACHE_TTL: Duration = Duration::from_secs(45);
 pub const SYNC_UNDO_ID: &str = "sync-undo";
@@ -196,8 +195,14 @@ struct Vol {
     /// One bounded recovery task per previously live connection.
     reconnecting: HashMap<String, tokio::task::AbortHandle>,
     retries: HashMap<String, reconnect::Retry>,
+    /// Peers currently undergoing a quiet low-cost rediscovery probe.
+    quiet_probing: HashSet<String>,
+    /// Peers currently executing an authenticated sync pass (`sync_peer_inner`).
+    active_passes: HashSet<String>,
+    turns: coordination::Turns,
     /// An OS network-online event may overtake a delayed retry.
     network_restored: bool,
+    last_network_wake: Option<Instant>,
     pending_chats: HashMap<String, Arc<session::PendingChats>>,
     /// Matching (owner, counter) only, never transferable to the next switch.
     received: Option<handoff::Ticket>,
@@ -228,8 +233,23 @@ struct Vol {
     /// Bumped whenever offline search is resumed or an inbound peer contacts us,
     /// preventing an older in-flight `sync_all()` from latching `offline_halted`.
     resume_epoch: u64,
-    blob_summary_cache: Option<(revisions::Revision, u64, Instant, String)>,
+    file_catalog: Arc<Mutex<catalog::Cache>>,
+    inlay_audit: Option<Instant>,
+    last_ready_observation: Option<revisions::Observation>,
     home_delta: Option<home_delta::Receipt>,
+}
+
+impl Vol {
+    pub(super) fn has_active_outbound_pass(&self, id: &str) -> bool {
+        self.active_passes.contains(id)
+            || self.progress.as_ref().is_some_and(|p| p.get("peerId").as_str() == Some(id))
+    }
+
+    pub(super) fn has_active_transfer(&self, id: &str) -> bool {
+        self.has_active_outbound_pass(id)
+            || self.transfers.has_peer(id)
+            || self.activity.has_peer(id)
+    }
 }
 
 #[derive(Default)]
@@ -243,6 +263,7 @@ struct DecodedCache {
     hashes: HashMap<String, (Value, String)>,
     archive: HashMap<String, ([u8; 32], Value)>,
     plugins: HashMap<String, ([u8; 32], Value)>,
+    plugins_meta: Option<host::PluginReadMeta>,
     last_used: Option<Instant>,
 }
 
@@ -263,6 +284,7 @@ pub struct Sync {
     ui_event: tokio::sync::watch::Sender<u64>,
     pass_wake: Arc<tokio::sync::Notify>,
     standby_wake: Arc<tokio::sync::Notify>,
+    quiet_wake: Arc<tokio::sync::Notify>,
     weak: Mutex<Weak<Sync>>,
 }
 
@@ -274,6 +296,11 @@ impl Drop for Sync {
             task.abort();
         }
         for (_, task) in vol.reconnecting.drain() { task.abort(); }
+        drop(vol);
+        self.quiet_wake.notify_one();
+        self.pass_wake.notify_one();
+        self.standby_wake.notify_one();
+        self.question_wake.notify_one();
     }
 }
 
@@ -345,12 +372,24 @@ impl Sync {
         self.state.db.locked()
     }
 
+    pub(super) fn quiet_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.quiet_wake.clone()
+    }
+
+    pub(super) fn notify_quiet(&self) {
+        self.quiet_wake.notify_one();
+    }
+
+    pub(super) fn has_active_transfer(&self, id: &str) -> bool {
+        self.vol.lock_or_recover().has_active_transfer(id)
+    }
+
     pub(super) fn is_offline_halted(&self) -> bool {
         self.vol.lock_or_recover().offline_halted
     }
 
     pub(super) fn halt_offline_search(&self) {
-        let already = {
+        let (already, catalog) = {
             let mut vol = self.vol.lock_or_recover();
             let prev = vol.offline_halted;
             vol.offline_halted = true;
@@ -362,17 +401,65 @@ impl Sync {
                 task.abort();
             }
             for (_, task) in vol.reconnecting.drain() { task.abort(); }
+            (prev, vol.file_catalog.clone())
+        };
+        let retired = std::mem::take(&mut *self.cache.lock_or_reset());
+        let release = move || {
+            drop(retired);
+            if let Ok(mut c) = catalog.try_lock() { c.evict(); }
+            crate::memory::purge_os_allocator();
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(release);
+        } else {
+            release();
+        }
+        if !already {
+            log::info!("[Sync] No paired devices found on the network; entering low-power quiet rediscovery to save memory.");
+        }
+        self.notify_quiet();
+        self.notify_ui();
+    }
+
+    /// Clears the global offline-halt flag after at least one peer responds,
+    /// without resetting quiet backoff for other peers that are still offline.
+    pub(super) fn clear_offline_halt(&self) {
+        let was_halted = {
+            let mut vol = self.vol.lock_or_recover();
+            vol.offline_strikes = 0;
+            let prev = vol.offline_halted;
+            if prev {
+                vol.offline_halted = false;
+                vol.resume_epoch = vol.resume_epoch.wrapping_add(1);
+            }
             prev
         };
+        if was_halted {
+            self.standby_wake.notify_one();
+            self.question_wake.notify_one();
+            self.notify_ui();
+        }
+    }
+
+    /// Coalesce native path notifications with the WebView's online event.
+    /// A different Wi-Fi network may re-use the previous LAN address.
+    /// Invalidate identity hints and old read-only watches, never a write.
+    pub(super) fn wake_after_route_change(&self) {
         {
-            let mut c = self.cache.lock_or_reset();
-            *c = DecodedCache::default();
+            let mut vol = self.vol.lock_or_recover();
+            if vol.last_network_wake.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) { return; }
+            vol.last_network_wake = Some(Instant::now());
+            vol.network_restored = true;
+            vol.verified.clear();
+            for (_, (_, _, task)) in vol.watching.drain() { task.abort(); }
+            for (_, task) in vol.reconnecting.drain() { task.abort(); }
+            for retry in vol.retries.values_mut() {
+                retry.reset_for_route_change();
+            }
         }
-        crate::memory::purge_os_allocator();
-        if !already {
-            log::info!("[Sync] No paired devices found on the network; halting background sync search to save memory.");
-        }
-        self.notify_ui();
+        self.resume_offline_search();
+        self.notify_peers();
+        self.pass_wake.notify_one();
     }
 
     pub(super) fn resume_offline_search(&self) {
@@ -381,12 +468,15 @@ impl Sync {
             vol.offline_strikes = 0;
             vol.resume_epoch = vol.resume_epoch.wrapping_add(1);
             let prev = vol.offline_halted;
-            if prev {
-                vol.offline_halted = false;
-                vol.relocated_at.clear();
+            vol.offline_halted = false;
+            vol.relocated_at.clear();
+            vol.turns.cancel_delays();
+            for retry in vol.retries.values_mut() {
+                retry.clear_quiet_cooldown();
             }
             prev
         };
+        self.notify_quiet();
         if was_halted {
             self.standby_wake.notify_one();
             self.question_wake.notify_one();
@@ -516,7 +606,12 @@ impl Sync {
             for (pid, peer) in map.iter() {
                 if !force {
                     let v = self.vol.lock_or_recover();
-                    if v.watching.contains_key(pid.as_str()) || v.reconnecting.contains_key(pid.as_str()) { continue; }
+                    if v.watching.contains_key(pid.as_str())
+                        || v.reconnecting.contains_key(pid.as_str())
+                        || v.retries.get(pid.as_str()).is_some_and(|r| r.is_quiet())
+                    {
+                        continue;
+                    }
                 }
                 let peer = peer.clone();
                 let s = self.me();
@@ -610,7 +705,17 @@ impl Sync {
     }
 
     fn record_history(&self, entry: Value) {
+        self.record_history_if_current(entry, None);
+    }
+
+    fn record_history_if_current(&self, entry: Value, expected_token: Option<&str>) {
         let _g = self.meta_lock.lock_or_recover();
+        if let Some(expected) = expected_token {
+            let Some(id) = entry.get("peerId").as_str() else { return };
+            if self.get_peers().get(id).get("token").as_str() != Some(expected) {
+                return;
+            }
+        }
         let mut h: Vec<Value> = self.meta("history").and_then(|v| v.as_arr().cloned()).unwrap_or_default();
         h.insert(0, entry);
         h.truncate(HISTORY_LIMIT);
@@ -644,26 +749,6 @@ impl Sync {
             peers.set(&id, next);
             self.set_meta("peers", &peers);
         }
-    }
-
-    /// A chat write or an undo snapshot cannot invalidate a file listing.
-    /// The TTL is a fallback for out-of-process edits under save/inlays.
-    fn blob_version(&self, kv_gen: revisions::Revision) -> String {
-        let inlay_gen = crate::inlays::InlayStore::generation();
-        {
-            let vol = self.vol.lock_or_recover();
-            if let Some((kg, ig, at, ref cached)) = vol.blob_summary_cache {
-                if kg == kv_gen && ig == inlay_gen && at.elapsed() < BLOB_SUMMARY_CACHE_TTL {
-                    return cached.clone();
-                }
-            }
-        }
-        let Ok((ac, ab, au)) = crate::assets::blob_sync_summary(self.kv()) else { return format!("retry.{}", rand_f64()) };
-        let Ok((ic, ib, iu)) = crate::inlays::InlayStore::new(&self.state.cfg.save_dir()).summary_raw() else { return format!("retry.{}", rand_f64()) };
-        // Equal-sized renames within the same clock tick also require a pass.
-        let summary = format!("r1.{ac}.{ab}.{au}.{ic}.{ib}.{iu}.{kv_gen}.{inlay_gen}");
-        self.vol.lock_or_recover().blob_summary_cache = Some((kv_gen, inlay_gen, Instant::now(), summary.clone()));
-        summary
     }
 
     /// Never cache an error as a stable empty database or file set.
@@ -735,9 +820,11 @@ impl Sync {
                 };
                 // Releasing a large decoded library and trimming its heap
                 // must not monopolize the HTTP runtime used by the WebView.
+                let catalog = s.vol.lock_or_recover().file_catalog.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     drop(retired);
                     if !crate::app_shell::screen_visible() {
+                        if let Ok(mut c) = catalog.try_lock() { c.evict(); }
                         crate::memory::purge_os_allocator();
                     }
                 }).await;
@@ -776,6 +863,10 @@ mod transfer;
 mod commit;
 mod undo;
 mod files;
+#[cfg(test)]
+mod test_peers;
+mod segments;
+mod catalog;
 mod revisions;
 mod snapshot;
 mod wire;
@@ -784,6 +875,7 @@ mod chat_blocks;
 mod projected;
 mod remote;
 mod connect;
+mod coordination;
 mod reconnect;
 mod handoff;
 mod home_delta;

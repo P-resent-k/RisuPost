@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.wifi.WifiManager
 import android.provider.Settings
@@ -229,9 +230,32 @@ class ServerService : Service() {
         try {
             val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
+                private var current: Network? = null
+                private var addresses: Set<InetAddress>? = null
+
                 override fun onAvailable(network: Network) {
+                    current = network
+                    addresses = null
                     Log.i(TAG, "Network available; refreshing multicast lock")
                     updateMulticastLock()
+                    NativeServer.tryCall("networkAvailable") { NativeServer.networkAvailable() }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (network != current) return
+                    val next = linkProperties.linkAddresses.map { it.address }.toSet()
+                    val previous = addresses
+                    addresses = next
+                    if (previous != null && previous != next && next.isNotEmpty()) {
+                        NativeServer.tryCall("networkAvailable") { NativeServer.networkAvailable() }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (network == current) {
+                        current = null
+                        addresses = null
+                    }
                 }
             }
             cm.registerDefaultNetworkCallback(cb)

@@ -205,9 +205,13 @@ pub fn running_port() -> u16 {
 
 /// Memory warning: drop rebuildable caches, then hand freed heap back to the system.
 pub fn release_memory() {
+    trim_memory("memory warning");
+}
+
+fn trim_memory(reason: &str) {
     risupost_server::release_memory();
     let purged = purge_allocator();
-    log::info!("[Server] memory warning: allocator pressure relief {}", if purged { "done" } else { "not available" });
+    log::info!("[Server] {reason}: allocator pressure relief {}", if purged { "done" } else { "not available" });
 }
 
 #[cfg(target_vendor = "apple")]
@@ -316,10 +320,29 @@ pub extern "C" fn risupost_ios_set_visible(visible: bool) {
     let _ = catch_unwind(|| app_shell::set_screen_visible(visible));
 }
 
+#[no_mangle]
+pub extern "C" fn risupost_ios_network_available() {
+    let _ = catch_unwind(app_shell::network_available);
+}
+
 /// Memory warning from the system.
 #[no_mangle]
 pub extern "C" fn risupost_ios_release_memory() {
     let _ = catch_unwind(release_memory);
+}
+
+/// The work item may already have started when UIKit cancels it. Recheck
+/// visibility on the memory queue right before evicting warm caches.
+#[no_mangle]
+pub extern "C" fn risupost_ios_release_if_hidden() -> bool {
+    catch_unwind(|| {
+        if app_shell::screen_visible() {
+            return false;
+        }
+        trim_memory("background idle");
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// A file opened with the app: `path` = the shell's copy, `name` = its real name

@@ -1,7 +1,26 @@
 import { describe, expect, it, vi } from 'vitest'
-import { DataEpoch } from './dataEpoch'
+import { DataEpoch, dataEpoch, listenForSyncArrivals, reportAppliedSync, SYNC_DATA_ARRIVED_EVENT } from './dataEpoch'
 
 describe('sync during the first load', () => {
+    it('routes even an early legacy first sync through the save guard and coalesces an observed undo', () => {
+        const arrived = vi.fn()
+        window.addEventListener(SYNC_DATA_ARRIVED_EVENT, arrived)
+        try {
+            reportAppliedSync()
+            reportAppliedSync()
+            expect(arrived).not.toHaveBeenCalled()
+            listenForSyncArrivals()
+            expect(arrived).toHaveBeenCalledTimes(1)
+            dataEpoch.database('10')
+            reportAppliedSync(11)
+            dataEpoch.observe(11)
+            expect(arrived).toHaveBeenCalledTimes(2)
+            expect(arrived.mock.calls[1][0].detail).toEqual({ epoch: 11 })
+        } finally {
+            window.removeEventListener(SYNC_DATA_ARRIVED_EVENT, arrived)
+            sessionStorage.removeItem('risu-sync-epoch')
+        }
+    })
     it('only advances an installed view by a single confirmed update', () => {
         const e = new DataEpoch()
         e.database('3')

@@ -21,6 +21,8 @@ import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 const h = vi.hoisted(() => {
     ;(globalThis as any).__NODE__ = true
     ;(globalThis as any).__PATCH_SYNC__ = true
+    // Auxiliary startup requests must never leave the isolated test.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
     return { uuid: 0, alerts: [] as any[] }
 })
 
@@ -254,6 +256,7 @@ beforeAll(async () => {
 
 afterAll(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
 })
 
 describe('save loop requests', () => {

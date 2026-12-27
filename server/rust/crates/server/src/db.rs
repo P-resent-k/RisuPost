@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 pub type ChatStore = HashMap<String, HashMap<String, Value>>;
 
 mod lazy_rows;
+pub(crate) use lazy_rows::DeferredChatPlan;
 use lazy_rows::LazyRows;
 
 const UNLISTED_POST_TTL_MS: i64 = 10 * 60 * 1000;
@@ -64,6 +65,9 @@ pub struct DbState {
     patch_revision: Option<String>,
     /// Encoded client view for `cache` (same Arc), reused by read/etag.
     view_bytes: Option<(Value, Bytes)>,
+    /// Cached MD5 etag for `cache` (same Arc), avoiding redundant MD5 on repeat reads
+    /// and allowing 304 responses on mobile even after `view_bytes` is trimmed.
+    view_etag: Option<(Value, String)>,
     pub pending_activations: HashMap<String, f64>,
     unlisted_posts: HashMap<(String, String), i64>,
     /// Chat bodies that exist only in memory (from `pending_activations` or
@@ -399,6 +403,14 @@ impl From<risusave::DecodeError> for DbError {
 pub type DbResult<T> = Result<T, DbError>;
 
 impl DbState {
+    pub(crate) fn has_lazy_rows(&self) -> bool {
+        self.lazy_rows.is_some()
+    }
+
+    pub(crate) fn has_retained_chats(&self) -> bool {
+        !self.retained_chats.is_empty()
+    }
+
     pub(crate) fn has_uncommitted_chats(&self) -> bool {
         let now = crate::auth::now_ms();
         !self.pending_activations.is_empty()
@@ -582,6 +594,7 @@ impl DbCtx {
             st.cache = None;
             st.hashes = None;
             st.view_bytes = None;
+            st.view_etag = None;
             st.patch_revision = None;
             st.etag = None;
             return Err(format!(
@@ -602,6 +615,7 @@ impl DbCtx {
                     st.cache = None;
                     st.hashes = None;
                     st.view_bytes = None;
+                    st.view_etag = None;
                     st.patch_revision = None;
                     st.etag = None;
                     return Err(format!("persist aborted: a deactivated character's archive row is unreadable — {e}").into());
@@ -825,24 +839,27 @@ impl DbCtx {
         if self.doc.kind() != DocKind::Legacy {
             return self.load_rows(st, view_only, create_backup);
         }
-        let fp = if view_only { self.doc.fingerprint()? } else { None };
+        if view_only {
+            let Some((raw, fp)) = self.doc.read_encoded_with_fingerprint()? else { return Ok(false) };
+            let raw = Bytes::from(raw);
+            lap("kv.get");
+            if let Some(view) = self.view_only(st, &raw)? {
+                lap("view-only decode + strip");
+                st.deferred_blob = Some((fp, raw));
+                st.warm_started = false;
+                st.warm_slot = None;
+                self.set_cache(st, view, None);
+                return Ok(true);
+            }
+            lap("view-only not possible");
+            let view = self.load_full(st, raw, create_backup)?;
+            lap("full load");
+            self.set_cache(st, view, None);
+            return Ok(true);
+        }
         let Some(raw) = self.doc.read_encoded()? else { return Ok(false) };
         let raw = Bytes::from(raw);
         lap("kv.get");
-        if let Some(fp) = fp {
-            // The bytes belong to this fingerprint only if nothing wrote in between.
-            if self.doc.fingerprint()?.as_deref() == Some(fp.as_slice()) {
-                if let Some(view) = self.view_only(st, &raw)? {
-                    lap("view-only decode + strip");
-                    st.deferred_blob = Some((fp, raw));
-                    st.warm_started = false;
-                    st.warm_slot = None;
-                    self.set_cache(st, view, None);
-                    return Ok(true);
-                }
-                lap("view-only not possible");
-            }
-        }
         let view = self.load_full(st, raw, create_backup)?;
         lap("full load");
         self.set_cache(st, view, None);
@@ -855,32 +872,41 @@ impl DbCtx {
     /// for smaller ones. Otherwise read the whole document from its rows.
     fn load_rows(&self, st: &mut DbState, view_only: bool, create_backup: bool) -> DbResult<bool> {
         let t = Instant::now();
-        let Some(fp) = self.doc.fingerprint()? else { return Ok(false) };
         if view_only {
-            if let Some(mut p) = self.doc.load_view_value()? {
-                let original = p.clone();
-                risusave::ensure_bot_preset_ids(&mut p);
-                if p.ptr_eq(&original) && self.view_only_safe(&mut p) {
-                    st.last_cold_failed = 0;
-                    st.last_plugin_cold_failed = 0;
-                    let view = self.strip_for_client(&p, true)?.normalized();
-                    log::debug!("[Load] rows: view-only load: {} ms", t.elapsed().as_millis());
-                    // No bytes to keep: the background decode rebuilds from the rows.
-                    // Keep the exact view from disk. The first PATCH may
-                    // already be in flight when the body decoder finishes.
-                    st.rows_base = Some(RowsBase { gen: self.doc.generation(), view: view.clone(), chats: HashMap::new() });
-                    st.lazy_rows = LazyRows::from_view(self, &p);
-                    st.deferred_blob = Some((fp, Bytes::new()));
-                    st.warm_started = false;
-                    st.warm_slot = None;
-                    self.set_cache(st, view, None);
-                    return Ok(true);
-                }
+            let Some((mut p, source, fp)) = self.doc.load_view_with_rows()? else { return Ok(false) };
+            let original = p.clone();
+            risusave::ensure_bot_preset_ids(&mut p);
+            if p.ptr_eq(&original) && self.view_only_safe(&mut p) {
+                let fp = match fp {
+                    Some(fp) => fp,
+                    None => match self.doc.fingerprint()? {
+                        Some(fp) => fp,
+                        None => return Ok(false),
+                    },
+                };
+                st.last_cold_failed = 0;
+                st.last_plugin_cold_failed = 0;
+                let view = self.strip_for_client(&p, true)?;
+                debug_assert!(view.is_normalized());
+                log::debug!("[Load] rows: view-only load: {} ms", t.elapsed().as_millis());
+                // No bytes to keep: the background decode rebuilds from the rows.
+                // Keep the exact view from disk. The first PATCH may
+                // already be in flight when the body decoder finishes.
+                st.rows_base = Some(RowsBase { gen: self.doc.generation(), view: view.clone(), chats: HashMap::new() });
+                st.lazy_rows = LazyRows::from_view_with_source(self, &p, source);
+                st.deferred_blob = Some((fp, Bytes::new()));
+                st.warm_started = false;
+                st.warm_slot = None;
+                self.set_cache(st, view, None);
+                return Ok(true);
             }
+        } else if self.doc.fingerprint()?.is_none() {
+            return Ok(false);
         }
         let Some(db) = self.decode_stored(st, create_backup)? else { return Ok(false) };
         let db = self.init_chat_store_from_disk(st, db);
-        let view = self.strip_for_client(&db, true)?.normalized();
+        let view = self.strip_for_client(&db, true)?;
+        debug_assert!(view.is_normalized());
         log::debug!("[Load] rows: full load: {} ms", t.elapsed().as_millis());
         self.set_cache(st, view, None);
         Ok(true)
@@ -907,7 +933,9 @@ impl DbCtx {
     fn load_full(&self, st: &mut DbState, raw: Bytes, create_backup: bool) -> DbResult<Value> {
         let db = self.decode_with_persistent_ids(st, raw, create_backup)?;
         let db = self.init_chat_store_from_disk(st, db);
-        Ok(self.strip_for_client(&db, true)?.normalized())
+        let view = self.strip_for_client(&db, true)?;
+        debug_assert!(view.is_normalized());
+        Ok(view)
     }
 
     /// The client view from `raw` without decoding chat bodies, when that
@@ -923,7 +951,9 @@ impl DbCtx {
         }
         st.last_cold_failed = 0;
         st.last_plugin_cold_failed = 0;
-        Ok(Some(self.strip_for_client(&p, true)?.normalized()))
+        let view = self.strip_for_client(&p, true)?;
+        debug_assert!(view.is_normalized());
+        Ok(Some(view))
     }
 
     /// Whether the full load (`decode_with_persistent_ids` +
@@ -1037,6 +1067,7 @@ impl DbCtx {
         st.patch_revision = None;
         st.hashes = hashes;
         st.view_bytes = None;
+        st.view_etag = None;
     }
 
     /// invalidateDbCache.
@@ -1045,6 +1076,7 @@ impl DbCtx {
         st.cache = None;
         st.hashes = None;
         st.view_bytes = None;
+        st.view_etag = None;
         st.chat_store = None;
         st.deferred_blob = None;
         st.warm_started = false;
@@ -1059,11 +1091,25 @@ impl DbCtx {
         self.cancel_persist();
     }
 
+    const MOBILE_VIEW_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+
+    fn should_keep_view_bytes_for(len: usize, mobile: bool, visible: bool) -> bool {
+        !mobile || (visible && len <= Self::MOBILE_VIEW_BYTES_LIMIT)
+    }
+
+    fn should_keep_view_bytes(len: usize) -> bool {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let keep = Self::should_keep_view_bytes_for(len, true, crate::app_shell::screen_visible());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let keep = Self::should_keep_view_bytes_for(len, false, true);
+        keep
+    }
+
     #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub(crate) fn trim_mobile_view(&self, st: &mut DbState, visible: bool) {
         if !visible {
             self.release_derived(st);
-        } else if st.view_bytes.as_ref().is_some_and(|(_, b)| b.len() > 4 * 1024 * 1024) {
+        } else if st.view_bytes.as_ref().is_some_and(|(_, b)| b.len() > Self::MOBILE_VIEW_BYTES_LIMIT) {
             st.view_bytes = None;
         }
     }
@@ -1130,6 +1176,7 @@ impl DbCtx {
         st.cache = None;
         st.hashes = None;
         st.view_bytes = None;
+        st.view_etag = None;
         st.deferred_blob = None;
         st.warm_started = false;
         st.warm_slot = None;
@@ -1139,7 +1186,38 @@ impl DbCtx {
         Ok(())
     }
 
-    /// Encoded client view (cached per cache identity).
+    /// Already-encoded client view if cached for the current `st.cache`.
+    pub fn cached_view_bytes(&self, st: &DbState) -> Option<Bytes> {
+        let view = st.cache.as_ref()?;
+        let (v, b) = st.view_bytes.as_ref()?;
+        v.ptr_eq(view).then(|| b.clone())
+    }
+
+    /// Already-computed MD5 ETag if cached for the current `st.cache`.
+    pub fn cached_etag(&self, st: &DbState) -> Option<String> {
+        let view = st.cache.as_ref()?;
+        let (v, e) = st.view_etag.as_ref()?;
+        v.ptr_eq(view).then(|| e.clone())
+    }
+
+    /// Store an encoded view and its MD5 ETag if `st.cache` is still `view`.
+    /// On mobile, avoids pinning >4 MiB or backgrounded encoded views in RAM
+    /// while keeping the 32-byte `view_etag` for O(1) 304 and `x-if-match` checks.
+    pub fn cache_encoded_view(&self, st: &mut DbState, view: Value, bytes: Bytes, etag: String) {
+        if !st.cache.as_ref().is_some_and(|cur| cur.ptr_eq(&view)) {
+            return;
+        }
+        st.etag = Some(etag.clone());
+        st.view_etag = Some((view.clone(), etag));
+        if Self::should_keep_view_bytes(bytes.len()) {
+            st.view_bytes = Some((view, bytes));
+        } else {
+            st.view_bytes = None;
+        }
+    }
+
+    /// Encoded client view (cached per cache identity, respecting mobile size
+    /// and visibility bounds so large or backgrounded mobile views are not pinned).
     pub fn view_bytes(&self, st: &mut DbState) -> Option<Bytes> {
         let view = st.cache.as_ref()?;
         if let Some((v, b)) = &st.view_bytes {
@@ -1148,7 +1226,11 @@ impl DbCtx {
             }
         }
         let b = Bytes::from(risusave::encode_legacy(view));
-        st.view_bytes = Some((view.clone(), b.clone()));
+        if Self::should_keep_view_bytes(b.len()) {
+            st.view_bytes = Some((view.clone(), b.clone()));
+        } else {
+            st.view_bytes = None;
+        }
         Some(b)
     }
 
@@ -1160,6 +1242,7 @@ impl DbCtx {
     pub fn issue_patch_revision(&self, st: &mut DbState) {
         debug_assert!(st.cache.is_some());
         st.etag = None;
+        st.view_etag = None;
         st.patch_revision = Some(format!("rev-{}", uuid::Uuid::new_v4()));
     }
 
@@ -1172,11 +1255,19 @@ impl DbCtx {
         self.refresh_etag(st)
     }
 
-    /// Recompute `dbEtag` from the current view.
+    /// Recompute `dbEtag` from the current view (O(1) when already cached for this view).
     pub fn refresh_etag(&self, st: &mut DbState) -> Option<String> {
+        let view = st.cache.as_ref()?.clone();
+        if let Some((v, e)) = &st.view_etag {
+            if v.ptr_eq(&view) {
+                st.etag = Some(e.clone());
+                return Some(e.clone());
+            }
+        }
         let b = self.view_bytes(st)?;
         let e = md5_hex(&b);
         st.etag = Some(e.clone());
+        st.view_etag = Some((view, e.clone()));
         Some(e)
     }
 
@@ -1481,8 +1572,15 @@ impl DbCtx {
                 return Ok(None);
             }
         }
-        let exists = self.kv.size(&canonical).ok().flatten().is_some()
-            || (allowed.is_none() && self.kv.size(&format!("{canonical}.json")).ok().flatten().is_some());
+        let exists = {
+            let c = self.kv.lock();
+            let has = |k: &str| {
+                c.prepare_cached("SELECT 1 FROM kv WHERE key = ?")
+                    .and_then(|mut s| s.exists([k]))
+                    .unwrap_or(false)
+            };
+            has(&canonical) || (allowed.is_none() && has(&format!("{canonical}.json")))
+        };
         if !exists {
             return Ok(None);
         }
@@ -1516,10 +1614,21 @@ impl DbCtx {
             }
         }
         let legacy = format!("{canonical}.json");
-        let (sk, value) = match self.kv.get(&canonical).ok().flatten() {
-            Some(v) => (canonical.clone(), v),
-            None if allow_migrate => (legacy.clone(), self.kv.get(&legacy).ok().flatten()?),
-            None => return None,
+        // Check canonical + legacy under a single lock so a concurrent migration
+        // transaction (which inserts canonical and deletes legacy atomically)
+        // can never cause another reader to see both keys missing.
+        let (sk, value) = {
+            let c = self.kv.lock();
+            match crate::kv::raw::get(&c, &canonical).ok().flatten() {
+                Some(v) => (canonical.clone(), v),
+                None if allow_migrate => {
+                    let Some(v) = crate::kv::raw::get(&c, &legacy).ok().flatten() else {
+                        return None;
+                    };
+                    (legacy.clone(), v)
+                }
+                None => return None,
+            }
         };
         let (data, gz) = match risusave::gunzip(&value).ok().and_then(|t| crate::jsjson::parse(&t).ok()) {
             Some(v) => (v, true),
@@ -1527,12 +1636,32 @@ impl DbCtx {
             None => return None,
         };
         if allow_migrate && (sk != canonical || !gz) {
-            let _ = self.kv.set(&canonical, &risusave::gzip(&crate::jsjson::to_vec(&data)));
-            if sk != canonical {
-                let _ = self.kv.del(&sk);
-            }
+            let gz_bytes = risusave::gzip(&crate::jsjson::to_vec(&data));
+            let threshold = self.kv.threshold();
+            let _ = self.kv.tx(|c| {
+                if sk != canonical {
+                    // Populate canonical only if no concurrent writer/migrator
+                    // already installed it, and remove legacy in the same tx.
+                    if crate::kv::raw::get(c, &canonical)?.is_none() {
+                        crate::kv::raw::set(c, &canonical, &gz_bytes, threshold)?;
+                    }
+                    crate::kv::raw::del(c, &sk)?;
+                } else if crate::kv::raw::get(c, &canonical)?.as_deref() == Some(value.as_slice()) {
+                    crate::kv::raw::set(c, &canonical, &gz_bytes, threshold)?;
+                }
+                Ok(())
+            });
         }
         Some(data.normalized())
+    }
+
+    /// O(1) check whether a chat's first message carries the cold-storage header.
+    pub fn is_cold_chat(&self, chat: &Value) -> bool {
+        chat.get("message")
+            .at(0)
+            .get("data")
+            .as_str()
+            .is_some_and(|d| d.starts_with(COLD_STORAGE_HEADER))
     }
 
     /// restoreColdStorageChat (in place). False = data missing.
@@ -1826,11 +1955,38 @@ pub fn normalize_orphan_folder_ids(db: &mut Value) -> bool {
     let n = db.get("characters").as_arr().map(|a| a.len()).unwrap_or(0);
     for ci in 0..n {
         let c = db.get("characters").at(ci);
-        let valid: Vec<String> = c.get("chatFolders").as_arr().map(|f| f.iter().filter(|x| x.get("id").truthy()).map(|x| crate::jsjson::to_js_string(x.get("id"))).collect()).unwrap_or_default();
-        let bad: Vec<usize> = chats_of(c)
+        let chats = chats_of(c);
+        if !chats.iter().any(|ch| ch.truthy() && ch.get("folderId").truthy()) {
+            continue;
+        }
+        let valid: Vec<String> = c
+            .get("chatFolders")
+            .as_arr()
+            .map(|f| f.iter().filter(|x| x.get("id").truthy()).map(|x| crate::jsjson::to_js_string(x.get("id"))).collect())
+            .unwrap_or_default();
+        let valid_set: Option<HashSet<&str>> = (valid.len() > 8).then(|| valid.iter().map(String::as_str).collect());
+        let bad: Vec<usize> = chats
             .iter()
             .enumerate()
-            .filter(|(_, ch)| ch.truthy() && ch.get("folderId").truthy() && !valid.contains(&crate::jsjson::to_js_string(ch.get("folderId"))))
+            .filter(|(_, ch)| {
+                if !ch.truthy() || !ch.get("folderId").truthy() {
+                    return false;
+                }
+                let fid = ch.get("folderId");
+                match fid.as_str() {
+                    Some(s) => match &valid_set {
+                        Some(set) => !set.contains(s),
+                        None => !valid.iter().any(|v| v == s),
+                    },
+                    None => {
+                        let s = crate::jsjson::to_js_string(fid);
+                        match &valid_set {
+                            Some(set) => !set.contains(s.as_str()),
+                            None => !valid.contains(&s),
+                        }
+                    }
+                }
+            })
             .map(|(i, _)| i)
             .collect();
         for chi in bad {
@@ -2730,5 +2886,131 @@ mod release_cache_tests {
         assert!(st.patch_revision.is_none(), "aborted cache eviction clears patch_revision");
         assert!(st.chat_store.as_ref().and_then(|m| m.get("c1")).and_then(|m| m.get("unlisted-x")).is_some(), "chat_store preserved on flush error");
         assert!(st.unlisted_posts.contains_key(&("c1".into(), "unlisted-x".into())));
+    }
+
+    #[test]
+    fn view_etag_cache_survives_mobile_trim_and_clears_on_view_change() {
+        let ctx = make_ctx(true);
+        let db = base_db(vec![character("c1", vec![chat("h1", "hello")])]);
+        ctx.doc.write(&ctx.doc.prepare(&db)).unwrap();
+
+        let mut st = DbState::default();
+        assert!(ctx.load_cache_if_missing(&mut st, false).unwrap());
+        assert!(ctx.cached_etag(&st).is_none());
+        let etag = ctx.refresh_etag(&mut st).unwrap();
+        assert_eq!(ctx.cached_etag(&st).as_deref(), Some(etag.as_str()));
+
+        // Simulating mobile >4MB view_bytes drop keeps the 32-byte view_etag
+        // so refresh_etag and 304 checks stay O(1) without re-encoding.
+        let view = st.cache.clone().unwrap();
+        st.view_bytes = Some((view.clone(), Bytes::from(vec![0u8; 4 * 1024 * 1024 + 1])));
+        ctx.trim_mobile_view(&mut st, true);
+        assert!(st.view_bytes.is_none());
+        assert_eq!(ctx.cached_etag(&st).as_deref(), Some(etag.as_str()));
+        assert_eq!(ctx.refresh_etag(&mut st).as_deref(), Some(etag.as_str()));
+        assert!(st.view_bytes.is_none(), "refresh_etag hit view_etag without re-encoding");
+
+        // Replacing view invalidates view_etag.
+        let mut next = view.clone();
+        next.set("language", Value::from("en"));
+        ctx.set_cache(&mut st, next, None);
+        assert!(ctx.cached_etag(&st).is_none());
+        let etag2 = ctx.refresh_etag(&mut st).unwrap();
+        assert_ne!(etag2, etag);
+
+        // issue_patch_revision and release_all_caches clear view_etag.
+        ctx.issue_patch_revision(&mut st);
+        assert!(ctx.cached_etag(&st).is_none());
+        let _ = ctx.refresh_etag(&mut st).unwrap();
+        ctx.release_all_caches(&mut st).unwrap();
+        assert!(ctx.cached_etag(&st).is_none());
+    }
+
+    #[test]
+    fn concurrent_cold_storage_legacy_json_migration_is_atomic() {
+        let ctx = Arc::new(make_ctx(true));
+        let pad = "p".repeat(16 * 1024);
+        for round in 0..25 {
+            let key = format!("legacy-race-{round}");
+            let legacy = format!("coldstorage/{key}.json");
+            let canonical = format!("coldstorage/{key}");
+            let payload = format!(r#"{{"message":[{{"role":"user","data":"cold-{round}-{pad}"}}]}}"#);
+            ctx.kv.set(&legacy, payload.as_bytes()).unwrap();
+
+            let threads = 8;
+            let barrier = Arc::new(std::sync::Barrier::new(threads));
+            let handles: Vec<_> = (0..threads)
+                .map(|i| {
+                    let c = ctx.clone();
+                    let b = barrier.clone();
+                    let k = key.clone();
+                    std::thread::spawn(move || {
+                        b.wait();
+                        if i >= 4 {
+                            std::thread::sleep(std::time::Duration::from_micros(50 * (i as u64 - 3)));
+                        }
+                        let got = c.read_cold_entry(&k);
+                        let got_res = c.read_cold_result(&k).unwrap();
+                        (got, got_res)
+                    })
+                })
+                .collect();
+            let expected = format!("cold-{round}-{pad}");
+            for h in handles {
+                let (got, got_res) = h.join().unwrap();
+                let got = got.unwrap_or_else(|| panic!("round {round}: concurrent cold migration returned None"));
+                assert_eq!(got.get("message").at(0).get("data").as_str(), Some(expected.as_str()));
+                let got_res = got_res.unwrap_or_else(|| panic!("round {round}: read_cold_result returned None"));
+                assert_eq!(got_res.get("message").at(0).get("data").as_str(), Some(expected.as_str()));
+            }
+            assert!(ctx.kv.get(&canonical).unwrap().is_some(), "round {round}: canonical migrated");
+            assert!(ctx.kv.get(&legacy).unwrap().is_none(), "round {round}: legacy deleted");
+        }
+
+        // Canonical already populated: legacy key must not overwrite canonical.
+        let key = "canonical-wins";
+        let legacy = format!("coldstorage/{key}.json");
+        let canonical = format!("coldstorage/{key}");
+        ctx.kv.set(&legacy, br#"{"message":[{"role":"user","data":"stale-legacy"}]}"#).unwrap();
+        let newer = risusave::gzip(br#"{"message":[{"role":"user","data":"fresh-canonical"}]}"#);
+        ctx.kv.set(&canonical, &newer).unwrap();
+        let got = ctx.read_cold_entry(key).unwrap();
+        assert_eq!(got.get("message").at(0).get("data").as_str(), Some("fresh-canonical"));
+        assert_eq!(ctx.kv.get(&canonical).unwrap().as_deref(), Some(newer.as_slice()));
+    }
+
+    #[test]
+    fn can_direct_read_chat_row_guards_dirty_view_and_pending_persist() {
+        let ctx = make_ctx(true);
+        let db = base_db(vec![character("c1", vec![chat("h1", "hello")])]);
+        ctx.doc.write(&ctx.doc.prepare(&db)).unwrap();
+
+        let mut st = DbState::default();
+        assert!(ctx.load_cache_if_missing(&mut st, false).unwrap());
+        assert!(ctx.can_direct_read_chat_row(&st), "clean view-only row store is eligible");
+
+        // Scheduled persist alone disables direct read even before view mutates.
+        ctx.schedule_persist(Duration::from_secs(5));
+        assert!(!ctx.can_direct_read_chat_row(&st), "persist_pending disables direct read");
+        ctx.cancel_persist();
+        assert!(ctx.can_direct_read_chat_row(&st));
+
+        // Mutating st.cache without scheduling persist disables direct read (!cache.ptr_eq(base.view)).
+        let mut dirty = st.cache.clone().unwrap();
+        dirty.set("language", Value::from("en"));
+        ctx.set_cache(&mut st, dirty, None);
+        assert!(!ctx.can_direct_read_chat_row(&st), "mutated st.cache disables direct read");
+    }
+
+    #[test]
+    fn mobile_view_bytes_policy_respects_visibility_and_size_bound() {
+        let limit = DbCtx::MOBILE_VIEW_BYTES_LIMIT;
+        // Desktop always keeps view_bytes.
+        assert!(DbCtx::should_keep_view_bytes_for(limit + 1, false, false));
+        assert!(DbCtx::should_keep_view_bytes_for(limit + 1, false, true));
+        // Mobile keeps <= 4 MiB only while screen is visible.
+        assert!(DbCtx::should_keep_view_bytes_for(limit, true, true));
+        assert!(!DbCtx::should_keep_view_bytes_for(limit + 1, true, true));
+        assert!(!DbCtx::should_keep_view_bytes_for(1024, true, false));
     }
 }

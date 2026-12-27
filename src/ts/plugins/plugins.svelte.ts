@@ -22,6 +22,7 @@ import * as pluginStorageStore from "./pluginStorageStore";
 import { PLUGIN_CUSTOM_STORAGE_KEY, applyPluginDbKey, installApprovedPlugins, pluginCustomStorageProxy } from "./pluginDbProxy";
 import { hydratePluginCharacterSnapshotSync, restorePluginCharacterManifest, restorePluginDbKey } from './pluginCharacterSnapshot';
 import { mergePluginCharacterChats, mergePluginCharactersArray, trackPluginCharacterWrite } from './pluginChatAccess.svelte';
+import { notePluginCharacterAccess } from '../storage/bootCharacterIds'
 import { customProviderStore, pluginV2, type ChatOutputListener, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type ReplacerFunction } from './pluginRegistry';
 import { recordPluginLoadEnd, recordPluginLoadStart } from './profiler.svelte';
 
@@ -541,8 +542,18 @@ export async function loadPlugins() {
         arguments: p.arguments ? { ...p.arguments } : p.arguments,
         realArg: p.realArg ? { ...p.realArg } : p.realArg,
     }))
-    const pluginV2 = enabledPlugins.filter((a: RisuPlugin) => a.version === 2 || a.version === '2.1')
+    const pluginV2List = enabledPlugins.filter((a: RisuPlugin) => a.version === 2 || a.version === '2.1')
     const pluginV3 = enabledPlugins.filter((a: RisuPlugin) => a.version === '3.0')
+
+    // No enabled plugins: tear down any previously running plugins without
+    // paying a blocking /api/plugin-storage/index round-trip at boot. Callers
+    // that read/write plugin storage directly still initialize it on demand.
+    if (enabledPlugins.length === 0) {
+        v2PreloadAlertShown = false
+        await loadV2Plugin([])
+        await loadV3Plugins([])
+        return
+    }
 
     // Plugin values live on the server, never in db.pluginCustomStorage. V3
     // reads on demand; the V2 API is synchronous, so any enabled V2 plugin
@@ -550,15 +561,15 @@ export async function loadPlugins() {
     let storageReady = true
     try {
         await pluginStorageStore.init()
-        if (pluginV2.length > 0) await pluginStorageStore.preloadAll()
+        if (pluginV2List.length > 0) await pluginStorageStore.preloadAll()
     } catch (e) {
         storageReady = false
         console.error('[pluginStorage] init failed', e)
     }
 
-    if (storageReady || pluginV2.length === 0) {
+    if (storageReady || pluginV2List.length === 0) {
         v2PreloadAlertShown = false
-        await loadV2Plugin(pluginV2)
+        await loadV2Plugin(pluginV2List)
     } else {
         // Never run V2 plugins against an empty store: their sync reads would
         // all return null and a plugin that then writes its defaults overwrites
@@ -842,6 +853,7 @@ export const getV2PluginAPIs = () => {
                         return pluginCustomStorageProxy();
                     }
                     if (typeof prop === 'string' && allowedDbKeys.includes(prop)) {
+                        if (prop === 'characters') notePluginCharacterAccess()
                         return (target as any)[prop];
                     }
                     // Custom props map to plugin storage (server-backed, not the DB).

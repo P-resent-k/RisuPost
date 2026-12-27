@@ -83,9 +83,13 @@
     const chatStats = $derived(cachedChatStats(chara?.chaId))
     const pinnedIds = $derived(new Set(chara?.pinnedChats ?? []))
     const isPinnedChat = (c: Chat) => !!c?.id && pinnedIds.has(c.id)
+    const needsChatStats = $derived(chatListPrefs.showStats || chatSort.mode === 'recent' || chatSort.mode === 'messages')
     $effect(() => {
+        if (!needsChatStats) return
         const id = chara?.chaId
-        if (id && chara.chats.length >= 0) void refreshChatStats(id)
+        if (id && chara.chats.length >= 0 && !chara.chats[chara.chatPage]?._placeholder) {
+            void refreshChatStats(id)
+        }
     })
     const viewChats = (chats: Chat[]) => {
         const sorted = chatSorting

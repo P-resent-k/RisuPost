@@ -98,8 +98,17 @@ impl Sync {
             let verified = self.warm_path(id, url);
             async move {
                 if !verified { remote.identify(id).await?; }
-                let answer = remote.version(PROBE_TIMEOUT).await?;
-                Ok((remote, answer, verified))
+                match remote.version(PROBE_TIMEOUT).await {
+                    Ok(answer) => Ok((remote, answer, verified)),
+                    Err(e) if verified && !e.offline => {
+                        // A warm LAN IP can be reassigned within the lease window.
+                        // Re-verify identity so another device's 401/404 does not
+                        // shadow alternate known URLs or LAN rediscovery.
+                        remote.identify(id).await?;
+                        Err(e)
+                    }
+                    Err(e) => Err(e),
+                }
             }
         }).collect();
         let (remote, answer, reused) = match race(checks).await {
@@ -130,6 +139,66 @@ impl Sync {
             }
         }
         Ok((reached, remote, answer))
+    }
+
+    /// Read-only reachability check across every known address of a paired
+    /// peer. Always verifies device identity via pre-auth `/api/sync/hello`
+    /// before sending the pairing token to `/api/sync/version?revision=1`.
+    pub(super) async fn probe_peer_paths(&self, peer: &Value, timeout: Duration) -> Result<String, SyncError> {
+        let id = peer.get("id").as_str().unwrap_or("");
+        let known = urls_of(peer);
+        let ordered = prioritize_lan_urls(&known);
+        let checks = ordered
+            .iter()
+            .map(|url| {
+                let remote = self.remote_for(peer, url);
+                let expected = id.to_string();
+                let url_owned = url.clone();
+                async move {
+                    let check = async {
+                        remote.identify(&expected).await?;
+                        remote.revision().await?;
+                        Ok::<_, SyncError>(url_owned)
+                    };
+                    match tokio::time::timeout(timeout, check).await {
+                        Ok(res) => res,
+                        Err(_) => Err(SyncError::offline("The operation was aborted due to timeout")),
+                    }
+                }
+            })
+            .collect();
+        race(checks).await
+    }
+
+    /// Record a freshly identity-verified URL for an existing pairing without
+    /// resurrecting a removed peer or overwriting a newer pairing token.
+    pub(super) async fn promote_verified_url(&self, peer: &Value, url: &str) -> bool {
+        let id = peer.get("id").as_str().unwrap_or("").to_string();
+        let expected_token = peer.get("token").as_str().unwrap_or("").to_string();
+        if id.is_empty() || expected_token.is_empty() || !valid_address(url) {
+            return false;
+        }
+        let id_check = id.clone();
+        let current = self.blocking(move |s| s.get_peers().get(&id_check).clone()).await;
+        if current.get("token").as_str() != Some(expected_token.as_str()) {
+            return false;
+        }
+        self.vol.lock_or_recover().verified.insert(id.clone(), (url.to_string(), Instant::now()));
+        let known = urls_of(&current);
+        let mut all = vec![Value::from(url)];
+        all.extend(str_vals(&known));
+        let urls = unique(all);
+        if current.get("url").as_str() != Some(url) || urls != known {
+            let mut moved = current.clone();
+            moved.set("url", Value::from(url));
+            moved.set("urls", Value::from(str_vals(&urls)));
+            let m2 = moved.clone();
+            self.blocking(move |s| s.update_peer(&m2)).await;
+            if current.get("url").as_str() != Some(url) {
+                log::info!("[Sync] {} answered at {url}", passes::peer_label(&current));
+            }
+        }
+        true
     }
 
     /// Activation and pause are small control messages. Prefer LAN and warm

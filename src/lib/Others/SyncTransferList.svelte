@@ -70,7 +70,7 @@
     }
 </script>
 
-<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex flex-wrap items-center justify-between gap-2" class:rest-filters={embedded}>
     <div role="group" aria-label={t.filters} class="flex rounded-lg border border-darkborderc p-0.5 gap-0.5">
         {#each directions as key}
             <button type="button" aria-pressed={direction === key} onclick={() => direction = key}
@@ -91,19 +91,19 @@
     {/if}
 </div>
 
-<ul class="flex flex-col divide-y divide-darkborderc overflow-y-auto text-sm {embedded ? 'max-h-[min(26dvh,14rem)]' : 'overscroll-contain max-h-[44dvh]'}">
+<ul class="flex flex-col divide-y divide-darkborderc text-sm {embedded ? 'rest-transfers' : 'overflow-y-auto overscroll-contain max-h-[44dvh]'}">
     {#each visible as batch, i (batch.id)}
         {@const incoming = batch.direction === 'receive'}
         {@const active = activeBatch(batch)}
         {@const open = expanded[batch.id] ?? (active || i === 0)}
-        {@const warning = batch.state === 'interrupted' || batch.state === 'partial'}
+        {@const warning = batch.state === 'interrupted' || batch.state === 'partial' || batch.state === 'skipped'}
         <li>
             <button class="flex w-full items-start gap-2.5 rounded-md py-3 px-1 text-left hover:bg-primary/5" type="button"
                 aria-expanded={open} onclick={() => toggle(batch.id, !open)}>
                 <span class="mt-0.5 grid size-7 place-items-center rounded-full shrink-0 {incoming ? 'bg-teal-500/15' : 'bg-blue-500/15'}">
                     {#if incoming}<ArrowDownLeft size={17} />{:else}<ArrowUpRight size={17} />{/if}
                 </span>
-                <span class="min-w-0 flex-1 flex flex-col gap-1">
+                <span class="min-w-0 flex-1 flex flex-col gap-1" class:rest-summary={embedded}>
                     <span class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                         <strong class="font-semibold">{t[batch.direction]}</strong>
                         <span class="min-w-0 truncate">{names.get(batch.peerId) || t.peer}</span>
@@ -126,6 +126,8 @@
                 {@const items = batch.items.map(item => ({ item, title: itemTitle(item) })).filter(row => row.title || row.item.messages != null || row.item.bytes != null)}
                 <div class="ml-1 sm:ml-10 border-l-2 border-darkborderc mb-3 pl-3 flex flex-col gap-2">
                     {#if batch.state === 'provided'}<p class="text-xs text-textcolor2">{t.providedHint}</p>{/if}
+                    {#if batch.state === 'skipped'}<p class="text-xs text-textcolor2">{t.skippedHint}</p>{/if}
+                    {#if batch.state === 'partial'}<p class="text-xs text-textcolor2">{t.partialHint}</p>{/if}
                     {#each items as { item, title }}
                         <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                             <span class="text-xs text-textcolor2">{kind(item.kind)}{item.remove ? ' · ' + t.remove : ''}</span>
@@ -150,3 +152,37 @@
         <li class="py-6 text-center text-sm text-textcolor2">{t.filtered}</li>
     {/each}
 </ul>
+
+<style>
+    .rest-filters [role="group"] {
+        min-width: 0;
+        max-width: 100%;
+        flex-wrap: wrap;
+    }
+    .rest-filters button {
+        flex: 1 0 auto;
+        max-width: 100%;
+        padding-inline: 0.625rem;
+    }
+    .rest-filters select {
+        flex: 1 1 5rem;
+        min-width: 0;
+    }
+    .rest-summary {
+        flex-flow: row wrap;
+        align-items: center;
+        column-gap: 0.5rem;
+    }
+    .rest-summary > :first-child {
+        flex: 0 0 100%;
+        min-width: 0;
+    }
+    .rest-transfers li > button {
+        gap: 0.375rem;
+        padding: 0.5rem 0;
+    }
+    .rest-transfers li > div {
+        margin-block-end: 0.5rem;
+        padding-inline-start: 0.625rem;
+    }
+</style>

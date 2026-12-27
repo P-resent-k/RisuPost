@@ -6,7 +6,8 @@
 //! the inlay folder directly, like Node (no dependency on the inlay routes).
 //!
 //! Over Node: the next batch is read while the previous one is being
-//! written (one request in flight each way), and listing only reads sizes.
+//! written, and listing only reads sizes. Tiny downloads can overlap two
+//! independent reads after a successful first batch.
 
 use super::session::SyncError;
 use crate::kv::Kv;
@@ -17,10 +18,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const ASSET_PREFIX: &str = "assets/";
-/// 8 MiB / 64 items per batch keeps mobile RAM spikes small, SQLite locks brief,
-/// progress bars smooth, and Wi-Fi/Tailscale transfers well within HTTP timeouts.
+/// Ordinary requests, filesystem inlays and old peers retain the original
+/// limits. One standalone large file uses the negotiated segment protocol.
 pub const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_BATCH_ITEMS: usize = 64;
+// Avoid a round trip per handful of thumbnail-sized SQLite rows. Keep this
+// fast path far below the ordinary byte limit and bound key memory separately.
+const PACKED_ASSETS: usize = 512;
+const PACKED_BYTES: u64 = 1024 * 1024;
+const PACKED_NAME_BYTES: usize = 128 * 1024;
 
 /// Safe raw inlay file name in `save/inlays/` (matching `InlayStore::is_raw_name`).
 pub fn is_inlay_name(name: &str) -> bool {
@@ -55,12 +61,6 @@ impl Kind {
 }
 
 impl Listing {
-    fn of(&self, k: Kind) -> &Vec<(String, u64)> {
-        match k {
-            Kind::Assets => &self.assets,
-            Kind::Inlays => &self.inlays,
-        }
-    }
     pub fn to_value(&self) -> Value {
         let pairs = |l: &Vec<(String, u64)>| Value::from(l.iter().map(|(n, s)| Value::from(vec![Value::from(n.as_str()), Value::Num(*s as f64)])).collect::<Vec<_>>());
         let mut o = Obj::new();
@@ -133,7 +133,51 @@ pub fn bytes_of(v: &Value) -> Option<Bytes> {
 pub trait BlobSide: Sync {
     fn list(&self) -> impl Future<Output = Result<Listing, SyncError>> + Send;
     fn read(&self, kind: Kind, names: Vec<String>) -> impl Future<Output = Result<Payload, SyncError>> + Send;
+    fn read_large(&self, kind: Kind, names: Vec<String>) -> impl Future<Output = Result<Payload, SyncError>> + Send {
+        self.read(kind, names)
+    }
     fn write(&self, kind: Kind, items: Payload) -> impl Future<Output = Result<u64, SyncError>> + Send;
+}
+
+/// Result of transferring a single file through bounded, resumable segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentOutcome {
+    /// Newly stored (or 0-byte repaired) on the receiver.
+    Written,
+    /// Receiver already had a non-empty file at that key (no-clobber);
+    /// callers re-verify with a follow-up listing before settling.
+    AlreadyPresent,
+    /// Source vanished, changed mid-transfer, or failed verification;
+    /// callers retry on the next pass with a fresh listing.
+    Incomplete,
+}
+
+/// On capable peers only, use segments for files larger than [`MAX_BATCH_BYTES`]
+/// and for nonempty single files rejected by the ordinary route with HTTP 413.
+pub trait SegmentSide: Sync {
+    fn transfer_large(
+        &self,
+        pull: bool,
+        kind: Kind,
+        name: &str,
+        expected_size: u64,
+        on_chunk_bytes: &(dyn Fn(u64) + Send + Sync),
+    ) -> impl Future<Output = Result<SegmentOutcome, SyncError>> + Send;
+}
+
+struct NoSegments;
+
+impl SegmentSide for NoSegments {
+    async fn transfer_large(
+        &self,
+        _pull: bool,
+        _kind: Kind,
+        _name: &str,
+        _expected_size: u64,
+        _on_chunk_bytes: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<SegmentOutcome, SyncError> {
+        unreachable!("legacy sync never uses segmented transfer")
+    }
 }
 
 /// This device's files, through the shared asset / inlay APIs (`assets.rs`,
@@ -206,22 +250,32 @@ impl BlobSide for LocalBlobs {
 }
 
 /// Splits (name, size) pairs into groups small enough for one request.
-pub fn batches(items: &[(String, u64)]) -> Vec<Vec<String>> {
-    let mut result = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut bytes = 0u64;
-    for (name, size) in items {
-        if !current.is_empty() && (bytes.saturating_add(*size) > MAX_BATCH_BYTES || current.len() >= MAX_BATCH_ITEMS) {
-            result.push(std::mem::take(&mut current));
-            bytes = 0;
+fn groups(mut items: &[(String, u64)], pack_assets: bool) -> impl Iterator<Item = &[(String, u64)]> {
+    let limit = if pack_assets { PACKED_ASSETS } else { MAX_BATCH_ITEMS };
+    std::iter::from_fn(move || {
+        if items.is_empty() { return None; }
+        let mut len = 0;
+        let mut bytes = 0u64;
+        let mut key_bytes = 0usize;
+        for (key, size) in items.iter().take(limit) {
+            bytes = bytes.saturating_add(*size);
+            key_bytes = key_bytes.saturating_add(key.len());
+            if len != 0 && bytes > MAX_BATCH_BYTES { break; }
+            if len >= MAX_BATCH_ITEMS && (bytes > PACKED_BYTES || key_bytes > PACKED_NAME_BYTES) { break; }
+            len += 1;
         }
-        current.push(name.clone());
-        bytes = bytes.saturating_add(*size);
-    }
-    if !current.is_empty() {
-        result.push(current);
-    }
-    result
+        let (head, tail) = items.split_at(len);
+        items = tail;
+        Some(head)
+    })
+}
+
+pub fn batches(items: &[(String, u64)]) -> Vec<Vec<String>> {
+    groups(items, false).map(names).collect()
+}
+
+fn names(items: &[(String, u64)]) -> Vec<String> {
+    items.iter().map(|(name, _)| name.clone()).collect()
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -251,7 +305,7 @@ pub struct Progress {
     pub total_files: u64,
 }
 
-async fn with_transient_retry<T, F, Fut>(mut op: F) -> Result<T, SyncError>
+pub(super) async fn with_transient_retry<T, F, Fut>(mut op: F) -> Result<T, SyncError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SyncError>>,
@@ -274,28 +328,351 @@ where
 /// is stored as soon as it arrives.
 pub async fn sync_blobs<L: BlobSide, R: BlobSide>(local: &L, remote: &R, on_progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Counts, SyncError> {
     let (here, there) = tokio::join!(local.list(), with_transient_retry(|| remote.list()));
-    let (here, there) = (here?, there?);
-    let mut counts = Counts::default();
-    let missing = |from: &Listing, to: &Listing, k: Kind| -> Vec<(String, u64)> {
-        let have: std::collections::HashMap<&str, u64> = to.of(k).iter().map(|(n, s)| (n.as_str(), *s)).collect();
-        from.of(k).iter().filter(|(n, s)| match have.get(n.as_str()) {
-            None => true,
-            // Old peers ignore writes to existing keys. Never send them a
-            // repair or interpret an actual failed write as a legacy refusal.
-            Some(0) => to.repairs_empty && *s > 0,
-            Some(_) => false,
-        }).cloned().collect()
-    };
-    // (pull?, kind, items)
-    let mut plan: Vec<(bool, Kind, Vec<(String, u64)>)> = Vec::new();
-    for pull in [true, false] {
-        for k in [Kind::Assets, Kind::Inlays] {
-            let items = if pull { missing(&there, &here, k) } else { missing(&here, &there, k) };
-            if !items.is_empty() {
-                plan.push((pull, k, items));
+    sync_listings(local, remote, here?, there?, on_progress).await
+}
+
+type Plan = Vec<(bool, Kind, Vec<(String, u64)>)>;
+
+/// Consume both listings. Keep only missing items once the group is planned.
+/// Each side keeps its own nonempty files even if their lengths differ.
+fn plan(here: Listing, there: Listing) -> Plan {
+    let mut plan = Vec::new();
+    for (kind, mut left, mut right) in [(Kind::Assets, here.assets, there.assets), (Kind::Inlays, here.inlays, there.inlays)] {
+        left.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        right.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let (mut push, mut pull) = (Vec::new(), Vec::new());
+        let (mut l, mut r) = (left.into_iter().peekable(), right.into_iter().peekable());
+        while let (Some(a), Some(b)) = (l.peek(), r.peek()) {
+            match a.0.cmp(&b.0) {
+                std::cmp::Ordering::Less => push.push(l.next().unwrap()),
+                std::cmp::Ordering::Greater => pull.push(r.next().unwrap()),
+                std::cmp::Ordering::Equal => {
+                    let a = l.next().unwrap();
+                    let b = r.next().unwrap();
+                    if a.1 == 0 && b.1 > 0 && here.repairs_empty { pull.push(b); }
+                    else if b.1 == 0 && a.1 > 0 && there.repairs_empty { push.push(a); }
+                }
+            }
+        }
+        push.extend(l);
+        pull.extend(r);
+        if !pull.is_empty() { plan.push((true, kind, pull)); }
+        if !push.is_empty() { plan.push((false, kind, push)); }
+    }
+    plan.sort_by_key(|(pull, _, _)| !*pull);
+    plan
+}
+
+pub(super) async fn sync_listings<L: BlobSide, R: BlobSide>(
+    local: &L, remote: &R, here: Listing, there: Listing,
+    on_progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<Counts, SyncError> {
+    sync_listings_impl(local, remote, None::<&NoSegments>, u64::MAX, here, there, on_progress).await
+}
+
+pub(super) async fn sync_listings_segmented<L: BlobSide, R: BlobSide, S: SegmentSide>(
+    local: &L, remote: &R, segments: &S, here: Listing, there: Listing,
+    on_progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<Counts, SyncError> {
+    sync_listings_impl(local, remote, Some(segments), MAX_BATCH_BYTES, here, there, on_progress).await
+}
+
+// A connection failure happened before the request could be accepted. A
+// response timeout or broken response does NOT mean a POST failed to commit.
+fn response_timeout(e: &SyncError) -> bool {
+    matches!(e.status, Some(408 | 504)) || (e.status.is_none() && e.code.as_deref() == Some("RESPONSE_TIMEOUT"))
+}
+
+fn connect_failed(e: &SyncError) -> bool {
+    matches!(e.code.as_deref(), Some("CONNECT_TIMEOUT" | "CONNECT_FAILED" | "CONNECTION_REFUSED"))
+}
+
+fn interrupted(e: &SyncError) -> bool {
+    e.offline && e.status.is_none() && matches!(e.code.as_deref(), None | Some("INTERRUPTED" | "REQUEST_FAILED"))
+}
+
+async fn batch_request<T, F, Fut>(writing: bool, mut op: F) -> Result<T, SyncError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, SyncError>>,
+{
+    let mut waits = [350, 1_000].into_iter();
+    loop {
+        match op().await {
+            Err(e) if (e.offline && e.status.is_none() && connect_failed(&e)) || (!writing && interrupted(&e)) => {
+                let Some(ms) = waits.next() else { return Err(e) };
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// One budget per direction and file kind. Never increase the legacy 64
+/// items / 8 MiB limit. Learn a lower count for small-object batches so a
+/// strict proxy doesn't reject every subsequent batch in a large library.
+#[derive(Default)]
+struct BatchRecovery<'a> {
+    cap: Option<usize>,
+    byte_cap: Option<u64>,
+    timeouts: u8,
+    probes: u8,
+    segments: Option<&'a mut Vec<(String, u64)>>,
+}
+
+const SMALL_BATCH: u64 = 512 * 1024;
+
+impl BatchRecovery<'_> {
+    fn limit(&self, count: usize, sizes: impl Iterator<Item = u64>) -> usize {
+        let count = self.cap.unwrap_or(count).min(count);
+        let Some(cap) = self.byte_cap else { return count };
+        let mut total = 0u64;
+        for (i, n) in sizes.take(count).enumerate() {
+            total = total.saturating_add(n);
+            if total > cap { return i.max(1); }
+        }
+        count
+    }
+
+    fn defer_single(&mut self, error: &SyncError, name: &str, size: u64) -> bool {
+        if error.status != Some(413) || size == 0 { return false; }
+        let Some(queue) = &mut self.segments else { return false };
+        // Keep only the identity. The segment handler reopens the source
+        // and checks its size and digest before publishing the result.
+        queue.push((name.to_owned(), size));
+        true
+    }
+
+    fn split(&mut self, error: &SyncError, count: usize, bytes: u64) -> bool {
+        if count < 2 { return false; }
+        if response_timeout(error) && self.timeouts < 3 {
+            self.timeouts += 1;
+        } else if error.status != Some(413) {
+            return false;
+        }
+        if bytes > SMALL_BATCH {
+            self.byte_cap = Some(self.byte_cap.unwrap_or(MAX_BATCH_BYTES).min(bytes.div_ceil(2)));
+        } else if count >= 8 || error.status == Some(413) {
+            self.cap = Some(self.cap.unwrap_or(count).min(count.div_ceil(2)));
+        }
+        true
+    }
+}
+
+// A response with duplicate names is ambiguous even if the first value
+// happens to have the advertised length. Never persist either copy.
+fn unique_payload(payload: Payload) -> std::collections::HashMap<String, Option<Bytes>> {
+    let mut by_name = std::collections::HashMap::with_capacity(payload.len());
+    for (name, data) in payload {
+        by_name.entry(name).and_modify(|v| *v = None).or_insert(Some(data));
+    }
+    by_name
+}
+
+async fn read_batch(
+    source: &impl BlobSide, remote: bool, kind: Kind, batch: &[(String, u64)], recovery: &mut BatchRecovery<'_>,
+    mut prefetched: Option<Result<Payload, SyncError>>,
+) -> Result<(Payload, bool), SyncError> {
+    let mut out = Vec::with_capacity(batch.len());
+    let mut pending = vec![(batch.iter().collect::<Vec<_>>(), false)];
+    let mut incomplete = false;
+    while let Some((mut part, retried)) = pending.pop() {
+        let cap = recovery.limit(part.len(), part.iter().map(|p| p.1));
+        if prefetched.is_none() && cap < part.len() {
+            pending.push((part.split_off(cap), retried));
+        }
+        let keys = || part.iter().map(|(name, _)| name.clone()).collect();
+        let result = if let Some(response) = prefetched.take() {
+            response
+        } else if !remote {
+            source.read(kind, keys()).await
+        } else if part[0].1 > MAX_BATCH_BYTES {
+            batch_request(false, || source.read_large(kind, keys())).await
+        } else {
+            batch_request(false, || source.read(kind, keys())).await
+        };
+        let payload = match result {
+            Err(e) if remote && part.len() == 1 && recovery.defer_single(&e, &part[0].0, part[0].1) => continue,
+            Err(e) if remote && recovery.split(&e, part.len(), part.iter().map(|p| p.1).sum()) => {
+                pending.push((part.split_off(part.len() / 2), retried));
+                pending.push((part, retried));
+                continue;
+            }
+            other => other?,
+        };
+        // The ordinary response is ordered. Avoid allocating a hash table
+        // for each of the thousands of successful batches in a first sync.
+        if payload.len() == part.len() && payload.iter().zip(&part).all(|((k, b), p)| k == &p.0 && b.len() as u64 == p.1) {
+            out.extend(payload);
+            continue;
+        }
+        let mut received = unique_payload(payload);
+        let requested = part.len();
+        part.retain(|(key, size)| match received.remove(key) {
+            Some(Some(data)) if data.len() as u64 == *size => {
+                out.push((key.clone(), data));
+                false
+            }
+            _ => true,
+        });
+        incomplete |= !received.is_empty();
+        if !part.is_empty() {
+            if remote && !retried && part.len() < requested {
+                pending.push((part, true));
+            } else {
+                incomplete = true;
             }
         }
     }
+    Ok((out, incomplete))
+}
+
+async fn write_batch(
+    destination: &impl BlobSide, remote: bool, kind: Kind, payload: Payload, recovery: &mut BatchRecovery<'_>,
+    mut record: impl FnMut(u64, u64, bool),
+) -> Result<(), SyncError> {
+    let mut pending = vec![(payload, false)];
+    while let Some((mut part, retried)) = pending.pop() {
+        if part.is_empty() { continue; }
+        let cap = recovery.limit(part.len(), part.iter().map(|(_, b)| b.len() as u64));
+        if cap < part.len() {
+            pending.push((part.split_off(cap), retried));
+        }
+        let len = part.len() as u64;
+        let bytes = part.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        let ordinary = remote && bytes <= MAX_BATCH_BYTES;
+        let result = if !remote {
+            destination.write(kind, std::mem::take(&mut part)).await
+        } else {
+            // This also applies to a single legacy file above the batch
+            // limit. Never blindly resend a large POST after a lost ACK.
+            // A fresh listing on reconnect can see an already-stored file.
+            batch_request(true, || destination.write(kind, part.clone())).await
+        };
+        let loss = match result {
+            Ok(n) if n > len => return Err(SyncError::new("invalid file write count")),
+            Ok(n) if n == len => { record(n, bytes, false); continue; }
+            // An empty acknowledgement is common when a simultaneous pass
+            // already delivered this batch. Recompare catalogs once upstream.
+            Ok(n) if n == 0 || !ordinary || retried || recovery.probes >= 4 => {
+                record(n, 0, true);
+                continue;
+            }
+            Ok(n) => Ok(n),
+            Err(e) if ordinary && len == 1 && recovery.defer_single(&e, &part[0].0, bytes) => continue,
+            Err(e) if ordinary && e.status == Some(413) && recovery.split(&e, part.len(), bytes) => {
+                pending.push((part.split_off(part.len() / 2), retried));
+                pending.push((part, retried));
+                continue;
+            }
+            Err(e) if ordinary && recovery.probes < 4 && (response_timeout(&e) || interrupted(&e)) => Err(e),
+            Err(e) => return Err(e),
+        };
+
+        // Protocol 6 acknowledges only a count. A targeted read, never a
+        // full catalog scan, verifies the exact bytes of an uncertain POST.
+        // A concurrent nonempty edit must never be overwritten.
+        recovery.probes += 1;
+        let keys = part.iter().map(|(k, _)| k.clone()).collect();
+        let mut seen = match destination.read(kind, keys).await {
+            Err(e) if len == 1 && recovery.defer_single(&e, &part[0].0, bytes) => continue,
+            result => unique_payload(result?),
+        };
+        let mut ambiguous = false;
+        part.retain(|(key, data)| match seen.remove(key) {
+            Some(Some(b)) if &b == data => false,
+            Some(Some(b)) if b.is_empty() => true,
+            None => true,
+            _ => { ambiguous = true; true }
+        });
+        let verified = len - part.len() as u64;
+        if ambiguous || !seen.is_empty() || loss.as_ref().is_ok_and(|&n| n != verified) {
+            record(loss.unwrap_or(verified), 0, true);
+            continue;
+        }
+        let remaining = part.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        if verified > 0 { record(verified, bytes - remaining, false); }
+        if part.is_empty() { continue; }
+        if let Err(e) = loss {
+            if recovery.split(&e, part.len(), remaining) {
+                pending.push((part.split_off(part.len() / 2), true));
+            } else if retried || (response_timeout(&e) && verified == 0) {
+                return Err(e);
+            }
+        }
+        pending.push((part, true));
+    }
+    Ok(())
+}
+
+async fn transfer_batches(
+    source: &impl BlobSide, destination: &impl BlobSide, pull: bool, kind: Kind, items: &[(String, u64)],
+    fallback: Option<&mut Vec<(String, u64)>>, counts: &mut Counts, progress: &mut Progress,
+    on_progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<(), SyncError> {
+    use futures_util::{stream::FuturesOrdered, StreamExt};
+
+    let pack = fallback.is_some() && kind == Kind::Assets;
+    let mut batches = groups(items, pack);
+    let Some(first) = batches.next() else { return Ok(()) };
+    let (mut reads, mut writes) = (BatchRecovery::default(), BatchRecovery::default());
+    if pull { reads.segments = fallback; } else { writes.segments = fallback; }
+    let mut ready = read_batch(source, pull, kind, first, &mut reads, None).await?;
+    // Share latency across small GET-like requests only. No speculative
+    // POSTs, detached tasks or extra full-size payloads. A failure or split
+    // returns the rest of the queue to serial reads with the learned limit.
+    let mut parallel = pull && items.len() >= MAX_BATCH_ITEMS * 3
+        && !ready.1 && reads.cap.is_none() && reads.byte_cap.is_none() && reads.timeouts == 0;
+    let mut queue = FuturesOrdered::new();
+    loop {
+        while parallel && queue.len() < 2 {
+            let Some(batch) = batches.next() else { break };
+            queue.push_back(async move {
+                let tiny = batch.len() >= MAX_BATCH_ITEMS && batch.iter().map(|p| p.1).sum::<u64>() <= SMALL_BATCH;
+                let response = if tiny {
+                    Some(batch_request(false, || source.read(kind, names(batch))).await)
+                } else { None };
+                (batch, response)
+            });
+        }
+        let (payload, incomplete) = ready;
+        counts.incomplete |= incomplete;
+        let write = write_batch(destination, !pull, kind, payload, &mut writes, |n, bytes, partial| {
+            counts.incomplete |= partial;
+            if pull { counts.pulled += n; } else { counts.pushed += n; }
+            progress.files += n;
+            progress.bytes = progress.bytes.saturating_add(bytes);
+            on_progress(*progress);
+        });
+        let read = async {
+            let Some((batch, response)) = queue.next().await.or_else(|| batches.next().map(|b| (b, None))) else {
+                return Ok::<_, SyncError>(None);
+            };
+            let next = read_batch(source, pull, kind, batch, &mut reads, response).await?;
+            if next.1 || reads.cap.is_some() || reads.byte_cap.is_some() || reads.timeouts > 0 { parallel = false; }
+            Ok(Some(next))
+        };
+        tokio::pin!(write, read);
+        // Never cancel an in-flight write because a speculative read failed.
+        // Publish finished progress even if the next read is still stalled.
+        let next = tokio::select! {
+            biased;
+            result = &mut write => { result?; read.await? }
+            result = &mut read => { write.await?; result? }
+        };
+        let Some(next) = next else { return Ok(()) };
+        ready = next;
+    }
+}
+
+async fn sync_listings_impl<L: BlobSide, R: BlobSide, S: SegmentSide>(
+    local: &L, remote: &R, segments: Option<&S>, segment_threshold: u64, here: Listing, there: Listing,
+    on_progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<Counts, SyncError> {
+    let mut counts = Counts::default();
+    let plan = if here.assets.len() + there.assets.len() + here.inlays.len() + there.inlays.len() > 2048 {
+        tokio::task::spawn_blocking(move || plan(here, there)).await.map_err(|e| SyncError::new(e.to_string()))?
+    } else { plan(here, there) };
     let mut progress = Progress::default();
     for (_, _, items) in &plan {
         for (_, s) in items {
@@ -304,70 +681,60 @@ pub async fn sync_blobs<L: BlobSide, R: BlobSide>(local: &L, remote: &R, on_prog
         }
     }
     on_progress(progress);
-    for (pull, kind, items) in &plan {
-        let sizes: std::collections::HashMap<&str, u64> = items.iter().map(|(n, s)| (n.as_str(), *s)).collect();
-        let groups = batches(items);
-        // Pipeline: the next batch is read while the previous one is written.
-        let read = |names: Vec<String>| async move {
-            if *pull {
-                with_transient_retry(|| remote.read(*kind, names.clone())).await
-            } else {
-                local.read(*kind, names).await
-            }
+    for (pull, kind, items) in plan {
+        let (small, mut large): (Vec<(String, u64)>, Vec<(String, u64)>) = if segments.is_some() {
+            items.into_iter().partition(|(_, size)| *size <= segment_threshold)
+        } else {
+            (items, Vec::new())
         };
-        let mut pending = match groups.first() {
-            Some(g) => Some(read(g.clone()).await?),
-            None => None,
-        };
-        for (i, names) in groups.iter().enumerate() {
-            let mut payload = pending.take().unwrap_or_default();
-            // A source truncated since listing must not create a new empty
-            // target. Retry in the next pass, when we have a fresh listing.
-            // Accept only one exact-size response for each name in *this*
-            // request. A truncated nonempty write cannot be repaired later
-            // by the missing-only protocol.
-            let mut requested: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-            let received = payload.len();
-            payload.retain(|(name, bytes)| requested.remove(name.as_str())
-                && sizes.get(name.as_str()) == Some(&(bytes.len() as u64)));
-            let payload_len = payload.len() as u64;
-            if received != payload.len() || payload.len() != names.len() {
-                counts.incomplete = true;
-            }
-            let write = async {
-                if payload_len == 0 {
-                    Ok(0u64)
-                } else if *pull {
-                    local.write(*kind, payload).await
-                } else {
-                    with_transient_retry(|| remote.write(*kind, payload.clone())).await
+        let fallback = segments.map(|_| &mut large);
+        if pull {
+            transfer_batches(remote, local, true, kind, &small, fallback, &mut counts, &mut progress, on_progress).await?;
+        } else {
+            transfer_batches(local, remote, false, kind, &small, fallback, &mut counts, &mut progress, on_progress).await?;
+        }
+        if let Some(seg) = segments {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            for (name, size) in large {
+                let base_bytes = progress.bytes;
+                let base_progress = progress;
+                let partial = AtomicU64::new(0);
+                let outcome = seg
+                    .transfer_large(pull, kind, &name, size, &|done_in_file| {
+                        // Receiving the last chunk precedes validation and
+                        // publication. Only a confirmed write finishes a file.
+                        if done_in_file >= size || partial.fetch_max(done_in_file, Relaxed) >= done_in_file {
+                            return;
+                        }
+                        let mut p = base_progress;
+                        p.bytes = base_bytes.saturating_add(done_in_file);
+                        on_progress(p);
+                    })
+                    .await?;
+                match outcome {
+                    SegmentOutcome::Written => {
+                        progress.bytes = base_bytes.saturating_add(size);
+                        progress.files += 1;
+                        if pull {
+                            counts.pulled += 1;
+                        } else {
+                            counts.pushed += 1;
+                        }
+                    }
+                    SegmentOutcome::AlreadyPresent | SegmentOutcome::Incomplete => {
+                        counts.incomplete = true;
+                        progress.bytes = base_bytes.saturating_add(partial.load(Relaxed));
+                    }
                 }
-            };
-            let next = groups.get(i + 1).cloned();
-            let (written, next_payload) = match next {
-                Some(n) => {
-                    let (w, p) = tokio::join!(write, read(n));
-                    (w?, Some(p?))
-                }
-                None => (write.await?, None),
-            };
-            pending = next_payload;
-            if written > payload_len { return Err(SyncError::new("invalid file write count")); }
-            counts.incomplete |= written != payload_len;
-            if *pull {
-                counts.pulled += written;
-            } else {
-                counts.pushed += written;
+                on_progress(progress);
             }
-            for n in names {
-                progress.bytes = progress.bytes.saturating_add(sizes.get(n.as_str()).copied().unwrap_or(0));
-            }
-            progress.files += names.len() as u64;
-            on_progress(progress);
         }
     }
     Ok(counts)
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 mod retry_tests {
@@ -597,5 +964,91 @@ mod retry_tests {
         }
 
         let _ = std::fs::remove_dir_all(&local.save_dir);
+    }
+
+    #[tokio::test]
+    async fn sync_listings_segmented_routes_only_files_over_max_batch_bytes_to_segment_side() {
+        use std::sync::Mutex;
+
+        struct BatchRecorder {
+            reads: Mutex<Vec<(Kind, Vec<String>)>>,
+            writes: Mutex<Vec<(Kind, Vec<String>)>>,
+        }
+        impl BlobSide for BatchRecorder {
+            async fn list(&self) -> Result<Listing, SyncError> { Ok(Listing::default()) }
+            async fn read(&self, kind: Kind, names: Vec<String>) -> Result<Payload, SyncError> {
+                self.reads.lock().unwrap().push((kind, names.clone()));
+                Ok(names.into_iter().map(|n| (n, Bytes::from(vec![1u8; 4]))).collect())
+            }
+            async fn write(&self, kind: Kind, items: Payload) -> Result<u64, SyncError> {
+                let n = items.len() as u64;
+                self.writes.lock().unwrap().push((kind, items.into_iter().map(|(k, _)| k).collect()));
+                Ok(n)
+            }
+        }
+        struct FakeSegments {
+            calls: Mutex<Vec<(bool, Kind, String, u64)>>,
+        }
+        impl SegmentSide for FakeSegments {
+            async fn transfer_large(
+                &self,
+                pull: bool,
+                kind: Kind,
+                name: &str,
+                expected_size: u64,
+                on_chunk_bytes: &(dyn Fn(u64) + Send + Sync),
+            ) -> Result<SegmentOutcome, SyncError> {
+                self.calls.lock().unwrap().push((pull, kind, name.to_owned(), expected_size));
+                if name.ends_with("present.bin") { return Ok(SegmentOutcome::AlreadyPresent); }
+                on_chunk_bytes(expected_size / 2);
+                on_chunk_bytes(expected_size);
+                Ok(if name.ends_with("inc.bin") { SegmentOutcome::Incomplete } else { SegmentOutcome::Written })
+            }
+        }
+
+        let local = BatchRecorder { reads: Mutex::default(), writes: Mutex::default() };
+        let remote = BatchRecorder { reads: Mutex::default(), writes: Mutex::default() };
+        let segs = FakeSegments { calls: Mutex::default() };
+        let here = Listing {
+            repairs_empty: true,
+            assets: vec![("assets/small-push.png".into(), 4), ("assets/big-push.bin".into(), MAX_BATCH_BYTES + 1)],
+            inlays: vec![("big-inlay.mp4".into(), MAX_BATCH_BYTES + 500)],
+        };
+        let there = Listing {
+            repairs_empty: true,
+            assets: vec![
+                ("assets/small-pull.png".into(), 4),
+                ("assets/big-pull.bin".into(), MAX_BATCH_BYTES + 10),
+                ("assets/big-inc.bin".into(), MAX_BATCH_BYTES + 20),
+                ("assets/big-present.bin".into(), MAX_BATCH_BYTES + 30),
+            ],
+            inlays: vec![],
+        };
+        let seen_progress = Mutex::new(Vec::new());
+        let counts = sync_listings_segmented(&local, &remote, &segs, here, there, &|p| {
+            seen_progress.lock().unwrap().push((p.bytes, p.files));
+        })
+        .await
+        .unwrap();
+
+        assert!(counts.incomplete);
+        assert_eq!((counts.pulled, counts.pushed), (2, 3));
+        assert_eq!(remote.reads.lock().unwrap().len(), 1);
+        assert_eq!(remote.reads.lock().unwrap()[0].1, vec!["assets/small-pull.png"]);
+        assert_eq!(local.reads.lock().unwrap().len(), 1);
+        assert_eq!(local.reads.lock().unwrap()[0].1, vec!["assets/small-push.png"]);
+
+        let seg_calls = segs.calls.lock().unwrap().clone();
+        assert_eq!(seg_calls.len(), 5);
+        assert!(seg_calls.contains(&(true, Kind::Assets, "assets/big-pull.bin".into(), MAX_BATCH_BYTES + 10)));
+        assert!(seg_calls.contains(&(true, Kind::Assets, "assets/big-inc.bin".into(), MAX_BATCH_BYTES + 20)));
+        assert!(seg_calls.contains(&(true, Kind::Assets, "assets/big-present.bin".into(), MAX_BATCH_BYTES + 30)));
+        assert!(seg_calls.contains(&(false, Kind::Assets, "assets/big-push.bin".into(), MAX_BATCH_BYTES + 1)));
+        assert!(seg_calls.contains(&(false, Kind::Inlays, "big-inlay.mp4".into(), MAX_BATCH_BYTES + 500)));
+
+        let prog = seen_progress.lock().unwrap();
+        assert!(prog.windows(2).all(|w| w[0].0 <= w[1].0), "progress bytes must be monotonic");
+        let committed = 4 + 4 + (MAX_BATCH_BYTES + 1) + (MAX_BATCH_BYTES + 10) + (MAX_BATCH_BYTES + 500);
+        assert_eq!(*prog.last().unwrap(), (committed + (MAX_BATCH_BYTES + 20) / 2, 5));
     }
 }

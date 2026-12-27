@@ -1502,3 +1502,231 @@ fn the_kept_copy_can_be_dropped_and_revert_still_works() {
     assert_eq!(kv.get(DB_BLOB_KEY).unwrap().unwrap(), enc(&d), "the revert writes the document from the rows");
     assert_eq!(folder(&kv), Folder::Legacy);
 }
+
+#[test]
+fn batched_unlocked_compose_matches_sync_compose_across_large_batches() {
+    let (kv, s) = rows_store(64 * 1024);
+    let pad = "a".repeat(24 * 1024);
+    let mut chars = Vec::new();
+    for ci in 0..20 {
+        let mut chats = Vec::new();
+        for chi in 0..3 {
+            let mut ch = chat(&format!("c{ci}-{chi}"), 6);
+            ch.set("note", Value::from(format!("{pad}-{ci}-{chi}")));
+            chats.push(ch);
+        }
+        // Include one wide (64+ key) inline chat on character 5 to cover mixed split + inline paths.
+        if ci == 5 {
+            let mut wide = chat("wide-inline", 2);
+            for k in 0..70 {
+                wide.set(&format!("extra{k}"), Value::Num(k as f64));
+            }
+            chats.push(wide);
+        }
+        let mut c = character(&format!("c{ci}"), chats);
+        c.set("desc", Value::from(format!("{pad}-char-{ci}")));
+        chars.push(c);
+    }
+    let doc = legacy_rt(&jsobj! {
+        "temperature" => 75.0,
+        "modules" => arr(vec![jsobj! {"id" => "m1", "name" => "Mod", "lorebook" => pad.clone()}]),
+        "botPresets" => arr(vec![jsobj! {"id" => "p1", "name" => "Default", "prompt" => pad.clone()}]),
+        "characters" => arr(chars)
+    });
+    s.write(&s.prepare(&doc)).unwrap();
+
+    let (sync_view, sync_full_norm, sync_full_raw, sync_enc) = {
+        let c = kv.lock();
+        let src = RowSource::live(&c).unwrap();
+        (
+            enc(&compose(&c, &src, true, Shape::View).unwrap()),
+            enc(&compose(&c, &src, true, Shape::Full).unwrap()),
+            enc(&compose(&c, &src, false, Shape::Full).unwrap()),
+            encode_rows(&c, &src).unwrap(),
+        )
+    };
+
+    let (view, src, fp) = s.load_view_with_meta().unwrap().unwrap();
+    assert_eq!(enc(&view), sync_view);
+    assert_eq!(Some(fp), s.fingerprint().unwrap());
+    assert!(src.total_size() > (512 << 10));
+    assert_eq!(enc(&s.compose_live(true, Shape::View).unwrap().unwrap()), sync_view);
+    assert_eq!(enc(&s.compose_live(true, Shape::Full).unwrap().unwrap()), sync_full_norm);
+    assert_eq!(enc(&s.compose_live(false, Shape::Full).unwrap().unwrap()), sync_full_raw);
+    assert_eq!(s.read_encoded().unwrap().unwrap(), sync_enc);
+}
+
+#[test]
+fn read_chat_at_index_handles_split_inline_mismatch_and_missing() {
+    let (kv, s) = rows_store(64 * 1024);
+    assert!(matches!(read_chat_at_index(&kv, "c1", Some(0), None).unwrap(), ChatAtIndex::NoDb));
+
+    let mut wide = chat("wide-1", 2);
+    for k in 0..70 {
+        wide.set(&format!("k{k}"), Value::Num(k as f64));
+    }
+    let mut inline_char = big_obj_with_dups();
+    inline_char.set("chaId", Value::str("dup-char"));
+    inline_char.set("chats", arr(vec![chat("in-0", 3)]));
+
+    let doc = legacy_rt(&jsobj! {
+        "characters" => arr(vec![
+            character("c1", vec![chat("h0", 2), wide.clone()]),
+            inline_char
+        ])
+    });
+    s.write(&s.prepare(&doc)).unwrap();
+
+    match read_chat_at_index(&kv, "c1", Some(0), Some("h0")).unwrap() {
+        ChatAtIndex::Found(v) => assert_eq!(v.get("id").as_str(), Some("h0")),
+        _ => panic!("expected split chat h0"),
+    }
+    assert!(matches!(read_chat_at_index(&kv, "c1", Some(0), Some("wrong")).unwrap(), ChatAtIndex::IdMismatch));
+    match read_chat_at_index(&kv, "c1", Some(1), Some("wide-1")).unwrap() {
+        ChatAtIndex::Found(v) => assert_eq!(v.get("id").as_str(), Some("wide-1")),
+        _ => panic!("expected inline wide chat"),
+    }
+    assert!(matches!(read_chat_at_index(&kv, "c1", Some(1), Some("other")).unwrap(), ChatAtIndex::IdMismatch));
+    assert!(matches!(read_chat_at_index(&kv, "c1", Some(2), None).unwrap(), ChatAtIndex::NotFound));
+    assert!(matches!(read_chat_at_index(&kv, "missing", Some(0), None).unwrap(), ChatAtIndex::NotFound));
+    match read_chat_at_index(&kv, "dup-char", Some(0), Some("in-0")).unwrap() {
+        ChatAtIndex::Found(v) => assert_eq!(v.get("message").as_arr().unwrap().len(), 3),
+        _ => panic!("expected inline character chat"),
+    }
+}
+
+#[test]
+fn lazy_rows_persist_stays_lazy_even_with_retained_archive_rows() {
+    use crate::db::{DbCtx, DbState, REMOTE_MIGRATION_MARKER};
+    let kv = kv_with(64 * 1024);
+    kv.set(REMOTE_MIGRATION_MARKER, b"done").unwrap();
+    let ctx = DbCtx::with_options(kv.clone(), None, 300_000, 30_000, DocOptions { want_rows: true, ..Default::default() }).unwrap();
+    let doc = jsobj! {
+        "temperature" => 80.0,
+        "botPresets" => arr(vec![jsobj! {"id" => "p1", "name" => "Default"}]),
+        "characters" => arr((0..6).map(|ci| character(&format!("c{ci}"), (0..3).map(|k| chat(&format!("c{ci}-{k}"), 2)).collect())).collect()),
+        "pluginCustomStorage" => Value::new_obj(),
+        "language" => "ko"
+    };
+    ctx.doc.write(&ctx.doc.prepare(&doc)).unwrap();
+    // Simulate retained archive payload row left behind after character reactivation.
+    kv.set("archive/c0/1700000000000", b"retained-archive-bytes").unwrap();
+
+    let mut st = DbState::default();
+    assert!(ctx.load_cache_if_missing(&mut st, false).unwrap());
+    assert!(st.chat_store.is_none());
+    assert!(ctx.has_deferred_chat(&st, "c0", "c0-0"));
+
+    // 1. Room-edit fast path stays lazy and persists the updated chat.
+    let mut updated = ctx.deferred_chat(&st, "c0", "c0-0").unwrap().unwrap();
+    updated.set("note", Value::from("edited-note"));
+    ctx.stage_chat(&mut st, "c0".into(), "c0-0".into(), updated);
+    ctx.persist_cache_with_chats(&mut st).unwrap();
+    assert!(st.chat_store.is_none(), "room edit must stay lazy with retained archive rows");
+
+    // 2. General lazy-split path (root setting change) also stays lazy.
+    let mut view = st.cache.clone().unwrap();
+    view.set("temperature", Value::Num(42.0));
+    ctx.set_cache(&mut st, view, None);
+    ctx.persist_cache_with_chats(&mut st).unwrap();
+    assert!(st.chat_store.is_none(), "settings edit must stay lazy with retained archive rows");
+
+    let on_disk = ctx.doc.load_full_value(true).unwrap().unwrap();
+    assert_eq!(on_disk.get("temperature").as_f64(), Some(42.0));
+    assert_eq!(on_disk.get("characters").at(0).get("chats").at(0).get("note").as_str(), Some("edited-note"));
+    assert_eq!(on_disk.get("characters").at(1).get("chats").at(0).get("message").as_arr().unwrap().len(), 2);
+}
+
+#[test]
+fn snapshot_row_source_has_sizes_keeps_missing_blobs_and_read_is_race_safe() {
+    let (kv, s) = rows_store(64 * 1024);
+    let pad = "s".repeat(24 * 1024);
+    let make_doc = |tag: &str| {
+        let mut chars = Vec::new();
+        for ci in 0..16 {
+            let mut chats = Vec::new();
+            for chi in 0..3 {
+                let mut ch = chat(&format!("c{ci}-{chi}"), 4);
+                ch.set("note", Value::from(format!("{pad}-{tag}-{ci}-{chi}")));
+                chats.push(ch);
+            }
+            chars.push(character(&format!("c{ci}"), chats));
+        }
+        legacy_rt(&jsobj! {"tag" => tag, "characters" => arr(chars)})
+    };
+
+    let v1 = make_doc("v1");
+    let v2 = make_doc("v2");
+    let expected_v1 = enc(&v1);
+    s.write(&s.prepare(&v1)).unwrap();
+    s.snapshot_to("database/dbbackup-size.bin").unwrap();
+
+    // 1. RowSource::snapshot records non-zero row sizes for batching / accounting.
+    {
+        let c = kv.lock();
+        let src = RowSource::snapshot(&c, "database/dbbackup-size.bin").unwrap();
+        assert!(!src.map.is_empty());
+        for id in src.map.keys() {
+            assert!(src.live_size(id).is_some(), "snapshot row {id} must have non-zero size");
+        }
+    }
+
+    // 2. Concurrent delete + GC during read_snapshot_encoded must return either
+    //    complete bytes or Ok(None), never a mid-read missing-blob error.
+    let s = Arc::new(s);
+    for round in 0..12 {
+        let key = format!("database/dbbackup-race-{round}.bin");
+        s.write(&s.prepare(&v1)).unwrap();
+        s.snapshot_to(&key).unwrap();
+        // Move live rows to v2 so v1's blobs are held exclusively by the snapshot.
+        s.write(&s.prepare(&v2)).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let s1 = s.clone();
+        let k1 = key.clone();
+        let reader = std::thread::spawn(move || {
+            b1.wait();
+            s1.read_snapshot_encoded(&k1)
+        });
+        let b2 = barrier.clone();
+        let kv2 = kv.clone();
+        let s2 = s.clone();
+        let k2 = key.clone();
+        let deleter = std::thread::spawn(move || {
+            b2.wait();
+            if round % 2 == 1 {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            kv2.del(&k2).unwrap();
+            s2.gc().unwrap();
+        });
+        let got = reader.join().unwrap();
+        deleter.join().unwrap();
+        match got {
+            Ok(Some(bytes)) => assert_eq!(bytes, expected_v1, "round {round}: snapshot bytes corrupted"),
+            Ok(None) => {}
+            Err(e) => panic!("round {round}: read_snapshot_encoded raced with GC/delete: {e}"),
+        }
+    }
+
+    // 3. A missing blob in a snapshot must never be silently omitted from RowSource::snapshot.
+    s.write(&s.prepare(&v1)).unwrap();
+    s.snapshot_to("database/dbbackup-missing-blob.bin").unwrap();
+    s.write(&s.prepare(&v2)).unwrap();
+    let victim_key = row_key(&RowId::Chat("c0".into(), "c0-0".into()));
+    {
+        let c = kv.lock();
+        c.execute(
+            "DELETE FROM doc_blobs WHERE hash = (SELECT hash FROM doc_snapshot_rows WHERE snap = ? AND id = ?)",
+            params!["database/dbbackup-missing-blob.bin", &victim_key],
+        )
+        .unwrap();
+        let src = RowSource::snapshot(&c, "database/dbbackup-missing-blob.bin").unwrap();
+        assert!(src.hash(&victim_key).is_some(), "missing blob row must remain in snapshot RowSource");
+    }
+    let err = s
+        .read_snapshot_encoded("database/dbbackup-missing-blob.bin")
+        .expect_err("missing snapshot blob must fail loudly");
+    assert!(err.to_string().contains("is missing"), "{err}");
+}

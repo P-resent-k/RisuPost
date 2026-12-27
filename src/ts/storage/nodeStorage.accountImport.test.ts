@@ -200,8 +200,10 @@ describe('NodeStorage authentication with no answer', () => {
         expect(await storage.createAuth(true)).toBe('renewed')
         expect(calls).toHaveLength(2)
         expect(JSON.parse(String(calls[0].body)).sessionId).toBe(storage.getSessionId())
+        expect(new Headers(calls[0].headers).get('x-risu-boot-id')).toBe(NodeStorage.bootPageId)
         expect(JSON.parse(String(calls[1].body))).toEqual({ token: 'startup' })
         expect(new Headers(calls[1].headers).has('x-session-id')).toBe(false)
+        expect(new Headers(calls[1].headers).has('x-risu-boot-id')).toBe(false)
     })
 
     test('a successful but stale browser registration cannot be renewed by a read', async () => {

@@ -18,6 +18,16 @@ pub const DEFAULT_SYNC_PORT: u16 = 16100;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 16101;
 pub const PROBE: &[u8] = b"risupost-sync-probe-v1";
 
+// A synthetic pair should exercise the real TCP gate and UDP responder
+// without advertising a test device or prompting for firewall access.
+fn listener_ip() -> Ipv4Addr {
+    if std::env::var_os("RISUPOST_SYNC_LOOPBACK_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    }
+}
+
 const SYNC_PATHS: &[&str] = &[
     "hello", "pair", "version", "question", "index", "entities", "apply", "apply-blocks",
     "base", "base/confirm", "blobs", "blobs/read", "blobs/write",
@@ -70,6 +80,7 @@ fn is_virtual_adapter_name(name: &str) -> bool {
 /// to exclude link-local (169.254.x.x), public, and non-routable adapters, and
 /// ordered so real physical Wi-Fi/Ethernet LANs rank ahead of virtual bridges.
 pub fn local_networks() -> Vec<Network> {
+    if listener_ip().is_loopback() { return Vec::new(); }
     let mut out: Vec<(u8, Network)> = Vec::new();
     let Ok(ifs) = if_addrs::get_if_addrs() else { return Vec::new() };
     for i in ifs {
@@ -261,7 +272,7 @@ impl Lan {
             return Ok(self.refreshed().await);
         }
         // A busy replacement port must not take down the working listener.
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, wanted))).await.map_err(|e| lan_bind_error(&e, wanted))?;
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((listener_ip(), wanted))).await.map_err(|e| lan_bind_error(&e, wanted))?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
         self.disable();
         let (stop, mut rx) = watch::channel(false);
@@ -317,6 +328,9 @@ impl Lan {
         let mut running = self.running.lock_or_recover();
         let port = running.as_ref().map(|r| r.port);
         let mut addresses: Vec<(String, &'static str)> = match port {
+            // Keep reconnect hints faithful to the actual bound interface,
+            // without including it among NICs used for UDP broadcasts.
+            Some(p) if listener_ip().is_loopback() => vec![(format!("http://127.0.0.1:{p}"), "lan")],
             Some(p) => networks.iter().map(|n| (format!("http://{}:{p}", n.address), n.kind)).collect(),
             None => Vec::new(),
         };
@@ -361,7 +375,9 @@ impl Lan {
             let _ = sock.set_broadcast(true);
             let mut targets: indexmap::IndexSet<String> = indexmap::IndexSet::new();
             targets.insert("127.0.0.1".into());
-            targets.insert("255.255.255.255".into());
+            if !listener_ip().is_loopback() {
+                targets.insert("255.255.255.255".into());
+            }
             for n in networks.iter().filter(|n| n.kind == "lan" && !n.broadcast.is_empty()) {
                 targets.insert(n.broadcast.clone());
             }
@@ -489,7 +505,7 @@ fn lan_bind_error(e: &std::io::Error, port: u16) -> String {
 }
 
 fn bind_udp(port: u16, reuse: bool) -> std::io::Result<UdpSocket> {
-    bind_udp_on(Ipv4Addr::UNSPECIFIED, port, reuse)
+    bind_udp_on(listener_ip(), port, reuse)
 }
 
 fn bind_udp_on(ip: Ipv4Addr, port: u16, reuse: bool) -> std::io::Result<UdpSocket> {

@@ -47,6 +47,9 @@ object NativeServer {
     @JvmStatic
     external fun setScreenVisible(visible: Boolean)
 
+    @JvmStatic
+    external fun networkAvailable()
+
     /** [trimMemory] / [setScreenVisible], tolerating a library built before they existed. */
     fun tryCall(what: String, call: () -> Unit) {
         try {

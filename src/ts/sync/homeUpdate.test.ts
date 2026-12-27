@@ -11,7 +11,7 @@ vi.mock('../globalApi.svelte', () => ({ forageStorage: { realStorage: null } }))
 vi.mock('../storage/forageStorage', () => ({
     forageStorage: { getDbEtag: () => api.tag, setDbEtag: (value: string) => { api.tag = value } },
 }))
-vi.mock('./deviceSyncStatus.svelte', () => ({ syncApi: api.send }))
+vi.mock('./deviceSyncStatus.svelte', () => ({ syncApiWithDeadline: api.send }))
 vi.mock('../storage/chatStorage', async importOriginal => ({
     ...await importOriginal<typeof import('../storage/chatStorage')>(),
     isHydrating: () => api.hydrating,
@@ -103,7 +103,8 @@ describe('room updates on an idle device', () => {
     it('acknowledges only after installation and never accepts an out-of-order receipt', async () => {
         const { db, patcher, owner } = await setup()
         api.send.mockResolvedValueOnce({ ok: true, data: { ok: true, rooms: edits, epoch: 12, tag: 'rev-a' } })
-            .mockImplementationOnce(async (_route, body) => {
+            .mockImplementationOnce(async (_route, deadline, body) => {
+                expect(deadline).toBe(1_500)
                 expect(body).toEqual({ from: 'old', epoch: 12, accepted: 'rev-a' })
                 expect(api.tag).toBe('rev-a')
                 expect(owner.chats[0].name).toBe('first')

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Security
 import UIKit
 import AVFoundation
@@ -9,7 +10,8 @@ import AVFoundation
 /// http://127.0.0.1:<port>), flush when the app leaves, restart it when it
 /// stopped answering while the app was suspended.
 ///
-/// `state` and `onChange` are main-thread only; the native calls run on `queue`.
+/// Lifecycle and listeners are main-thread only. Blocking server operations
+/// run on `queue`, memory warnings have their own queue so a slow save cannot delay them.
 final class ServerHost {
     static let shared = ServerHost()
 
@@ -36,6 +38,14 @@ final class ServerHost {
     let dataDir: URL
     let payloadZip: URL?
     private let queue = DispatchQueue(label: "dev.risupost.ios.server", qos: .userInitiated)
+    private let memoryQueue = DispatchQueue(label: "dev.risupost.ios.memory", qos: .userInitiated)
+    private lazy var idleTrim = IdleMemoryTrim(
+        schedule: { [memoryQueue = self.memoryQueue] deadline, work in
+            memoryQueue.asyncAfter(deadline: deadline, execute: work)
+        },
+        release: { _ = risupost_ios_release_if_hidden() }
+    )
+    private let networkMonitor = NWPathMonitor()
     private var generationTask: UIBackgroundTaskIdentifier = .invalid
     private var prepared = false
     private var player: AVAudioPlayer?
@@ -144,6 +154,10 @@ final class ServerHost {
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         risupost_ios_init(dataDir.path)
         risupost_ios_set_callbacks(nativeNotify, nativeOpenURL)
+        networkMonitor.pathUpdateHandler = { path in
+            if path.status == .satisfied { risupost_ios_network_available() }
+        }
+        networkMonitor.start(queue: DispatchQueue(label: "dev.risupost.ios.network", qos: .utility))
         Self.log("launch: app \(Self.appVersion), iOS \(UIDevice.current.systemVersion), payload \(payloadZip == nil ? "missing" : "present")")
     }
 
@@ -212,32 +226,36 @@ final class ServerHost {
     /// Stops and starts again (the retry button, a server that stopped answering).
     func restart() {
         if case .starting = state { return }
+        idleTrim.pageReady = false
         publish(.stopped)
         start()
     }
 
     /// Blocking stop (app termination).
     func stopNow(timeoutMs: UInt64) {
+        idleTrim.pageReady = false
         queue.sync { _ = risupost_ios_stop(timeoutMs) }
     }
 
+    /// Actual memory pressure bypasses the idle delay and visibility check.
     func releaseMemory() {
-        queue.async { risupost_ios_release_memory() }
+        idleTrim.cancel()
+        memoryQueue.async { risupost_ios_release_memory() }
     }
 
-    /// Waits for any queued background flush/release work before probing the server,
+    func pageReadyChanged(_ ready: Bool) {
+        idleTrim.pageReady = ready
+    }
+
+    /// Waits for any queued background flush before probing the server,
     /// so returning quickly from the background does not race flush and trigger a false restart.
-    func checkHealthAfterFlush(_ done: @escaping (Bool) -> Void) {
-        queue.async { [weak self] in
-            guard let self = self else {
-                DispatchQueue.main.async { done(false) }
-                return
-            }
-            if risupost_ios_port() <= 0 {
-                DispatchQueue.main.async { done(false) }
-                return
-            }
-            DispatchQueue.main.async {
+    func checkHealthAfterFlush(ifCurrent: @escaping () -> Bool, _ done: @escaping (Bool) -> Void) {
+        queue.async {
+            let running = risupost_ios_port() > 0
+            DispatchQueue.main.async { [weak self] in
+                // A second app switch may have superseded this visit during a slow save.
+                guard ifCurrent() else { return }
+                guard let self = self, running else { done(false); return }
                 self.checkHealth(done)
             }
         }
@@ -266,11 +284,12 @@ final class ServerHost {
 
     func enteredBackground(pageBusy: Bool) {
         risupost_ios_set_visible(false)
-        flushInBackground(releaseIfIdle: !pageBusy)
+        flushInBackground(pageBusy: pageBusy)
         if pageBusy { holdForGeneration() }
     }
 
-    private func flushInBackground(releaseIfIdle: Bool = false) {
+    private func flushInBackground(pageBusy: Bool) {
+        let afterFlush = idleTrim.prepareForFlush(pageBusy: pageBusy)
         let app = UIApplication.shared
         var flushTask: UIBackgroundTaskIdentifier = .invalid
         flushTask = app.beginBackgroundTask(withName: "RisuPost save") {
@@ -278,10 +297,8 @@ final class ServerHost {
             flushTask = .invalid
         }
         queue.async {
-            _ = risupost_ios_flush(Self.flushTimeoutMs)
-            if releaseIfIdle {
-                risupost_ios_release_memory()
-            }
+            let saved = risupost_ios_flush(Self.flushTimeoutMs)
+            afterFlush?(saved)
             DispatchQueue.main.async {
                 if flushTask != .invalid {
                     app.endBackgroundTask(flushTask)
@@ -293,19 +310,21 @@ final class ServerHost {
 
     func enteredForeground() {
         risupost_ios_set_visible(true)
+        idleTrim.cancel()
         stopAudio()
         endGenerationHold()
     }
 
     /// The page reports it is generating (shell.ts → "busy").
     func pageBusyChanged(_ busy: Bool, generating: Bool = false) {
+        if busy { idleTrim.cancel() }
         generationActive = busy && generating
         if !generationActive { stopAudio() }
         else if UIApplication.shared.applicationState != .active { protectGeneration() }
         guard UIApplication.shared.applicationState == .background else { return }
         if busy { holdForGeneration() }
         else {
-            flushInBackground()
+            flushInBackground(pageBusy: false)
             endGenerationHold()
         }
     }

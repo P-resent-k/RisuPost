@@ -6,6 +6,42 @@ use super::connect::Connection;
 use super::super::reconcile::Side;
 use futures_util::stream::{self, StreamExt};
 
+#[cfg(test)]
+#[path = "pass_tests.rs"]
+mod tests;
+
+struct ActivePassGuard {
+    sync: Arc<Sync>,
+    id: String,
+}
+
+impl Drop for ActivePassGuard {
+    fn drop(&mut self) {
+        self.sync.vol.lock_or_recover().active_passes.remove(&self.id);
+    }
+}
+
+/// Sanitize a sync error message for safe display in `lastError` and sync
+/// history (including offline diagnostics): strip control/bidi characters,
+/// redact any accidental pairing token, and bound length.
+pub(super) fn diagnostic_error_for(error: &SyncError, redact_token: Option<&str>) -> Value {
+    let raw = match redact_token.filter(|t| !t.is_empty()) {
+        Some(tok) if error.message.contains(tok) => error.message.replace(tok, "[redacted]"),
+        _ => error.message.clone(),
+    };
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(240)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        Value::Null
+    } else {
+        Value::from(trimmed)
+    }
+}
+
 // ── passes ─────────────────────────────────────────────────────────────────
 
 impl Sync {
@@ -20,6 +56,7 @@ impl Sync {
         let first = {
             let mut vol = self.vol.lock_or_recover();
             let first = vol.progress.as_ref().is_none_or(|prev| prev.get("peerId").as_str() != Some(peer));
+            vol.activity.note_step(&p);
             vol.progress = Some(p);
             first
         };
@@ -42,9 +79,18 @@ impl Sync {
         }
     }
 
-    async fn relocate(&self, peer: &Value) -> Option<Value> {
-        let interval = self.state.cfg.env.get("POCKETRISU_SYNC_RELOCATE_INTERVAL_MS").map(|v| v.trim().parse::<f64>().unwrap_or(f64::NAN)).unwrap_or(DEFAULT_RELOCATE_INTERVAL_MS);
+    pub(super) async fn discover_relocated_url(&self, peer: &Value) -> Option<String> {
+        let interval = self
+            .state
+            .cfg
+            .env
+            .get("POCKETRISU_SYNC_RELOCATE_INTERVAL_MS")
+            .map(|v| v.trim().parse::<f64>().unwrap_or(f64::NAN))
+            .unwrap_or(DEFAULT_RELOCATE_INTERVAL_MS);
         let id = peer.get("id").as_str().unwrap_or("").to_string();
+        if id.is_empty() {
+            return None;
+        }
         {
             let mut vol = self.vol.lock_or_recover();
             let last = vol.relocated_at.get(&id).copied().unwrap_or(0.0);
@@ -54,19 +100,30 @@ impl Sync {
             vol.relocated_at.insert(id.clone(), now_ms());
         }
         let found = self.lan.discover_peer(&id, DISCOVER_TIMEOUT).await?;
+        Some(found.2)
+    }
+
+    async fn relocate(&self, peer: &Value) -> Option<Value> {
+        let found_url = self.discover_relocated_url(peer).await?;
         let urls = urls_of(peer);
-        if urls.contains(&found.2) {
+        if urls.contains(&found_url) {
             return None;
         }
         let mut moved = peer.clone();
-        moved.set("url", Value::from(found.2.as_str()));
-        let mut all = vec![Value::from(found.2.as_str())];
+        moved.set("url", Value::from(found_url.as_str()));
+        let mut all = vec![Value::from(found_url.as_str())];
         all.extend(str_vals(&urls));
         moved.set("urls", Value::from(str_vals(&unique(all))));
-        let me = self.me();
-        let m2 = moved.clone();
-        me.blocking(move |s| s.update_peer(&m2)).await;
-        log::info!("[Sync] {} is now at {}", peer_label(peer), found.2);
+        // A discovery reply alone is not evidence that the new route is
+        // useful. Verify the target and pairing before changing the saved URL.
+        let id = peer.get("id").as_str()?;
+        let remote = self.remote_for(peer, &found_url);
+        remote.identify(id).await.ok()?;
+        remote.revision().await.ok()?;
+        if !self.promote_verified_url(peer, &found_url).await {
+            return None;
+        }
+        log::info!("[Sync] {} is now at {found_url}", peer_label(peer));
         Some(moved)
     }
 
@@ -143,6 +200,7 @@ impl Sync {
     }
 
     pub(super) async fn sync_peer(&self, peer: Value, relocated: bool) -> Result<Option<Value>, SyncError> {
+        let _attempt = coordination::Attempt::start(&self.me(), peer.get("id").as_str().unwrap_or_default(), false);
         self.sync_connected(peer, relocated, None).await
     }
 
@@ -161,6 +219,7 @@ impl Sync {
             vol.resting_peers.remove(pid);
             vol.verified.remove(pid);
             vol.pending_chats.remove(pid);
+            vol.turns.forget(pid);
             if let Some(task) = vol.reconnecting.remove(pid) { task.abort(); }
         }
         self.resume_offline_search();
@@ -219,21 +278,63 @@ impl Sync {
 
     async fn sync_connected(&self, peer: Value, relocated: bool, probe: Option<Result<Connection, SyncError>>) -> Result<Option<Value>, SyncError> {
         let id = peer.get("id").as_str().unwrap_or("").to_string();
+        // Connect probes can complete after the user has removed a link.
+        // The session is serialized, but deletion intentionally does not
+        // wait behind a slow pass. Do not restart its watches on completion.
+        let token = peer.get("token").as_str().unwrap_or_default().to_owned();
+        let current = |id: String, token: String| self.blocking(move |s| {
+            let peers = s.get_peers();
+            let record = peers.get(&id);
+            (record.get("token").as_str() == Some(token.as_str()), record.is_obj())
+        });
+        if !current(id.clone(), token.clone()).await.0 {
+            return Ok(None);
+        }
+        let result = self.run_paired_pass(peer, relocated, probe).await;
+        let (same, exists) = current(id.clone(), token).await;
+        if !same {
+            if !exists { ui_routes::forget_pair(self, id, false); }
+            return Ok(None);
+        }
+        result
+    }
+
+    async fn paired_history(&self, peer: &Value, entry: Value) {
+        if let Some(token) = peer.get("token").as_str().map(str::to_owned) {
+            self.blocking(move |s| s.record_history_if_current(entry, Some(&token))).await;
+        }
+    }
+
+    async fn run_paired_pass(&self, peer: Value, relocated: bool, probe: Option<Result<Connection, SyncError>>) -> Result<Option<Value>, SyncError> {
+        let id = peer.get("id").as_str().unwrap_or("").to_string();
         let before = self.vol.lock_or_recover().status.get(&id).cloned().unwrap_or_else(Value::new_obj);
         let started = now_ms();
         let mut reached = peer.clone();
         if self.updating() { return Ok(None); }
-        let mut result = self.sync_peer_inner(&id, &before, started, &mut reached, probe).await;
+        let mut deferred = false;
+        let mut result = self.sync_peer_inner(&id, &before, started, &mut reached, probe, &mut deferred).await;
         if matches!(&result, Err(e) if e.code.as_deref() == Some("SYNC_MODE_CHANGED")) {
             // No writes were dispatched. Re-evaluate once with a fresh
             // version so the user gets the question for the current data.
             self.vol.lock_or_recover().settled.remove(&id);
-            result = self.sync_peer_inner(&id, &before, started, &mut reached, None).await;
+            result = self.sync_peer_inner(&id, &before, started, &mut reached, None, &mut deferred).await;
         }
         let out = match result {
             Ok(r) => {
                 let mut v = self.vol.lock_or_recover();
-                if !v.reconnecting.contains_key(&id) { v.retries.remove(&id); }
+                if let Some(task) = v.reconnecting.remove(&id) {
+                    task.abort();
+                }
+                if deferred {
+                    // A version reply proves connectivity, not that this
+                    // device has successfully completed the data transfer.
+                    if let Some(retry) = v.retries.get_mut(&id) {
+                        retry.clear_quiet_cooldown();
+                    }
+                    v.status.insert(id.clone(), merged(&before, jsobj! {"state" => "waiting", "lastError" => Value::Null}));
+                } else {
+                    v.retries.remove(&id);
+                }
                 Ok(r)
             }
             Err(error) => {
@@ -265,40 +366,51 @@ impl Sync {
                 let offline = error.offline;
                 let stopped = self.vol.lock_or_recover().progress.clone()
                     .filter(|p| p.get("peerId").as_str() == Some(&id));
-                // A single lost response (even after the peer committed) need
-                // not disturb the separate long poll. Retry a fresh comparison,
-                // never the old write. Exclude refusals, format and auth errors.
-                if let Some(at) = stopped.as_ref().filter(|_| {
-                    (offline && error.code.as_deref() != Some("OTHER_DEVICE"))
-                        || matches!(error.status, Some(408 | 502 | 503 | 504))
-                }) {
-                    let url = reached.get("url").as_str().unwrap_or("");
-                    self.retry_transfer(&id, self.remote_for(&reached, url), at.clone());
-                }
+                let transient_gateway = matches!(error.status, Some(408 | 502 | 503 | 504));
                 if offline && !relocated && stopped.is_none() {
                     if let Some(moved) = self.relocate(&reached).await {
                         self.clear_progress(&id);
                         return Box::pin(self.sync_peer(moved, true)).await;
                     }
                 }
+                // A single lost response (even after the peer committed) need
+                // not disturb the separate long poll. Retry a fresh comparison,
+                // never the old write. Exclude refusals, format and auth errors.
+                if let Some(at) = stopped.as_ref().filter(|_| offline || transient_gateway) {
+                    let url = reached.get("url").as_str().unwrap_or("");
+                    self.retry_transfer(&id, self.remote_for(&reached, url), at.clone());
+                } else if offline || transient_gateway {
+                    // A gateway may answer /version before we have a progress
+                    // record. Retain its status code and retry the comparison.
+                    self.retry_offline_pass(&id, &reached, error.code.as_deref() == Some("OTHER_DEVICE"));
+                } else {
+                    let mut v = self.vol.lock_or_recover();
+                    if let Some(task) = v.reconnecting.remove(&id) {
+                        task.abort();
+                    }
+                    v.retries.remove(&id);
+                }
                 let msg = error.message.clone();
+                let diag = diagnostic_error_for(&error, reached.get("token").as_str());
                 self.vol.lock_or_recover().status.insert(
                     id.clone(),
-                    merged(&before, jsobj! {"state" => if offline { "offline" } else { "error" }, "lastError" => if offline { Value::Null } else { Value::from(msg.as_str()) }}),
+                    merged(&before, jsobj! {"state" => if offline { "offline" } else { "error" }, "lastError" => diag.clone()}),
                 );
                 if !offline {
                     log::warn!("[Sync] {}: {msg}", peer_label(&peer));
                 }
-                if !offline || before.get("state").as_str() != Some("offline") {
+                let repeated_gateway = transient_gateway && before.get("state").as_str() == Some("error")
+                    && before.get("lastError").as_str() == diag.as_str();
+                if !repeated_gateway && (!offline || before.get("state").as_str() != Some("offline")) {
                     let stopped = stopped.map(|p| jsobj! {"phase" => p.get("phase").clone(), "percent" => p.get("percent").clone()}).unwrap_or(Value::Null);
                     let entry = jsobj! {
                         "at" => started, "durationMs" => now_ms() - started, "peerId" => id.as_str(), "peerName" => reached.get("name").clone(), "direction" => "outgoing",
-                        "url" => reached.get("url").clone(), "ok" => false, "offline" => offline, "error" => if offline { Value::Null } else { Value::from(msg.as_str()) },
+                        "url" => reached.get("url").clone(), "ok" => false, "offline" => offline, "error" => diag,
                         "stoppedAt" => stopped,
                         "pulled" => 0.0, "pushed" => 0.0, "removedHere" => 0.0, "removedThere" => 0.0, "files" => jsobj! {"pulled" => 0.0, "pushed" => 0.0},
                         "conflictCount" => 0.0, "conflicts" => Value::new_arr(), "changed" => true,
                     };
-                    self.blocking(move |s| s.record_history(entry)).await;
+                    self.paired_history(&reached, entry).await;
                 }
                 Err(error)
             }
@@ -322,13 +434,15 @@ impl Sync {
         }
     }
 
-    async fn sync_peer_inner(&self, id: &str, before: &Value, started: f64, reached_out: &mut Value, probe: Option<Result<Connection, SyncError>>) -> Result<Option<Value>, SyncError> {
+    async fn sync_peer_inner(&self, id: &str, before: &Value, started: f64, reached_out: &mut Value, probe: Option<Result<Connection, SyncError>>, deferred: &mut bool) -> Result<Option<Value>, SyncError> {
         let (reached, mut remote, mut answer) = match probe {
             Some(result) => result?,
             None => self.connect(reached_out).await?,
         };
         if answer.blocks { remote.local = Some(Arc::downgrade(&self.me())); }
         *reached_out = reached.clone();
+        self.vol.lock_or_recover().active_passes.insert(id.to_owned());
+        let _active_pass = ActivePassGuard { sync: self.me(), id: id.to_owned() };
         self.watch_peer(id, &remote, answer.revision);
         // The version probe tells us the peer's state, not vice versa.
         // Use the verified connection and retry a missed signal next time.
@@ -409,8 +523,17 @@ impl Sync {
             (settled, standby)
         };
         if settled_now && !standby {
+            self.other_device_first(id, false);
             self.tell_standby(&remote, id, None).await;
             self.confirm_pass(id, &remote, &answer).await;
+            return Ok(None);
+        }
+        if self.other_device_first(id, answer.peer_pass && !first_sync.truthy() && !asking
+            && !blocked && !standby && !self.is_active_handoff() && self.pending_ticket(id, &answer).is_none())
+        {
+            // The peer already has a bidirectional exchange underway.
+            // Do not mark any files or entities synchronized until checked.
+            *deferred = true;
             return Ok(None);
         }
         // Files first, so data that arrives next never points at a file this device lacks.
@@ -419,7 +542,7 @@ impl Sync {
         let (files, verified) = if settled_now {
             (blobs::Counts::default(), sampled)
         } else {
-            self.exchange_files(id, &remote, sampled).await?
+            self.exchange_files(id, &remote, sampled, answer.blob_segments).await?
         };
         let versions = verified.all();
         log::debug!("[Sync] files {} ms", t_files.elapsed().as_millis());
@@ -443,7 +566,7 @@ impl Sync {
                     "url" => reached.get("url").clone(), "ok" => true, "error" => Value::Null, "pulled" => 0.0, "pushed" => 0.0, "removedHere" => 0.0, "removedThere" => 0.0,
                     "files" => files.to_value(), "conflictCount" => 0.0, "conflicts" => Value::new_arr(), "changed" => true, "standby" => screens.clone(),
                 };
-                self.blocking(move |s| s.record_history(entry)).await;
+                self.paired_history(&reached, entry).await;
             }
             self.vol.lock_or_recover().status.insert(id.to_string(), merged(before, jsobj! {"state" => "standby", "screens" => screens.clone(), "lastError" => Value::Null}));
             self.standby_wake.notify_one();
@@ -563,6 +686,7 @@ impl Sync {
                     self.vol.lock_or_recover().settled.remove(id);
                 }
                 self.vol.lock_or_recover().status.insert(id.to_string(), jsobj! {"state" => "idle", "lastSyncAt" => now_ms(), "lastError" => Value::Null, "lastReport" => summarize(&rv)});
+                self.watch_peer(id, &remote, answer.revision);
                 self.tell_standby(&remote, id, None).await;
                 // What this pass wrote is not a change to notice again.
                 if let Some(ours) = &report.snapshots.0 {
@@ -578,6 +702,10 @@ impl Sync {
                 let conflicts = rv.get("conflicts").clone();
                 let names = rv.get("names").clone();
                 let short: Vec<Value> = conflicts.as_arr().map(|a| a.iter().take(20).map(|c| history_conflict(c, &names)).collect()).unwrap_or_default();
+                let skipped_groups = rv.get("skipped").as_arr().filter(|a| !a.is_empty()).map(|a| {
+                    let characters = a.iter().filter_map(Value::as_str).filter(|key| key.starts_with("cha:") || *key == "key:characters").count();
+                    jsobj! {"characters" => characters as f64, "other" => (a.len() - characters) as f64}
+                }).unwrap_or(Value::Undefined);
                 let entry = jsobj! {
                     "at" => started, "durationMs" => now_ms() - started, "peerId" => id, "peerName" => reached.get("name").clone(), "direction" => "outgoing",
                     "url" => reached.get("url").clone(), "ok" => true, "error" => Value::Null,
@@ -587,8 +715,9 @@ impl Sync {
                     "changed" => changed || !report.conflicts.is_empty(),
                     "mode" => if first_sync.truthy() { "first" } else if auto { "auto" } else { "ask" },
                     "uncertain" => report.uncertain as f64,
+                    "skippedGroups" => skipped_groups,
                 };
-                self.blocking(move |s| s.record_history(entry)).await;
+                self.paired_history(&reached, entry).await;
                 Ok(Some(rv))
             }
         }
@@ -615,40 +744,91 @@ impl Sync {
                 "url" => reached.get("url").clone(), "ok" => true, "error" => Value::Null, "pulled" => 0.0, "pushed" => 0.0, "removedHere" => 0.0, "removedThere" => 0.0,
                 "files" => files.to_value(), "conflictCount" => 0.0, "conflicts" => Value::new_arr(), "changed" => true, "waiting" => is_question,
             };
-            self.blocking(move |s| s.record_history(entry)).await;
+            self.paired_history(&reached, entry).await;
         }
     }
 
     /// One pass over every paired device; never fails. Concurrent callers share the pass.
     pub(super) fn sync_all(&self) -> Shared<BoxFuture<'static, Value>> {
-        self.start_pass(false)
+        self.start_pass(false).0
     }
 
     pub(super) fn sync_background(&self) -> Shared<BoxFuture<'static, Value>> {
-        self.start_pass(true)
+        self.start_pass(true).0
     }
 
-    fn start_pass(&self, background: bool) -> Shared<BoxFuture<'static, Value>> {
+    /// A manual run must own a new pass. Merely joining a background pass
+    /// can skip every peer on cooldown or use a snapshot from before Save.
+    /// A wakeup racing this request may win the slot more than once.
+    pub(super) async fn manual_pass(&self, quick: bool) -> (Value, Value) {
+        let mut previous = Value::new_obj();
+        loop {
+            let (pending, started) = self.start_pass(false);
+            if started {
+                return (previous, pending.await);
+            }
+            let joined = pending.await;
+            if let Some(reports) = joined.as_obj() {
+                for (id, report) in reports.iter().filter(|(_, v)| v.truthy()) {
+                    let retained = after_recheck(previous.get(id), report).clone();
+                    previous.set(id, retained);
+                }
+            }
+            // A late automatic completion may have put back the agreement
+            // the user's explicit full repair invalidated.
+            if !quick {
+                let mut v = self.vol.lock_or_recover();
+                v.settled.clear();
+                v.files_settled.clear();
+            }
+            if self.is_offline_halted() {
+                self.resume_offline_search();
+            }
+        }
+    }
+
+    fn start_pass(&self, background: bool) -> (Shared<BoxFuture<'static, Value>>, bool) {
         let mut running = self.running.lock_or_recover();
         if let Some(r) = running.as_ref() {
-            return r.clone();
+            return (r.clone(), false);
         }
         let me = self.me();
         let fut: BoxFuture<'static, Value> = async move {
             let mut reports = Obj::new();
             let mut ran_any_peer = false;
             let paused = me.blocking(|s| s.paused_since()).await.is_some();
-            if !paused && !me.updating() && !me.locked() && !me.is_offline_halted() {
+            if !paused && !me.updating() && !me.locked() && (!background || !me.is_offline_halted()) {
                 let started_epoch = me.vol.lock_or_recover().resume_epoch;
                 let peers = me.blocking(|s| s.get_peers()).await;
                 if let Some(o) = peers.as_obj() {
                     // Overlap only the small GETs. The shared database, undo
                     // point, progress and merge bases still have one writer.
+                    let now = Instant::now();
                     let inputs: Vec<_> = {
                         let mut v = me.vol.lock_or_recover();
                         let restored = std::mem::take(&mut v.network_restored);
-                        o.iter().filter(|(pid, _)| !background || restored || !v.reconnecting.contains_key(pid.as_str()))
-                            .map(|(pid, peer)| (pid.clone(), peer.clone())).collect()
+                        let immediate = !background || restored;
+                        let mut chosen = Vec::new();
+                        for (pid, peer) in o.iter() {
+                            if !immediate {
+                                if v.reconnecting.contains_key(pid.as_str())
+                                    || v.quiet_probing.contains(pid.as_str())
+                                    || v.turns.waiting(pid.as_str(), now, v.transfers.has_peer(pid.as_str()) || v.activity.has_peer(pid.as_str()))
+                                    || v.retries.get(pid.as_str()).is_some_and(|r| r.quiet_cooling_down(now))
+                                {
+                                    continue;
+                                }
+                            } else {
+                                if let Some(task) = v.reconnecting.remove(pid.as_str()) {
+                                    task.abort();
+                                }
+                                if let Some(r) = v.retries.get_mut(pid.as_str()) {
+                                    r.clear_quiet_cooldown();
+                                }
+                            }
+                            chosen.push((pid.clone(), peer.clone()));
+                        }
+                        chosen
                     };
                     let total_peers = inputs.len();
                     ran_any_peer = total_peers > 0;
@@ -657,18 +837,16 @@ impl Sync {
                     let mut ready = stream::iter(inputs).map(|(pid, peer)| {
                         let sync = me.clone();
                         async move {
+                            let may_yield = background && !peer.get("firstSync").truthy();
+                            let attempt = coordination::Attempt::start(&sync, pid.as_str(), may_yield);
                             let probe = sync.connect(&peer).await;
-                            (pid, peer, probe)
+                            (pid, peer, probe, attempt)
                         }
                     }).buffer_unordered(4);
-                    while let Some((pid, peer, probe)) = ready.next().await {
+                    while let Some((pid, peer, probe, _attempt)) = ready.next().await {
                         if me.updating() || me.blocking(|s| s.paused_since().is_some()).await {
                             aborted_early = true;
                             break;
-                        }
-                        if matches!(&probe, Err(e) if e.offline && e.code.as_deref() != Some("OTHER_DEVICE")) {
-                            let url = peer.get("url").as_str().unwrap_or("");
-                            me.retry_link(&pid, me.remote_for(&peer, url), None);
                         }
                         let r = me.sync_connected(peer, false, Some(probe)).await;
                         match &r {
@@ -681,11 +859,17 @@ impl Sync {
                     if total_peers > 0 && !aborted_early {
                         if !any_reachable {
                             // Require 3 consecutive all-offline passes (and no concurrent
-                            // resume/inbound peer) before latching offline halt so brief
-                            // boot/Wi-Fi delays never permanently kill auto-sync.
+                            // resume/inbound peer) before latching low-power offline mode
+                            // (DB cache eviction; quiet periodic rediscovery still runs).
                             let should_halt = {
                                 let mut vol = me.vol.lock_or_recover();
-                                if vol.resume_epoch == started_epoch && vol.reconnecting.is_empty() {
+                                let all_offline = o.keys().all(|pid| {
+                                    !vol.watching.contains_key(pid.as_str())
+                                        && !vol.reconnecting.contains_key(pid.as_str())
+                                        && !vol.has_active_transfer(pid.as_str())
+                                        && matches!(vol.status.get(pid.as_str()).and_then(|s| s.get("state").as_str()), None | Some("offline"))
+                                });
+                                if all_offline && vol.resume_epoch == started_epoch && vol.reconnecting.is_empty() {
                                     vol.offline_strikes = vol.offline_strikes.saturating_add(1);
                                     vol.offline_strikes >= 3
                                 } else {
@@ -696,7 +880,7 @@ impl Sync {
                                 me.halt_offline_search();
                             }
                         } else {
-                            me.resume_offline_search();
+                            me.clear_offline_halt();
                         }
                     }
                 }
@@ -715,7 +899,7 @@ impl Sync {
         tokio::spawn(async move {
             s2.await;
         });
-        shared
+        (shared, true)
     }
 
     pub(super) fn question_list(&self, peers: &Value, tokens: &Value) -> Vec<Value> {

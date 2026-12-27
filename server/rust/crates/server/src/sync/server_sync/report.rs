@@ -12,6 +12,27 @@ fn slice_arr(v: &Value, n: usize) -> Value {
     Value::from(v.as_arr().map(|a| a.iter().take(n).cloned().collect::<Vec<_>>()).unwrap_or_default())
 }
 
+/// A manual request joins any current pass, then rechecks both libraries.
+/// A successful empty verification should not erase transfers we waited for.
+/// Never substitute a prior result for a failure, pending choice or new work.
+pub(super) fn after_recheck<'a>(prior: &'a Value, latest: &'a Value) -> &'a Value {
+    fn moved(r: &Value) -> bool {
+        ["pulled", "pushed", "rowsPulled", "removedHere", "removedThere"].iter()
+            .any(|key| r.get(*key).as_f64().is_some_and(|n| n > 0.0))
+            || ["pulled", "pushed"].iter()
+                .any(|key| r.get("files").get(*key).as_f64().is_some_and(|n| n > 0.0))
+    }
+    let done = |r: &Value| r.has("pulled") && !r.get("standby").truthy() && !r.get("question").truthy();
+    if done(latest) && done(prior) && moved(prior) && !moved(latest)
+        && !latest.get("diverged").truthy() && !latest.get("uncertain").truthy()
+        && !["skipped", "conflicts"].iter().any(|k| latest.get(*k).as_arr().is_some_and(|a| !a.is_empty()))
+    {
+        prior
+    } else {
+        latest
+    }
+}
+
 /// summarize(report): what the UI needs; the conflict list kept short.
 pub(super) fn summarize(report: &Value) -> Value {
     if report.get("question").truthy() {

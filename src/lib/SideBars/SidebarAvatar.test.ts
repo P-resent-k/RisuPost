@@ -33,4 +33,17 @@ describe('SidebarAvatar right-click', () => {
         expect(rightClick({ appMenu: true, oncontextmenu: seen })).toBe(true)
         expect(seen).toHaveBeenCalledOnce()
     })
+
+    test('renders avatar images with lazy loading and async decoding', () => {
+        document.body.innerHTML = ''
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        const app = mount(SidebarAvatar, { target, props: { rounded: false, src: '/api/asset/abc', name: 'n' } as any })
+        flushSync()
+        const img = target.querySelector('img')!
+        expect(img).toBeTruthy()
+        expect(img.getAttribute('loading')).toBe('lazy')
+        expect(img.getAttribute('decoding')).toBe('async')
+        unmount(app)
+    })
 })

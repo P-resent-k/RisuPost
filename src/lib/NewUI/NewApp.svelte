@@ -8,7 +8,8 @@
     import { DBState, selectedCharID, settingsOpen, openCharacterManager, SettingsMenuIndex } from 'src/ts/stores.svelte'
     import { toast } from 'svelte-sonner'
     import { deselectCharacter } from 'src/ts/characters'
-    import CharacterManager from 'src/lib/CharacterManager/CharacterManager.svelte'
+    import LazyPanel from '../UI/LazyPanel.svelte'
+    import { panels } from '../UI/lazyPanel'
     import Navigator from './Navigator.svelte'
     import Home from './Home.svelte'
     import ChatView from './ChatView.svelte'
@@ -29,8 +30,7 @@
     import { yumi } from './yumi'
     import { installYumiFloatingDrag } from './yumiFloatingDrag'
     import { canUndoChat, undoLastChatAction } from 'src/ts/chatManage/undoStack.svelte'
-    import { promptInspectorState } from 'src/ts/debug/promptInspector.svelte'
-    import PromptInspectorModal from 'src/lib/Others/PromptInspectorModal.svelte'
+    import { closePromptInspector, promptInspectorState } from 'src/ts/debug/promptInspector.svelte'
 
     // The all-chats search screen is built separately; use it when present.
     const globalSearchModules = import.meta.glob('../Search/GlobalSearch.svelte')
@@ -232,7 +232,7 @@
     </div>
 
     {#if $openCharacterManager}
-        <CharacterManager />
+        <LazyPanel source={panels.characters} close={() => { $openCharacterManager = false }} />
     {/if}
 
     {#if nuState.paletteOpen}
@@ -247,6 +247,6 @@
     {/if}
 
     {#if promptInspectorState.open}
-        <PromptInspectorModal />
+        <LazyPanel source={panels.inspector} close={closePromptInspector} />
     {/if}
 </div>

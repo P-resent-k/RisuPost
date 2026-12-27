@@ -9,7 +9,7 @@ vi.mock('./continueElsewhere.svelte', () => ({ startContinueTracking: () => {} }
 vi.mock('./dataEpoch', () => ({ dataEpoch: { observe: seen }, SYNC_DATA_ARRIVED_EVENT: 'arrived' }))
 
 const {
-    deviceSyncState, refreshDeviceSync, startDeviceSyncPolling, stopDeviceSyncPolling, syncApi, webSession,
+    deviceSyncState, refreshDeviceSync, startDeviceSyncPolling, stopDeviceSyncPolling, syncApi, syncApiWithDeadline, webSession,
 } = await import('./deviceSyncStatus.svelte')
 
 function reply(epoch: number, extra = {}) {
@@ -33,6 +33,55 @@ afterEach(() => {
 })
 
 describe('shared device status reader', () => {
+    it('recovers after a missing startup route and keeps unsupported servers quiet', async () => {
+        vi.useFakeTimers()
+        vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
+        vi.stubGlobal('window', {})
+        const fetch = vi.fn()
+            .mockResolvedValueOnce(new Response('', { status: 404 }))
+            .mockResolvedValueOnce(new Response('', { status: 404 }))
+            .mockResolvedValueOnce(reply(9))
+        vi.stubGlobal('fetch', fetch)
+        startDeviceSyncPolling()
+        await vi.advanceTimersByTimeAsync(350)
+        expect(fetch).toHaveBeenCalledTimes(2)
+        expect(deviceSyncState.unreachable).toBe(true)
+        await vi.advanceTimersByTimeAsync(59_999)
+        expect(fetch).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(deviceSyncState.status?.dataEpoch).toBe(9)
+        expect(deviceSyncState.unreachable).toBe(false)
+    })
+    it('reads a quiet reconnect result when due even when a gateway buffers events', async () => {
+        vi.useFakeTimers()
+        vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
+        vi.stubGlobal('window', {})
+        const fetch = vi.fn().mockResolvedValueOnce(reply(1, { eventRevision: 1, offlineHalted: true,
+            peers: [{ id: 'pc', state: 'offline', retryAt: Date.now() + 15_000 }] }))
+            .mockReturnValueOnce(delayed().promise)
+            .mockResolvedValueOnce(reply(2))
+        vi.stubGlobal('fetch', fetch)
+        startDeviceSyncPolling()
+        await vi.advanceTimersByTimeAsync(1)
+        expect(fetch).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(16_000)
+        expect(fetch).toHaveBeenCalledTimes(3)
+        expect(deviceSyncState.status?.dataEpoch).toBe(2)
+    })
+    it('bounds a stalled activation and does not dispatch an already cancelled control request', async () => {
+        vi.useFakeTimers()
+        const fetch = vi.fn().mockReturnValueOnce(delayed().promise)
+        vi.stubGlobal('fetch', fetch)
+        const stalled = syncApiWithDeadline('/api/sync/pause', 12_000, { paused: false })
+        const result = expect(stalled).rejects.toThrow('cancelled')
+        await vi.advanceTimersByTimeAsync(12_000)
+        await result
+        expect(fetch.mock.calls[0][1].signal.aborted).toBe(true)
+        const controller = new AbortController()
+        controller.abort()
+        await expect(syncApiWithDeadline('/api/sync/continue', 500, {}, controller.signal)).rejects.toThrow('cancelled')
+        expect(fetch).toHaveBeenCalledTimes(1)
+    })
     it('shows the first wake immediately and reads the latest revision once after a burst', async () => {
         vi.useFakeTimers()
         vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))

@@ -38,6 +38,13 @@ describe('normalizeSyncAddress', () => {
         expect(res.suggestedUrl).toBe('http://192.168.0.10:16100')
     })
 
+    test('keeps IPv6 literals usable and respects an explicit HTTP default port', () => {
+        expect(normalizeSyncAddress('[fd00::12]').url).toBe('http://[fd00::12]:16100')
+        expect(normalizeSyncAddress('http://[fd00::12]').url).toBe('http://[fd00::12]:16100')
+        expect(normalizeSyncAddress('https://[fd00::12]:6137/').suggestedUrl).toBe('http://[fd00::12]:16100')
+        expect(normalizeSyncAddress('192.168.1.2:80').url).toBe('http://192.168.1.2:80')
+    })
+
     test('rejects invalid schemes, credentials, queries, and fragments', () => {
         for (const bad of ['ftp://192.168.0.1', 'http://user:pw@192.168.0.1:16100', 'http://192.168.0.1:16100/?a=1', 'http://192.168.0.1:16100/#x']) {
             const res = normalizeSyncAddress(bad)

@@ -203,10 +203,10 @@ export async function ensureChatHydrated(
                 Object.assign(full, metadata)
             }
 
-            // Yield one frame so loading overlay dismissal paints before heavy DOM work
-            await new Promise<void>(r => requestAnimationFrame(() => r()))
-
-            // Apply to memory — mark JustApplied to suppress the reactive write-back
+            // Apply immediately (Chats.svelte stages mounting progressively).
+            // Waiting for requestAnimationFrame here delayed every foreground
+            // open by a frame and stalled hydration completely in hidden tabs.
+            // Mark JustApplied to suppress the reactive write-back.
             hydrationJustApplied.add(key)
             chats[currentIndex] = full
 

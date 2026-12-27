@@ -19,7 +19,10 @@ pub(super) struct Remote {
 enum Body {
     None,
     Index(String),
+    Catalog(String),
     Packed(Value),
+    WholeFile(Value),
+    Segment(Value),
     Json(Value),
 }
 
@@ -28,26 +31,79 @@ const MAX_CONSECUTIVE_SIZE_SPLITS: usize = 6;
 const MAX_TOTAL_TIMEOUT_SPLITS: usize = 16;
 
 pub(super) fn transport_error(path: &str, e: reqwest::Error) -> SyncError {
-    let _ = path;
-    let msg = if e.is_timeout() && !e.is_connect() {
-        "The operation was aborted due to timeout".to_string()
-    } else {
-        "fetch failed".to_string()
+    // No URLs, raw error strings, IDs or query values in persisted history.
+    let stage = match path.split('?').next().and_then(|p| p.strip_prefix("/api/sync/")) {
+        Some(p @ ("hello" | "version" | "index" | "entities" | "apply" | "base"
+            | "blobs" | "blobs/read" | "blobs/write")) => p,
+        Some("apply-blocks") => "apply",
+        Some("base/confirm") => "base",
+        Some(p) if p.starts_with("watch/") => "watch",
+        _ => "sync",
     };
-    SyncError::offline(msg)
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let io = std::iter::successors(e.source(), |&cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>().map(std::io::Error::kind));
+    let (code, reason) = if e.is_connect() && e.is_timeout() {
+        ("CONNECT_TIMEOUT", "connect timeout")
+    } else if e.is_timeout() {
+        ("RESPONSE_TIMEOUT", "response timeout")
+    } else if io == Some(ErrorKind::ConnectionRefused) {
+        ("CONNECTION_REFUSED", "connection refused")
+    } else if e.is_connect() {
+        ("CONNECT_FAILED", "connection failed")
+    } else if e.is_body() || e.is_decode() || matches!(io, Some(ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof)) {
+        ("INTERRUPTED", "transfer interrupted")
+    } else {
+        ("REQUEST_FAILED", "request failed")
+    };
+    SyncError { offline: true, ..SyncError::coded(format!("{stage}: {reason}"), code) }
 }
 
 fn is_timeout_error(e: &SyncError) -> bool {
-    (e.offline && e.message == "The operation was aborted due to timeout") || matches!(e.status, Some(408 | 504))
+    e.code.as_deref() == Some("RESPONSE_TIMEOUT") || matches!(e.status, Some(408 | 504))
 }
 
 fn is_size_error(e: &SyncError) -> bool {
     e.status == Some(413)
 }
 
+// A socket can remain open for minutes when a phone changes networks.
+// Leave the overall budget for slow links, but stop a silent file batch
+// promptly. Do not apply this to document commits or intentional long polls.
+const FILE_READ_IDLE: Duration = Duration::from_secs(16);
+const FILE_WRITE_IDLE: Duration = Duration::from_secs(30);
+
+fn stalled_batch(path: &str) -> SyncError {
+    let op = if path == "/api/sync/blobs/write" { "blobs/write" } else { "blobs/read" };
+    SyncError { offline: true, ..SyncError::coded(format!("{op}: response timeout"), "RESPONSE_TIMEOUT") }
+}
+
+async fn while_progressing<T>(
+    path: &str,
+    idle: Duration,
+    completed: impl Fn() -> u64,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, SyncError> {
+    tokio::pin!(future);
+    let mut seen = completed();
+    loop {
+        match tokio::time::timeout(idle, &mut future).await {
+            Ok(value) => return Ok(value),
+            Err(_) => {
+                let current = completed();
+                if current <= seen { return Err(stalled_batch(path)); }
+                seen = current;
+            }
+        }
+    }
+}
+
 pub(super) struct VersionAnswer {
+    pub(super) peer_pass: bool,
     pub(super) resting: bool,
     pub(super) blocks: bool,
+    pub(super) blob_segments: bool,
     pub(super) drafts: bool,
     pub(super) offers_draft: bool,
     pub(super) version: Value,
@@ -84,6 +140,10 @@ impl Remote {
     }
 
     async fn call(&self, path: &str, method: reqwest::Method, body: Body, timeout: Duration) -> Result<Value, SyncError> {
+        self.call_tracked(path, method, body, timeout, None).await
+    }
+
+    async fn call_tracked(&self, path: &str, method: reqwest::Method, body: Body, timeout: Duration, ticket: Option<&activity::Ticket>) -> Result<Value, SyncError> {
         let mut hold = self.hold.clone();
         let paused = || SyncError::coded("Sync paused for update", "SYNC_PAUSED");
         if crate::app_shell::installing() || hold.borrow_and_update().is_some_and(|until| until > Instant::now()) {
@@ -95,21 +155,28 @@ impl Remote {
         tokio::select! {
             biased;
             _ = hold.wait_for(|v| v.is_some_and(|until| until > Instant::now())), if read => Err(paused()),
-            result = self.send_request(path, method, body, timeout) => result,
+            result = self.send_request(path, method, body, timeout, ticket) => result,
         }
     }
 
-    async fn send_request(&self, path: &str, method: reqwest::Method, body: Body, timeout: Duration) -> Result<Value, SyncError> {
+    async fn send_request(&self, path: &str, method: reqwest::Method, body: Body, timeout: Duration, ticket: Option<&activity::Ticket>) -> Result<Value, SyncError> {
         let t = Instant::now();
         let mut req = self.client.request(method, format!("{}{path}", self.url)).timeout(timeout);
         if path != "/api/sync/hello" {
             req = req.header(TOKEN_HEADER, self.token.as_str());
         }
-        if let Some(counters) = self.progress_header(path) {
+        if let Some((counters, segment_state)) = self.progress_header(path) {
             req = req.header(transfer::HEADER, counters);
+            if let (Body::Segment(_), Some(state)) = (&body, segment_state) {
+                req = req.header(transfer::SEGMENT_STATE_HEADER, state);
+            }
         }
         if path == "/api/sync/version" {
-            req = req.header("x-risu-chat-blocks", "1").header("x-risu-handoff-draft", "1").header("x-risu-send-only", "1");
+            req = req
+                .header("x-risu-chat-blocks", "1")
+                .header("x-risu-handoff-draft", "1")
+                .header("x-risu-send-only", "1")
+                .header(segments::CAPABILITY_HEADER, "1");
             if self.activity.upgrade().is_some_and(|s| s.vol.lock_or_recover().presence.resting()) {
                 req = req.header("x-risu-resting", "1");
             }
@@ -123,11 +190,24 @@ impl Remote {
         } else if path == "/api/sync/blobs" {
             req = req.header("accept-encoding", "gzip");
         }
+        let segment_heavy = matches!(&body, Body::Segment(_)) && timeout >= HEAVY_REQUEST_TIMEOUT;
+        let legacy_large = matches!(&body, Body::WholeFile(_));
+        let file_idle = if segment_heavy {
+            None
+        } else {
+            match path {
+                "/api/sync/blobs/read" => Some(FILE_READ_IDLE),
+                "/api/sync/blobs/write" => Some(FILE_WRITE_IDLE),
+                _ => None,
+            }
+        };
+        let mut upload = None;
         let mut sent = 0usize;
         req = match body {
             Body::None => req,
             Body::Index(cursor) => req.header(wire::HEADER, cursor),
-            Body::Packed(v) => {
+            Body::Catalog(cursor) => req.header(catalog::HEADER, cursor),
+            Body::Packed(v) | Body::WholeFile(v) => {
                 // Compress large apply payloads (both Rust and Node body-parser inflate gzip);
                 // already-compressed media blobs stay raw.
                 let is_apply = matches!(path, "/api/sync/apply" | "/api/sync/apply-blocks");
@@ -143,6 +223,22 @@ impl Remote {
                 sent = b.len();
                 req = req.header("content-type", "application/octet-stream");
                 if let Some(m) = self.data_meter(path, "send", sent as u64) {
+                    if file_idle.is_some() { upload = Some(m.clone()); }
+                    req.header("content-length", sent).body(reqwest::Body::wrap_stream(m.stream::<std::io::Error>(b.into())))
+                } else {
+                    req.body(b)
+                }
+            }
+            Body::Segment(v) => {
+                let b = tokio::task::spawn_blocking(move || crate::risusave::pack(&v))
+                    .await
+                    .map_err(|e| SyncError::new(e.to_string()))?;
+                sent = b.len();
+                req = req
+                    .header(segments::SEGMENT_HEADER, "1")
+                    .header("content-type", "application/octet-stream");
+                if let Some(m) = self.data_meter(path, "send", sent as u64) {
+                    if file_idle.is_some() { upload = Some(m.clone()); }
                     req.header("content-length", sent).body(reqwest::Body::wrap_stream(m.stream::<std::io::Error>(b.into())))
                 } else {
                     req.body(b)
@@ -175,8 +271,16 @@ impl Remote {
                 }
             }
         };
-        let resp = req.send().await.map_err(|e| transport_error(path, e))?;
+        // A legacy server reads and packs an entire large file before
+        // replying, or persists it before sending the ACK. Preserve its
+        // longer header budget. Once receiving data, detect real stalls.
+        let resp = match file_idle.filter(|_| !legacy_large) {
+            Some(idle) => while_progressing(path, idle, || upload.as_ref().map_or(0, |m| m.completed_bytes()), req.send()).await?,
+            None => req.send().await,
+        }.map_err(|e| transport_error(path, e))?;
+        drop(upload);
         let status = resp.status().as_u16();
+        let mut receiving = ticket.filter(|_| (200..300).contains(&status));
         let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let bytes = if path == "/api/sync/hello" {
             let mut resp = resp;
@@ -186,10 +290,24 @@ impl Remote {
                 bytes.extend_from_slice(&chunk);
             }
             bytes.freeze()
+        } else if let Some(idle) = file_idle {
+            // Also cover small and chunked replies without a progress meter.
+            let meter = self.data_meter(path, "receive", resp.content_length().unwrap_or(0));
+            let mut resp = resp;
+            let mut buf = bytes::BytesMut::new();
+            while let Some(chunk) = tokio::time::timeout(idle, resp.chunk()).await
+                .map_err(|_| stalled_batch(path))?.map_err(|e| transport_error(path, e))?
+            {
+                if let Some(t) = receiving.take() { t.receiving(); }
+                if let Some(m) = &meter { m.add(chunk.len()); }
+                buf.extend_from_slice(&chunk);
+            }
+            buf.freeze()
         } else if let Some(m) = self.data_meter(path, "receive", resp.content_length().unwrap_or(0)) {
             let mut resp = resp;
             let mut buf = bytes::BytesMut::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| transport_error(path, e))? {
+                if let Some(t) = receiving.take() { t.receiving(); }
                 m.add(chunk.len());
                 buf.extend_from_slice(&chunk);
             }
@@ -201,6 +319,10 @@ impl Remote {
         if !(200..300).contains(&status) {
             let mut e = SyncError::new(format!("{path} answered {status}"));
             e.status = Some(status);
+            // Proxies often answer a probe before Wi-Fi or the peer is ready.
+            // Only transient probe responses are connectivity failures. Keep
+            // authorization and protocol failures visible on identified peers.
+            e.offline = path == "/api/sync/version?revision=1" && matches!(status, 408 | 502 | 503 | 504);
             if let Ok(v) = crate::jsjson::parse(&bytes) {
                 if let Some(c) = v.get("code").as_str() {
                     e.code = Some(c.to_string());
@@ -225,7 +347,15 @@ impl Remote {
     }
 
     pub(super) async fn identify(&self, expected: &str) -> Result<(), SyncError> {
-        let hello = self.call("/api/sync/hello", reqwest::Method::GET, Body::None, Duration::from_secs(5)).await?;
+        let hello = self.call("/api/sync/hello", reqwest::Method::GET, Body::None, Duration::from_secs(5)).await
+            .map_err(|mut e| {
+                // This GET is anonymous. A 404, login page, etc. at a
+                // reassigned IP says nothing about the saved pairing.
+                if e.code.as_deref() != Some("SYNC_PAUSED") {
+                    e.offline = true;
+                }
+                e
+            })?;
         if hello.get("app").as_str() != Some(APP_TAG) || hello.get("deviceId").as_str() != Some(expected) {
             return Err(SyncError { offline: true, ..SyncError::coded("Another device answered at that address.", "OTHER_DEVICE") });
         }
@@ -233,6 +363,26 @@ impl Remote {
             return Err(SyncError::coded("The other device runs an incompatible version.", "PROTOCOL_MISMATCH"));
         }
         Ok(())
+    }
+
+    pub(super) async fn compare_files(&self, local: Arc<catalog::Catalog>) -> Result<(blobs::Listing, blobs::Listing), SyncError> {
+        use catalog::Comparison;
+        let read = |cursor: String| async move {
+            blobs::with_transient_retry(|| self.call("/api/sync/blobs", reqwest::Method::GET, Body::Catalog(cursor.clone()), REQUEST_TIMEOUT)).await
+        };
+        let value = read(local.request()).await?;
+        let first = local.clone();
+        let mut result = tokio::task::spawn_blocking(move || first.compare(value)).await.map_err(|e| SyncError::new(e.to_string()))??;
+        loop {
+            match result {
+                Comparison::Done(here, there) => return Ok((here, there)),
+                Comparison::Pages(pages) => {
+                    let value = read(pages.request()).await?;
+                    let local = local.clone();
+                    result = tokio::task::spawn_blocking(move || pages.accept(&local, value)).await.map_err(|e| SyncError::new(e.to_string()))??;
+                }
+            }
+        }
     }
 
     pub(super) async fn watch(&self, last: u64) -> Result<u64, SyncError> {
@@ -257,9 +407,11 @@ impl Remote {
             return Err(SyncError::coded("The other device runs an incompatible version.", "PROTOCOL_MISMATCH"));
         }
         Ok(VersionAnswer {
+            peer_pass: a.get("peerPass").as_bool() == Some(true),
             resting: a.get("resting").as_bool() == Some(true),
             version: a.get("version").clone(),
             blocks: a.get("chatBlocks").as_f64() == Some(1.0),
+            blob_segments: a.get("blobSegments").as_f64() == Some(1.0),
             drafts: a.get("draftTransfer").as_f64() == Some(1.0),
             offers_draft: a.get("draftOffered").as_bool() == Some(true),
             can_sync: a.get("canSync").as_bool().unwrap_or_else(|| a.get("screen").as_str() == Some("ready")),
@@ -289,10 +441,18 @@ impl Remote {
     pub(super) async fn question(&self, body: Value) -> Result<Value, SyncError> {
         self.call("/api/sync/question", reqwest::Method::POST, Body::Json(body), PROBE_TIMEOUT).await
     }
+
+    pub(super) async fn segment_read(&self, body: Value, timeout: Duration) -> Result<Value, SyncError> {
+        self.call("/api/sync/blobs/read", reqwest::Method::POST, Body::Segment(body), timeout).await
+    }
+
+    pub(super) async fn segment_write(&self, body: Value, timeout: Duration) -> Result<Value, SyncError> {
+        self.call("/api/sync/blobs/write", reqwest::Method::POST, Body::Segment(body), timeout).await
+    }
 }
 
 impl Remote {
-    async fn fetch_entity_chunk_with_timeout(&self, chunk: &[String], timeout: Duration, retry_delays_ms: &[u64]) -> Result<IndexMap<String, Value>, SyncError> {
+    async fn fetch_entity_chunk_with_timeout(&self, chunk: &[String], timeout: Duration, retry_delays_ms: &[u64], ticket: &activity::Ticket) -> Result<IndexMap<String, Value>, SyncError> {
         let mut request = jsobj! {"ids" => Value::from(str_vals(chunk))};
         let mut bases = IndexMap::new();
         let frame = self.previous_frame();
@@ -307,7 +467,7 @@ impl Remote {
         }
         let mut attempt = 0usize;
         let v = loop {
-            match self.call("/api/sync/entities", reqwest::Method::POST, Body::Packed(request.clone()), timeout).await {
+            match self.call_tracked("/api/sync/entities", reqwest::Method::POST, Body::Packed(request.clone()), timeout, Some(ticket)).await {
                 Ok(v) => break v,
                 // Do not retry timed-out chunks multiple times before halving them;
                 // let `entities_with_timeout` split immediately (or fail if size 1).
@@ -358,7 +518,8 @@ impl Remote {
         let mut parallel = sizes.is_some() && queue.len() > 1;
         let fetch = async |chunk: &[String]| {
             let ticket = self.track(activity::Flow::Receive, activity::Batch::requested(chunk), true);
-            (ticket, self.fetch_entity_chunk_with_timeout(chunk, timeout, retry_delays_ms).await)
+            let result = self.fetch_entity_chunk_with_timeout(chunk, timeout, retry_delays_ms, &ticket).await;
+            (ticket, result)
         };
         while let Some((chunk, pending)) = queue.pop_front() {
             let (fetching, result) = if let Some(fetched) = pending {
@@ -600,37 +761,69 @@ impl SyncSide for Remote {
             after,
         })
     }
-    async fn set_base(&self, _peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
+    fn peer_hint(&self) -> Option<&str> { self.peer_id.as_deref() }
+    async fn set_base(&self, _peer: &str, base: Arc<Base>, check: session::BaseCheck) -> Result<bool, SyncError> {
+        let condition = metadata::base_condition(&check);
         if let Some(frame) = self.previous_frame().filter(|frame| frame.matches(&base)) {
-            let confirm = jsobj! {"cursor" => frame.cursor.as_str(), "rev" => frame.rev.as_str()};
+            let confirm = jsobj! {"cursor" => frame.cursor.as_str(), "rev" => frame.rev.as_str(), "condition" => condition.clone()};
             match self.call("/api/sync/base/confirm", reqwest::Method::POST, Body::Json(confirm), REQUEST_TIMEOUT).await {
-                Ok(v) if v.get("ok").truthy() => return Ok(()),
+                Ok(v) if v.get("ok").truthy() => return Ok(true),
+                Ok(v) if v.get("stale").as_bool() == Some(true) => return Ok(false),
                 Ok(_) => {} // cache expired
                 Err(e) if matches!(e.status, Some(404 | 405)) => {}
                 Err(e) => return Err(e),
             }
         }
-        let reply = self.call("/api/sync/base", reqwest::Method::POST, Body::Json(jsobj! {"base" => store::base_to_value(&base)}), REQUEST_TIMEOUT).await?;
+        let body = jsobj! {"base" => store::base_to_value(&base), "condition" => condition};
+        let reply = self.call("/api/sync/base", reqwest::Method::POST, Body::Json(body), REQUEST_TIMEOUT).await?;
+        if reply.get("stale").as_bool() == Some(true) { return Ok(false); }
         if !reply.get("ok").truthy() { return Err(SyncError::new("sync base not acknowledged")); }
-        Ok(())
+        Ok(true)
+    }
+}
+
+impl Remote {
+    // The user can remove a peer or pause sync while many batches remain.
+    // Keep already-dispatched operations atomic, then stop before the next.
+    async fn check_file_link(&self) -> Result<(), SyncError> {
+        let Some(id) = self.peer_id.clone() else { return Ok(()) };
+        let Some(sync) = self.activity.upgrade() else {
+            return Err(SyncError::coded("Sync stopped", "SYNC_PAUSED"));
+        };
+        let token = self.token.clone();
+        if sync.blocking(move |s| s.writes_allowed() && s.get_peers().get(&id).get("token").as_str() == Some(&token)).await {
+            Ok(())
+        } else {
+            Err(SyncError::coded("Sync paused before file request", "SYNC_PAUSED"))
+        }
+    }
+
+    async fn read_files(&self, kind: Kind, names: Vec<String>, large: bool) -> Result<Payload, SyncError> {
+        self.check_file_link().await?;
+        let fetching = self.track(activity::Flow::Receive, activity::Batch::file_request(kind, &names), true);
+        let mut o = Obj::new();
+        o.insert(kind.name(), Value::from(str_vals(&names)));
+        let request = if large { Body::WholeFile(Value::from(o)) } else { Body::Packed(Value::from(o)) };
+        let v = self.call_tracked("/api/sync/blobs/read", reqwest::Method::POST, request, HEAVY_REQUEST_TIMEOUT, Some(&fetching)).await?;
+        let data = blobs::payload_of(&v, kind)?;
+        fetching.dismiss();
+        Ok(data)
     }
 }
 
 impl BlobSide for Remote {
     async fn list(&self) -> Result<blobs::Listing, SyncError> {
         let v = self.call("/api/sync/blobs", reqwest::Method::GET, Body::None, REQUEST_TIMEOUT).await?;
-        blobs::Listing::from_value(&v)
+        tokio::task::spawn_blocking(move || blobs::Listing::from_value(&v)).await.map_err(|e| SyncError::new(e.to_string()))?
     }
     async fn read(&self, kind: Kind, names: Vec<String>) -> Result<Payload, SyncError> {
-        let fetching = self.track(activity::Flow::Receive, activity::Batch::file_request(kind, &names), true);
-        let mut o = Obj::new();
-        o.insert(kind.name(), Value::from(str_vals(&names)));
-        let v = self.call("/api/sync/blobs/read", reqwest::Method::POST, Body::Packed(Value::from(o)), HEAVY_REQUEST_TIMEOUT).await?;
-        let data = blobs::payload_of(&v, kind)?;
-        fetching.dismiss();
-        Ok(data)
+        self.read_files(kind, names, false).await
+    }
+    async fn read_large(&self, kind: Kind, names: Vec<String>) -> Result<Payload, SyncError> {
+        self.read_files(kind, names, true).await
     }
     async fn write(&self, kind: Kind, items: Payload) -> Result<u64, SyncError> {
+        self.check_file_link().await?;
         let ticket = self.track(activity::Flow::Send, activity::Batch::files(&[(kind, &items)]), false);
         let count = items.len();
         let total_bytes: usize = items.iter().map(|(_, b)| b.len()).sum();
@@ -641,7 +834,12 @@ impl BlobSide for Remote {
         }
         let mut o = Obj::new();
         o.insert(kind.name(), Value::from(inner));
-        let v = self.call("/api/sync/blobs/write", reqwest::Method::POST, Body::Packed(Value::from(o)), timeout).await?;
+        let request = if total_bytes as u64 > blobs::MAX_BATCH_BYTES {
+            Body::WholeFile(Value::from(o))
+        } else {
+            Body::Packed(Value::from(o))
+        };
+        let v = self.call("/api/sync/blobs/write", reqwest::Method::POST, request, timeout).await?;
         let n = v.get("written").as_f64().filter(|n| n.fract() == 0.0 && (0.0..=count as f64).contains(n))
             .map(|n| n as u64).ok_or_else(|| SyncError::new("invalid sync file acknowledgement"))?;
         ticket.files(n);
@@ -652,6 +850,25 @@ impl BlobSide for Remote {
 #[cfg(test)]
 mod update_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_idle_timeout_only_interrupts_a_stalled_batch() {
+        let ms = Duration::from_millis(25);
+        let mut checkpoints = 0;
+        let result = while_progressing("/api/sync/blobs/write", ms, || 0, std::future::pending::<()>()).await;
+        let err = result.unwrap_err();
+        assert!(err.offline && is_timeout_error(&err));
+        let progress = std::cell::Cell::new(0);
+        let result = while_progressing("/api/sync/blobs/write", ms, || {
+            progress.set(progress.get() + 1);
+            progress.get()
+        }, async {
+            tokio::time::sleep(ms * 3).await;
+            checkpoints += 1;
+        }).await;
+        assert!(result.is_ok());
+        assert_eq!(checkpoints, 1);
+    }
 
     #[tokio::test]
     async fn update_interrupts_outstanding_reads_and_releases() {
@@ -824,7 +1041,8 @@ mod update_tests {
         // so the real OS connection-refused error surfaces rather than request timeout.
         let err = remote.entities_with_timeout(ids.clone(), Duration::from_secs(10), &[10, 10]).await.unwrap_err();
         assert!(err.offline);
-        assert_eq!(err.message, "fetch failed");
+        assert!(matches!(err.message.as_str(), "entities: connection refused" | "entities: connection failed"), "{err:?}");
+        assert!(!is_timeout_error(&err));
 
         // 2) Immediate TCP close (fetch failed): retries the single chunk at most 3 times, zero splits.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -841,6 +1059,7 @@ mod update_tests {
         let err2 = remote2.entities_with_timeout(ids, Duration::from_secs(2), &[5, 5]).await.unwrap_err();
         srv.abort();
         assert!(err2.offline);
+        assert!(err2.message.starts_with("entities: ") && !err2.message.contains("127.0.0.1"));
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3, "must not re-split after 3 transport retries");
     }
 

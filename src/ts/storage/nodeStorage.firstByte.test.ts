@@ -44,6 +44,12 @@ function octetResponse() {
     return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'application/octet-stream' } })
 }
 
+function deltaResponse(count: string) {
+    const response = octetResponse()
+    response.headers.set('x-chat-delta-base', count)
+    return response
+}
+
 describe('NodeStorage first-byte timeout on chat-entry GETs', () => {
     beforeEach(() => { vi.useFakeTimers() })
     afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
@@ -96,6 +102,40 @@ describe('NodeStorage first-byte timeout on chat-entry GETs', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1)
         expect(vi.getTimerCount()).toBe(0)
         expect((fetchMock.mock.calls[0][1] as RequestInit).signal?.aborted).toBe(false)
+    })
+
+    test.each(['59', '060', '6e1', 'bad'])('an inconsistent delta header %s triggers one full retry', async header => {
+        const fetchMock = vi.fn().mockResolvedValueOnce(deltaResponse(header)).mockResolvedValueOnce(octetResponse())
+        const storage = setUpStorage(fetchMock)
+        const result = await storage.fetchChatContentDelta('char-1', 0, 'chat-1', { count: 60, fp: 'base' })
+        expect(result).toEqual({ chat: { id: 'chat-1', message: [] }, deltaBase: null })
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        const retry = new Headers(fetchMock.mock.calls[1][1].headers)
+        expect(retry.get('x-chat-id')).toBe('chat-1')
+        expect(retry.has('x-chat-base-count')).toBe(false)
+        expect(retry.has('x-chat-base-fp')).toBe(false)
+    })
+
+    test('a partial response to a full request is rejected, including exports and after one retry', async () => {
+        const fetchMock = vi.fn().mockImplementation(async () => deltaResponse('59'))
+        const storage = setUpStorage(fetchMock)
+        await expect(storage.fetchChatContentDelta('char-1', 0, 'chat-1', { count: 60, fp: 'base' })).rejects.toThrow(/delta/i)
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        await expect(storage.fetchChatContent('char-1', 0, 'chat-1')).rejects.toThrow(/delta/i)
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+    })
+
+    test('a valid delta is kept and both immediate and retried 404s stay missing', async () => {
+        const fetchMock = vi.fn().mockResolvedValueOnce(deltaResponse('60'))
+            .mockResolvedValueOnce(new Response(null, { status: 404 }))
+            .mockResolvedValueOnce(deltaResponse('59'))
+            .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        const storage = setUpStorage(fetchMock)
+        const open = () => storage.fetchChatContentDelta('char-1', 0, 'chat-1', { count: 60, fp: 'base' })
+        await expect(open()).resolves.toMatchObject({ deltaBase: 60 })
+        await expect(open()).resolves.toBeNull()
+        await expect(open()).resolves.toBeNull()
+        expect(fetchMock).toHaveBeenCalledTimes(4)
     })
 
     test('manifest pages send the format version and use the same timeout path', async () => {

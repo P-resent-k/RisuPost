@@ -2,6 +2,7 @@
     import { onMount } from "svelte";
     import { CloudCheckIcon, CloudOffIcon, CloudIcon, MoonIcon, RefreshCwIcon } from "@lucide/svelte";
     import { language } from "src/lang";
+    import { describeSyncPhase, transferMeters } from "src/ts/sync/syncDiagnostics";
     import { tooltipRight } from "src/ts/gui/tooltip";
     import { showSyncActivity } from "src/ts/sync/transferActivity.svelte";
     import { leftBarCollapsed, settingsOpen, SettingsMenuIndex } from "src/ts/stores.svelte";
@@ -10,14 +11,18 @@
     const DEVICE_SYNC_MENU = 30;
     const text = language.deviceSync;
     const summary = $derived(summarizeDeviceSync(deviceSyncState.status, deviceSyncState.unreachable));
-    const progress = $derived(deviceSyncState.status?.progress ?? null);
+    const progress = $derived(deviceSyncState.unreachable ? null : deviceSyncState.status?.progress);
+    const meters = $derived(transferMeters(progress));
     const label = $derived(
         summary === 'paused' ? text.statusPaused
+        : summary === 'peerPaused' ? text.peerPaused
+        : summary === 'linked' ? text.stateLinked
+        : summary === 'listening' ? text.stateListening
         : summary === 'question' ? text.statusQuestion
         : summary === 'standby' ? text.statusStandby
-        : progress ? `${text.statusSyncing} · ${text.phases[progress.phase] ?? ''} ${progress.percent}%`
+        : progress ? `${text.statusSyncing} · ${describeSyncPhase(progress, text)}${meters.currentBatch ? ' · ' + text.activity.batch : ''}${meters.percent !== undefined ? ' ' + meters.percent + '%' : ''}`
         : summary === 'syncing' ? text.statusSyncing
-        : summary === 'offline' ? text.statusOffline
+        : summary === 'offline' ? deviceSyncState.unreachable ? text.activity.stale : text.statusOffline
         : summary === 'problem' ? text.statusProblem
         : text.statusSynced
     );
@@ -48,7 +53,7 @@
             settingsOpen.set(true);
         }}
     >
-        {#if summary === 'paused'}
+        {#if summary === 'paused' || summary === 'peerPaused'}
             <MoonIcon size={18} />
         {:else if summary === 'question'}
             <CloudIcon size={18} />
@@ -57,7 +62,7 @@
             <RefreshCwIcon size={18} class="animate-spin" />
         {:else if summary === 'offline'}
             <CloudOffIcon size={18} />
-        {:else if summary === 'standby'}
+        {:else if summary === 'standby' || summary === 'linked' || summary === 'listening'}
             <CloudIcon size={18} />
         {:else if summary === 'problem'}
             <CloudIcon size={18} />

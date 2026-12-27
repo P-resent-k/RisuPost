@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 mod plan;
 mod pending;
+mod copies;
 pub use pending::PendingChats;
 
 pub const MAX_ATTEMPTS: u32 = 4;
@@ -55,7 +56,24 @@ impl From<String> for SyncError {
     }
 }
 
+/// A conditional agreement is accepted against the base we compared, or
+/// against a still-current snapshot when recovering a lost acknowledgement.
+/// It never claims that a newer, unseen edit was part of the agreement.
+pub struct BaseCheck {
+    pub previous: Option<String>,
+    pub snapshot: Option<String>,
+}
+
+pub(crate) fn base_digest(base: &Base) -> String {
+    let mut pairs: Vec<_> = base.iter().map(|(id, h)| (id.as_str(), h.as_str())).collect();
+    pairs.sort_by(|a, b| super::entities::js_cmp(a.0, b.0));
+    super::entities::hash_pairs(&pairs)
+}
+
 pub trait SyncSide: Sync {
+    /// The configured peer, when known. The returned index must still
+    /// identify this device before any comparison or write.
+    fn peer_hint(&self) -> Option<&str> { None }
     fn index(&self) -> impl Future<Output = Result<IndexResult, SyncError>> + Send;
     /// Recheck an automatic exchange after reading the entities. An earlier
     /// version probe can predate a switch to asking before each sync.
@@ -64,7 +82,8 @@ pub trait SyncSide: Sync {
     }
     fn entities(&self, ids: Vec<String>) -> impl Future<Output = Result<IndexMap<String, Value>, SyncError>> + Send;
     fn apply(&self, change: Change) -> impl Future<Output = Result<ApplyResult, SyncError>> + Send;
-    fn set_base(&self, peer: &str, base: Arc<Base>) -> impl Future<Output = Result<(), SyncError>> + Send;
+    /// False means another pass superseded this one. Re-read both indexes.
+    fn set_base(&self, peer: &str, base: Arc<Base>, check: BaseCheck) -> impl Future<Output = Result<bool, SyncError>> + Send;
 }
 
 /// The local side also keeps the bases.
@@ -149,8 +168,16 @@ pub enum Outcome {
 
 pub async fn sync_once<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &SyncOpts<'_>) -> Result<Outcome, SyncError> {
     let mut attempt = 1;
+    let mut peer = remote.peer_hint().filter(|s| !s.is_empty()).map(str::to_owned);
     loop {
-        if let Some(mut out) = attempt_sync(local, remote, opts).await? {
+        (opts.on_progress)("compare", 0.0, 1.0);
+        if peer.is_none() {
+            // Discovery only. Do not compare that older frame against a
+            // receipt which may have advanced while the request was in flight.
+            peer = Some(remote.index().await?.device_id);
+        }
+        let id = peer.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| SyncError::new("missing peer id"))?;
+        if let Some(mut out) = attempt_sync(local, remote, opts, id).await? {
             match &mut out {
                 Outcome::Question { attempts, .. } | Outcome::Quiet { attempts, .. } => *attempts = attempt,
                 Outcome::Done(r) => r.attempts = attempt,
@@ -168,9 +195,9 @@ fn live_hashes(entries: &Index) -> Base {
     entries.iter().filter_map(|(id, e)| e.h.clone().map(|h| (id.clone(), h))).collect()
 }
 
-fn expectation(index: &Index, upserts: &IndexMap<String, Upsert>, removes: &[String]) -> IndexMap<String, Option<String>> {
+fn expectation(index: &Index, upserts: &IndexMap<String, Upsert>, removes: &[String], reused: &IndexSet<String>) -> IndexMap<String, Option<String>> {
     let mut expect = IndexMap::new();
-    for id in upserts.keys().chain(removes.iter()) {
+    for id in upserts.keys().chain(removes.iter()).chain(reused.iter()) {
         expect.insert(id.clone(), index.get(id.as_str()).and_then(|e| e.h.clone()));
     }
     expect
@@ -208,14 +235,18 @@ async fn after_write(side: &impl SyncSide, wrote: bool, index: Option<IndexResul
     Ok(index)
 }
 
-async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &SyncOpts<'_>) -> Result<Option<Outcome>, SyncError> {
+async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &SyncOpts<'_>, peer: &str) -> Result<Option<Outcome>, SyncError> {
     let progress = &opts.on_progress;
-    progress("compare", 0.0, 1.0);
+    // Pin the receipt BEFORE reading either index. Otherwise a concurrent
+    // pass can publish a new base between those reads and get rolled back
+    // by the older frames, even when the compare-and-set itself succeeds.
+    // A pending first-sync choice ignores a forgotten pairing's old base.
+    let original_base = if opts.first_sync.is_some() { None } else { local.get_base(peer).await? };
     let (li, ri) = tokio::join!(local.index(), remote.index());
     let (li, ri) = (li?, ri?);
-    // Re-pairing after explicitly forgetting a device can leave the old
-    // base on disk. A pending first-sync choice always starts a new pairing.
-    let original_base = if opts.first_sync.is_some() { None } else { local.get_base(&ri.device_id).await? };
+    if ri.device_id != peer || li.device_id == peer || li.device_id.is_empty() {
+        return Err(SyncError::new("unexpected sync peer"));
+    }
     let pending = opts.pending_chats.as_ref().filter(|_| {
         opts.auto.is_some() && !opts.ask && opts.decision.is_none() && opts.first_sync.is_none()
     });
@@ -232,7 +263,7 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
         })
             .await.map_err(|e| SyncError::new(e.to_string()))??
     };
-    let plan::Transfer { plan, need_local, need_remote, clock } = match action {
+    let plan::Transfer { mut plan, copy_slots, need_local, need_remote, clock } = match action {
         plan::Action::Ask { diff, stale } => return ask(&diff, &li, &ri, local, remote, stale).await,
         plan::Action::Quiet => return Ok(Some(Outcome::Quiet { peer: ri.device_id.clone(), attempts: 0 })),
         plan::Action::Transfer(transfer) => *transfer,
@@ -260,6 +291,17 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     );
     let (Some(local_values), Some(remote_values)) = (local_values?, remote_values?) else { return Ok(None) };
     progress("transfer", wanted, wanted);
+
+    let (plan, local_values, remote_values, resolved) = if copy_slots.is_empty() {
+        (plan, local_values, remote_values, copies::Resolution::default())
+    } else {
+        let prior = original_base.clone().filter(|_| opts.auto.is_some() && !opts.ask && opts.decision.is_none());
+        let prefer_local = li.device_id < ri.device_id;
+        tokio::task::spawn_blocking(move || {
+            let resolved = copies::resolve(&mut plan, copy_slots, &local_values, &remote_values, prior.as_deref(), prefer_local);
+            (plan, local_values, remote_values, resolved)
+        }).await.map_err(|e| SyncError::new(e.to_string()))?
+    };
 
     let time_of = |index: &IndexResult, id: &str| index.entries.get(id).and_then(|e| e.t);
     // When it really changed, converted to the receiving side's clock.
@@ -300,30 +342,9 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
             return Ok(None);
         };
         let loser_index = if *loser == Side::Local { &li } else { &ri };
-        let winner_index = if *loser == Side::Local { &ri } else { &li };
         let loser_id = loser_index.device_id.clone();
-        // Deterministic conflict copy UUID derived from (loser device, entity id,
-        // loser hash, winner hash) so retrying after a partial apply is idempotent
-        // and never produces duplicate conflict copies.
-        let loser_hash = loser_index.entries.get(id.as_str()).and_then(|e| e.h.as_deref()).unwrap_or("");
-        let winner_hash = winner_index.entries.get(id.as_str()).and_then(|e| e.h.as_deref()).unwrap_or("");
-        let copy_id = {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(b"risupost-conflict-copy-v1\0");
-            h.update(loser_id.as_bytes());
-            h.update([0]);
-            h.update(id.as_bytes());
-            h.update([0]);
-            h.update(loser_hash.as_bytes());
-            h.update([0]);
-            h.update(winner_hash.as_bytes());
-            let mut b = [0u8; 16];
-            b.copy_from_slice(&h.finalize()[..16]);
-            b[6] = (b[6] & 0x0f) | 0x50;
-            b[8] = (b[8] & 0x3f) | 0x80;
-            uuid::Uuid::from_bytes(b).to_string()
-        };
+        let entity_id = resolved.targets[id].clone();
+        let copy_id = entity_id.rsplit_once(':').expect("copy key").1;
         let label = (opts.copy_label)();
         let colon = id.rfind(':').unwrap();
         let from = opts.device_names.get(&loser_id).filter(|n| !n.is_empty()).cloned().unwrap_or(loser_id);
@@ -337,11 +358,10 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
             Value::Obj(o) => (**o).clone(),
             _ => Obj::new(),
         };
-        copy.insert("id", Value::from(copy_id.as_str()));
+        copy.insert("id", Value::from(copy_id));
         copy.insert("name", Value::from(format!("{name} ({label})").trim_matches(is_js_trim).to_string()));
         copy.insert("syncConflict", Value::from(marker));
         let copy = Value::from(copy);
-        let entity_id = format!("{}:{copy_id}", &id[..colon]);
         let t = time_of(loser_index, id);
         // The copy holds the loser's version: it last changed when that did.
         let m = if *loser == Side::Local { changed_of(&li, id) } else { in_local_clock(changed_of(&ri, id)) };
@@ -414,7 +434,7 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     }
     if remote_wrote {
         let remote_change = Change {
-            expect: expectation(&ri.entries, &to_remote, &remove_remote),
+            expect: expectation(&ri.entries, &to_remote, &remove_remote, &resolved.reused),
             upserts: to_remote,
             removes: remove_remote.clone(),
             guard: None,
@@ -436,7 +456,7 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
         let (ready, stopped) = (opts.ready.clone(), opts.stopped.clone());
         let guard: Option<super::store::Guard> = Some(Box::new(move || !stopped() && ready.as_ref().is_none_or(|r| r())));
         let local_change = Change {
-            expect: expectation(&li.entries, &to_local, &remove_local),
+            expect: expectation(&li.entries, &to_local, &remove_local, &resolved.reused),
             upserts: to_local,
             removes: remove_local.clone(),
             guard,
@@ -461,21 +481,36 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     let (updated_local, updated_remote) = (updated_local?, updated_remote?);
     let after = updated_local.as_ref().unwrap_or(&li);
     let remote_after = updated_remote.as_ref().unwrap_or(&ri);
-    let (agreed, diverged, base_unchanged) = {
+    if remote_after.device_id != peer || after.device_id != li.device_id {
+        return Err(SyncError::new("unexpected sync peer"));
+    }
+    let (agreed, diverged, base_unchanged, previous) = {
         let (left, right, updated, remote_updated) = (li.clone(), ri.clone(), after.clone(), remote_after.clone());
         tokio::task::spawn_blocking(move || {
             let (agreed, diverged) = plan::agreement(&left, &right, &updated, &remote_updated, original_base.as_deref());
             let unchanged = !local_wrote && !remote_wrote && original_base.as_deref() == Some(&agreed);
-            (Arc::new(agreed), diverged, unchanged)
+            // A live frame's rev is the same canonical id/hash digest.
+            // Avoid sorting an unchanged base again on a receipt retry.
+            let previous = if unchanged && diverged == 0 {
+                Some(updated.rev.clone())
+            } else {
+                original_base.as_deref().map(base_digest)
+            };
+            (Arc::new(agreed), diverged, unchanged, previous)
         }).await.map_err(|e| SyncError::new(e.to_string()))?
     };
-    if !base_unchanged {
+    // With reciprocal pairings the remote may have lost the acknowledgement
+    // of our previous write. An unchanged local base alone cannot prove the
+    // remote has it too. A settled pair skips this whole pass upstream.
+    if !base_unchanged || (diverged == 0 && remote_after.snapshot.is_some()) {
         // A lost remote acknowledgement must leave the initiating device's
         // old base intact, so the next pass retries even after both writes.
         stop_if_resting()?;
-        remote.set_base(&after.device_id, agreed.clone()).await?;
+        let remote_check = BaseCheck { previous: previous.clone(), snapshot: remote_after.snapshot.clone() };
+        if !remote.set_base(&after.device_id, agreed.clone(), remote_check).await? { return Ok(None); }
         stop_if_resting()?;
-        local.set_base(&remote_after.device_id, agreed).await?;
+        let local_check = BaseCheck { previous, snapshot: after.snapshot.clone() };
+        if !local.set_base(&remote_after.device_id, agreed, local_check).await? { return Ok(None); }
     }
     if let Some(receipts) = &opts.pending_chats { receipts.clear(); }
 

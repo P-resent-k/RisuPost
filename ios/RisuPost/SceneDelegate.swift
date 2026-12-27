@@ -36,6 +36,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        webController?.appDidEnterBackground()
         ServerHost.shared.enteredBackground(pageBusy: webController?.pageBusy ?? false)
         Notifications.shared.showProgress()
     }

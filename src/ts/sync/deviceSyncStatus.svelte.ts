@@ -12,12 +12,13 @@ export type ScreenState = 'ready' | 'busy' | 'none'
 
 export type SyncPeer = {
     id: string, name: string, url: string, urls?: string[],
-    // paused: that device rests. waiting: a question about it waits for an answer.
-    // standby: automatic sync waits until both devices are on home or sync (screens).
+    // Paused is an explicit stop. A resting screen still exchanges data.
+    // standby: automatic sync waits for a checkpoint on one of the devices.
     state: 'idle' | 'offline' | 'error' | 'paused' | 'waiting' | 'standby',
     reconnecting?: boolean,
     resting?: boolean,
     retryAttempt?: number,
+    retryAt?: number,
     stoppedAt?: SyncProgress,
     pendingFirstSync?: 'adopt-remote' | 'adopt-local' | 'merge-local' | 'merge-remote' | null,
     screens?: { here: ScreenState, there: ScreenState },
@@ -52,7 +53,7 @@ export type SyncStatus = {
     latestTransfer?: Omit<import('./transferActivity.svelte').TransferBatch, 'items'>,
     // Devices that paired with this one and sync from their side.
     inboundDevices?: number,
-    inbound?: { id: string, name: string, pairedAt?: number, lastSeenAt: number | null, paused?: boolean, resting?: boolean,
+    inbound?: { id: string, name: string, pairedAt?: number, lastSeenAt: number | null, recent?: boolean, paused?: boolean, resting?: boolean,
         // That device waits for both devices' screens (from this side: here, there).
         standby?: { here: ScreenState, there: ScreenState } | null }[],
     // Ask before applying (server/node/sync/decide.cjs) and resting.
@@ -93,13 +94,17 @@ export type SyncProgress = {
     done: number, total: number, percent: number,
     unit?: 'bytes' | 'items',
     direction?: 'send' | 'receive',
+    // done/total are cumulative source bytes. Each HTTP segment has its
+    // own wire byte count in batch, including protocol overhead.
+    segmented?: boolean,
+    segmentState?: 'retrying' | 'resuming' | 'verifying',
     batch?: { done: number, total: number },
     files?: { done: number, total: number },
 }
 
-// paused: this device rests. question: a question waits for this device's answer.
-// standby: automatic sync waits for both devices to be on the home or sync screen.
+// paused: this server's sync is paused. A resting UI does not pause it.
 export type SyncSummary = 'none' | 'synced' | 'syncing' | 'offline' | 'problem' | 'paused' | 'question' | 'standby'
+    | 'linked' | 'listening' | 'peerPaused'
 
 /** Fired on window when a sync changed this device's data after this page loaded. */
 export { SYNC_DATA_ARRIVED_EVENT } from './dataEpoch'
@@ -125,7 +130,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let inFlight: { controller: AbortController, promise: Promise<SyncStatus | null>, dirty: boolean } | undefined
 let lastStatusBody: string | undefined
 let lastSuccess = 0
-let unsupported = false
+let missingStatus = 0
 let readFailures = 0
 const statusWaiters = new Set<() => void>()
 
@@ -155,6 +160,7 @@ export function waitForSyncStatusUpdate(timeoutMs: number, signal?: AbortSignal)
 export async function syncApi(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal) {
     const buildHeaders = async (forceRefresh = false) => {
         const headers: Record<string, string> = { 'risu-auth': await forageStorage.createAuth(forceRefresh) }
+        if (signal?.aborted) throw Error('Device request cancelled')
         // Lets the server count the screens using it (the status' otherScreens).
         try {
             const { NodeStorage } = await import('../storage/nodeStorage')
@@ -170,6 +176,7 @@ export async function syncApi(path: string, body?: unknown, method = body === un
             } catch { /* fallback to server default */ }
         }
         if (body !== undefined) headers['content-type'] = 'application/json'
+        if (signal?.aborted) throw Error('Device request cancelled')
         return headers
     }
     const encodedBody = body === undefined ? undefined : JSON.stringify(body)
@@ -196,18 +203,20 @@ export async function syncApi(path: string, body?: unknown, method = body === un
     return { ok: res.ok, status: res.status, data }
 }
 
-// Also bound time spent in auth and body decoding, before/after fetch itself.
-function readWithDeadline(path: string, parent: AbortSignal, timeoutMs: number) {
+// Only for short control requests. Transfers and a manual sync may legitimately
+// outlast this deadline. Include auth and body decoding, not just fetch.
+export function syncApiWithDeadline(path: string, timeoutMs: number, body?: unknown, parent?: AbortSignal) {
+    if (parent?.aborted) return Promise.reject(Error('Device request cancelled'))
     const controller = new AbortController()
     const abort = () => controller.abort()
-    parent.addEventListener('abort', abort, { once: true })
+    parent?.addEventListener('abort', abort, { once: true })
     const timerId = setTimeout(abort, timeoutMs)
     const ended = new Promise<never>((_, reject) => {
         controller.signal.addEventListener('abort', () => reject(Error('Device read cancelled')), { once: true })
     })
-    return Promise.race([syncApi(path, undefined, 'GET', controller.signal), ended]).finally(() => {
+    return Promise.race([syncApi(path, body, undefined, controller.signal), ended]).finally(() => {
         clearTimeout(timerId)
-        parent.removeEventListener('abort', abort)
+        parent?.removeEventListener('abort', abort)
     })
 }
 
@@ -227,14 +236,14 @@ export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: n
             current.dirty = false
             try {
                 const local = typeof location !== 'undefined' && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
-                const result = await readWithDeadline('/api/sync/status', signal, local ? 4_000 : STATUS_TIMEOUT_MS)
+                const result = await syncApiWithDeadline('/api/sync/status', local ? 4_000 : STATUS_TIMEOUT_MS, undefined, signal)
                 if (signal.aborted) return null
                 if (current.dirty) continue
-                if (result.status === 404) {
-                    unsupported = true
-                    stopDeviceSyncPolling()
-                    return null
-                }
+                // A restarting server or gateway can briefly return 404.
+                // Keep a slow probe for old servers instead of permanently
+                // disabling sync until the WebView is manually reloaded.
+                missingStatus = result.status === 404 ? missingStatus + 1 : 0
+                if (missingStatus) stopWatch()
                 if (!result.ok || !('raw' in result)) throw Error('Device server unavailable')
                 const status = result.data as SyncStatus
                 Object.assign(webSession, result.host)
@@ -291,7 +300,7 @@ function watchStatus(status: SyncStatus) {
         let nextRead = 0
         while (!signal.aborted) {
             const start = performance.now()
-            const res = await readWithDeadline('/api/sync/events/' + last, signal, WATCH_TIMEOUT_MS)
+            const res = await syncApiWithDeadline('/api/sync/events/' + last, WATCH_TIMEOUT_MS, undefined, signal)
             if (!res.ok || typeof res.data?.revision !== 'number' || signal.aborted) return
             if (last === res.data.revision) {
                 if (performance.now() - start < 1_000) return
@@ -328,12 +337,18 @@ function schedulePoll() {
     if (!polling || document.visibilityState === 'hidden' || inFlight) return
     const st = deviceSyncState.status
     const unpaired = st && !st.activeDevice && !st.otherScreens && !connectedDeviceCount(st)
-    const quiet = st?.offlineHalted && !st.otherScreens && !st.syncing
-    const delay = deviceSyncState.unreachable ? RECOVERY_MS[readFailures - 1] ?? POLL_MS
+    const delay = missingStatus >= 2 && !lastSuccess ? IDLE_POLL_MS
+        : deviceSyncState.unreachable ? RECOVERY_MS[readFailures - 1] ?? POLL_MS
         : openQuestions(st).length ? QUESTION_POLL_MS
         : st?.progress || st?.transferActive || st?.peers.some(p => p.reconnecting) ? (watch ? 2_000 : 750)
-        : watch || unpaired || quiet ? IDLE_POLL_MS : POLL_MS
-    timer = setTimeout(() => { void refreshDeviceSync() }, delay)
+        : watch || unpaired ? IDLE_POLL_MS : POLL_MS
+    // Quiet probes don't spin the UI. Recheck their result once when due,
+    // even if a WebView is buffering the watch for the next full pass.
+    const nextRetry = !deviceSyncState.unreachable && !st?.paused
+        ? st?.peers.reduce((at, peer) => peer.retryAt > 0 ? Math.min(at, peer.retryAt) : at, Infinity)
+        : undefined
+    const next = Number.isFinite(nextRetry) ? Math.min(delay, Math.max(5_000, nextRetry - Date.now() + 1_000)) : delay
+    timer = setTimeout(() => { void refreshDeviceSync() }, next)
 }
 
 const onVisibility = () => {
@@ -350,7 +365,7 @@ const onVisibility = () => {
 
 /** Idempotent. Polling pauses while the page is hidden. */
 export function startDeviceSyncPolling() {
-    if (standaloneWeb || polling || unsupported || typeof window === 'undefined') return
+    if (standaloneWeb || polling || typeof window === 'undefined') return
     polling = true
     void import('./continueElsewhere.svelte').then(m => { if (polling) m.startContinueTracking() }).catch(() => {})
     void import('./screenPresence.svelte').then(m => { if (polling) m.startScreenPresence() }).catch(() => {})
@@ -366,6 +381,7 @@ export function stopDeviceSyncPolling() {
     inFlight = undefined
     lastSuccess = 0
     readFailures = 0
+    missingStatus = 0
     lastStatusBody = undefined
     notifyStatusWaiters()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
@@ -384,27 +400,45 @@ export function openQuestions(status: SyncStatus | null): SyncQuestion[] {
 // A routine version probe shouldn't flash a progress bar on the home page.
 export function showTransferProgress(status: SyncStatus | null) {
     return !!status && !status.paused && !!(status.progress || status.transferActive
-        || status.peers.some(p => p.reconnecting || p.stoppedAt))
+        || status.peers.some(p => p.reconnecting || p.retryAt || p.stoppedAt || p.state === 'offline' && p.lastError))
+}
+
+// A recent authenticated request proves the reverse route works, not that
+// both libraries agree. Prefer the server's clock, especially on the web.
+export function receivedContact(device?: NonNullable<SyncStatus['inbound']>[number]) {
+    if (!device || device.paused) return false
+    if (typeof device.recent === 'boolean') return device.recent
+    const age = Date.now() - (device.lastSeenAt ?? 0)
+    return !!device.lastSeenAt && age >= 0 && age < 60_000
 }
 
 export function summarizeDeviceSync(status: SyncStatus | null, unreachable: boolean): SyncSummary {
     if (!status) return 'none'
     if (status.paused) return 'paused'
     if (!unreachable && openQuestions(status).length > 0) return 'question'
-    if (!unreachable && (status.transferActive || status.progress || status.peers.some(p => p.reconnecting))) return 'syncing'
+    if (!unreachable && (status.transferActive || status.progress)) return 'syncing'
+    if (!unreachable && status.peers.some(p => p.reconnecting)) {
+        return status.peers.every(peer => peer.state === 'offline' && status.inbound?.some(d => d.id === peer.id && receivedContact(d)))
+            ? 'linked' : 'syncing'
+    }
     if (status.peers.length === 0) {
         // A hub only answers; the devices that paired with it do the syncing.
-        if (!status.inboundDevices) return 'none'
+        if (!status.inboundDevices && !status.inbound?.length) return 'none'
         if (unreachable) return 'offline'
-        return status.inbound?.some(device => device.standby) ? 'standby' : 'synced'
+        if (status.inbound?.length && status.inbound.every(device => device.paused)) return 'peerPaused'
+        if (status.inbound?.some(device => device.standby)) return 'standby'
+        return status.inbound?.some(receivedContact) ? 'linked' : 'listening'
     }
     if (unreachable) return 'offline'
+    if (status.peers.every(peer => peer.state === 'paused')) return 'peerPaused'
+    if (status.peers.every(peer => peer.state === 'offline' || peer.state === 'paused')) {
+        return status.inbound?.some(receivedContact) ? 'linked' : 'offline'
+    }
     if (status.peers.some(peer => peer.state === 'error' || peer.lastReport?.conflictCount || peer.lastReport?.diverged || peer.lastReport?.skipped?.length)) return 'problem'
-    // Ordinary background checks against unreachable devices stay offline.
-    if (status.peers.every(peer => peer.state === 'offline' || peer.state === 'paused')) return 'offline'
     if (status.syncing) return 'syncing'
     if (status.peers.some(peer => peer.state === 'standby') || status.inbound?.some(device => device.standby)) return 'standby'
-    if (status.peers.some(peer => peer.state !== 'offline' && !peer.lastSyncAt)) return 'syncing'
+    if (status.peers.some(peer => peer.state === 'waiting' || peer.state === 'idle' && !peer.lastSyncAt)) return 'syncing'
+    if (status.peers.some(peer => peer.state === 'offline' || peer.state === 'paused')) return 'problem'
     return 'synced'
 }
 
@@ -412,14 +446,19 @@ export function summarizeDeviceSync(status: SyncStatus | null, unreachable: bool
  * Why automatic sync waits, for the first device it waits on: the other
  * device (there) or a screen of this one (here) is busy or not open.
  */
-export function standbyReason(status: SyncStatus | null): { peerName: string, side: 'here' | 'there', why: 'busy' | 'none' } | null {
-    const peer = status?.peers.find(p => p.state === 'standby' && !p.reconnecting)
-    const inbound = peer ? undefined : status?.inbound?.find(device => device.standby)
+export function standbyReason(status: SyncStatus | null, peerId?: string): { peerName: string, side: 'here' | 'there', why: 'busy' | 'none' | 'confirm' } | null {
+    const peer = status?.peers.find(p => p.state === 'standby' && !p.reconnecting && (!peerId || p.id === peerId))
+    const inbound = peer ? undefined : status?.inbound?.find(device => device.standby && (!peerId || device.id === peerId))
     if (!peer && !inbound) return null
     const peerName = peer ? (peer.name || peer.url) : (inbound!.name || inbound!.id)
     const screens = (peer ? peer.screens : inbound!.standby) ?? { here: 'ready', there: 'busy' }
-    if (screens.there !== 'ready') return { peerName, side: 'there', why: screens.there === 'none' ? 'none' : 'busy' }
-    return { peerName, side: 'here', why: screens.here === 'none' ? 'none' : 'busy' }
+    // Standby notices are sent only when something changes. A newer rest
+    // report or checkpoint can arrive before the old notice is cleared.
+    if (screens.there !== 'ready' && !(peer?.resting || inbound?.resting)) {
+        return { peerName, side: 'there', why: screens.there === 'none' ? 'none' : 'busy' }
+    }
+    if (screens.here !== 'ready' && !status?.canSync) return { peerName, side: 'here', why: screens.here === 'none' ? 'none' : 'busy' }
+    return { peerName, side: 'there', why: 'confirm' }
 }
 
 /** Devices this one syncs with, either direction, counted once. */

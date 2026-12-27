@@ -4,7 +4,7 @@ import {
     createActivityReader, knownDevices, restoreSyncTarget, showSyncActivity, syncActivity, syncReloadTarget,
     type TransferBatch, type TransferFeed,
 } from './transferActivity.svelte'
-import type { SyncStatus } from './deviceSyncStatus.svelte'
+import type { SyncProgress, SyncStatus } from './deviceSyncStatus.svelte'
 
 vi.mock('../globalApi.svelte', () => ({ forageStorage: { createAuth: async () => 'auth' } }))
 vi.mock('../storage/nodeStorage', () => ({ NodeStorage: { currentSessionId: () => 'screen' } }))
@@ -187,6 +187,235 @@ describe('transfer detail reader', () => {
 })
 
 describe('sync details shown on this device', () => {
+    it('keeps live progress and a bounded step log during a delayed device check, then clears them on loss of authorization', async () => {
+        const target = document.createElement('div')
+        const progress: SyncProgress = { peerId: 'one', phase: 'files', direction: 'receive', done: 16384,
+            total: 65536, percent: 25, files: { done: 1, total: 4 } }
+        const feed = {
+            ...response(3, [batch({ state: 'working' })]).data,
+            inventory: { at: Date.now(), bytes: 8388608, files: 106780 },
+            steps: [{ at: Date.now(), phase: 'fileList', peerId: 'one', total: 0, files: 0 },
+                { at: -1, phase: 'invalid phase', peerId: 'one' }],
+            progress,
+        }
+        const fetcher = vi.fn().mockImplementationOnce(async () => Response.json(feed))
+            .mockImplementation(async () => new Response('', { status: 423 }))
+        vi.stubGlobal('fetch', fetcher)
+        deviceSyncState.status = { ...status, transferRevision: 2, progress: { ...progress, percent: 10 },
+            peers: [{ ...status.peers[0], state: 'offline', lastError: 'unreachable' }] }
+        deviceSyncState.unreachable = true
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await tick()
+            expect(target.textContent).toContain('마지막으로 확인한 진행 상황')
+            expect(target.textContent).toContain('10%')
+            target.querySelector('button')!.click()
+            await vi.waitFor(() => expect(target.textContent).toContain('25%'))
+            expect(target.textContent).toContain('106,780개 · 8.0 MB')
+            expect(target.textContent).toContain('파일 4개 · 64 KB')
+            expect(target.textContent).toContain('단계별 기록')
+            expect(target.querySelector('[data-testid=sync-overview]')?.textContent).toContain('파일 목록 비교')
+            expect(target.textContent).not.toContain('마지막으로 확인한 진행 상황')
+            expect(target.textContent).not.toContain('invalid phase')
+            expect(target.textContent).not.toContain('자동 재연결 대기')
+            expect(deviceSyncState.unreachable).toBe(true)
+            deviceSyncState.status = { ...deviceSyncState.status, transferRevision: 3 }
+            await vi.waitFor(() => expect(target.textContent).toContain('이전 기록일 수 있습니다'))
+            expect(target.textContent).not.toContain('주말 여행')
+            expect(target.textContent).not.toContain('106,780')
+            expect(target.textContent).not.toContain('25%')
+        } finally { await unmount(component) }
+    })
+
+    it('keeps the quiet retry time and cause visible and prioritises an incoming transfer over a failed outgoing route', async () => {
+        const target = document.createElement('div')
+        const fail = {
+            ...status.peers[0], state: 'offline' as const, retryAt: Date.now() + 15_000,
+            lastError: 'blobs/write: transfer interrupted',
+            stoppedAt: { peerId: 'one', phase: 'files' as const, percent: 31, done: 31, total: 100 },
+        }
+        deviceSyncState.status = { ...status, offlineHalted: true, peers: [fail] }
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await tick()
+            expect(target.textContent).toContain('다음 자동 연결')
+            expect(target.textContent).toContain('파일 보내기 · 데이터 전송 중 연결이 끊겼습니다.')
+            expect(target.textContent).toContain('31%')
+            deviceSyncState.status = { ...status, peers: [fail], transferActive: true,
+                inbound: [{ ...status.inbound![0], recent: true }],
+                latestTransfer: batch({ state: 'working', direction: 'receive' }) }
+            await tick()
+            expect(target.textContent).toContain('받는 중')
+            expect(target.textContent).toContain('대화 1개')
+            expect(target.textContent).not.toContain('31%')
+            expect(target.textContent).not.toContain('연결이 끊겼습니다')
+            expect(target.querySelector('[role=progressbar]')).toBeTruthy()
+            deviceSyncState.status = { ...deviceSyncState.status, transferActive: false, latestTransfer: batch() }
+            await tick()
+            expect(target.textContent).toContain('상대 기기에서 접속 확인')
+            expect(target.textContent).toContain('이 기기에 반영')
+            expect(target.textContent).toContain('이 기기에서 시작한 연결만')
+            expect(target.querySelector('[role=progressbar]')).toBeNull()
+        } finally { await unmount(component) }
+    })
+    it('explains an uncommitted write in the transfer list', async () => {
+        const target = document.createElement('div')
+        const component = mount(SyncTransferList, { target, props: {
+            status, characters: [], batches: [batch({ state: 'skipped' })],
+        } })
+        try {
+            await tick()
+            expect(target.textContent).toContain('이번 전송은 반영되지 않음')
+            expect(target.textContent).toContain('다시 비교합니다')
+            expect(target.textContent).not.toContain('이 기기에 반영')
+        } finally { await unmount(component) }
+    })
+    it('separates file comparison, overall processed bytes, the current HTTP body and final verification', async () => {
+        const target = document.createElement('div')
+        const scan = { phase: 'files' as const, peerId: 'one', percent: 0, done: 0, total: 0 }
+        deviceSyncState.status = { ...status, progress: scan }
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await tick()
+            const bar = () => target.querySelector('[role=progressbar]')
+            expect(target.textContent).toContain('파일 목록 비교 중')
+            expect(bar()?.hasAttribute('aria-valuenow')).toBe(false)
+            const files = { ...scan, percent: 60, done: 600, total: 1_000, files: { done: 6, total: 10 } }
+            deviceSyncState.status = { ...status, progress: { ...files, direction: 'send', batch: { done: 5, total: 10 } } }
+            await tick()
+            expect(target.textContent).toContain('보내기')
+            expect(target.textContent).toContain('현재 묶음 · 5 B / 10 B (50%)')
+            expect(bar()?.getAttribute('aria-valuenow')).toBe('60')
+            expect(target.querySelector('[aria-label="현재 묶음"]')?.getAttribute('aria-valuenow')).toBe('50')
+            deviceSyncState.status = { ...status, progress: { ...files, percent: 100, done: 1_000, files: { done: 10, total: 10 } } }
+            await tick()
+            expect(target.textContent).toContain('파일 전송 결과 확인 중')
+            expect(target.textContent).not.toContain('100%')
+            expect(bar()?.hasAttribute('aria-valuenow')).toBe(false)
+            expect(target.textContent).not.toContain('동기화됨')
+        } finally { await unmount(component) }
+    })
+    it('moves the main bar during a single-file download and waits for confirmation after the last byte', async () => {
+        const target = document.createElement('div')
+        const file = { phase: 'files' as const, peerId: 'one', percent: 0, done: 0, total: 4_194_304,
+            files: { done: 0, total: 1 }, direction: 'receive' as const }
+        const update = (done: number) => {
+            deviceSyncState.status = { ...status, progress: { ...file, batch: { done, total: 1_000_000 } } }
+        }
+        update(130_000)
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await tick()
+            const bar = () => target.querySelector('[role=progressbar]')
+            expect(bar()?.getAttribute('aria-valuenow')).toBe('13')
+            expect(target.textContent).not.toContain('0 B / 4.0 MB')
+            update(720_000)
+            await tick()
+            expect(bar()?.getAttribute('aria-valuenow')).toBe('72')
+            update(1_000_000)
+            await tick()
+            expect(target.textContent).toContain('저장 확인 중')
+            expect(target.textContent).not.toContain('100%')
+            expect(bar()?.hasAttribute('aria-valuenow')).toBe(false)
+        } finally { await unmount(component) }
+    })
+    it.each(['receive', 'send'] as const)('keeps one segmented file cumulative during %s, retry, resume and verification', async direction => {
+        const target = document.createElement('div')
+        const mib = 1024 * 1024
+        const file = (done: number, body?: number, segmentState?: SyncProgress['segmentState']): SyncProgress => ({
+            peerId: 'one', phase: 'files', unit: 'bytes', direction, segmented: true, segmentState,
+            done: done * mib, total: 10 * mib, percent: done * 10, files: { done: 0, total: 1 },
+            // The wire includes a small envelope in addition to the actual file bytes.
+            batch: body === undefined ? undefined : { done: body * (2 * mib + 256), total: 2 * mib + 256 },
+        })
+        const update = async (progress: SyncProgress, percent: string | null, part?: string) => {
+            deviceSyncState.status = { ...status, progress }
+            await tick()
+            expect(target.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe(percent)
+            expect(target.querySelector('[aria-label="현재 조각"]')?.getAttribute('aria-valuenow')).toBe(part)
+            expect(target.textContent).not.toMatch(/100%|동기화됨|이 기기에 반영|상대 기기에 반영/)
+        }
+        deviceSyncState.status = { ...status, progress: file(0, 0.5) }
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await update(file(0, 0.5), '0', '50')
+            expect(target.textContent).toContain(direction === 'send' ? '보내기' : '받기')
+            await update(file(0, 1), '0')
+            expect(target.textContent).not.toContain('저장 확인 중')
+            await update(file(2, 0.25), '20', '25')
+            expect(target.textContent).toContain('누적 2.0 MB / 10 MB')
+            await update(file(2, undefined, 'retrying'), '20')
+            expect(target.textContent).toContain('파일 조각 재시도 중')
+            const stoppedAt = file(2)
+            deviceSyncState.status = { ...status, peers: [{ ...status.peers[0], state: 'offline', retryAt: Date.now() + 5000, stoppedAt }] }
+            await tick()
+            expect(target.textContent).toContain('다음 자동 연결')
+            expect(target.textContent).toContain('중단된 단계')
+            expect(target.textContent).toContain('누적 2.0 MB / 10 MB')
+            await update(file(2, undefined, 'resuming'), '20')
+            expect(target.textContent).toContain(direction === 'send' ? '파일 이어 보내는 중' : '파일 이어받는 중')
+            await update(file(2, 0.5), '20', '50')
+            await update(file(4, 0), '40', '0')
+            await update(file(8, 1), '80')
+            await update(file(8, undefined, 'verifying'), '80')
+            expect(target.textContent).toContain('파일 무결성 확인 중')
+            expect(target.textContent).toContain('파일 0 / 1개')
+            await update(file(10, undefined, 'verifying'), null)
+            await update({ ...file(10), direction: undefined, files: { done: 1, total: 1 } }, null)
+            expect(target.textContent).toContain('파일 전송 결과 확인 중')
+        } finally { await unmount(component) }
+    })
+
+    it('keeps progress outside one labelled, scrollable resting history, even for a full feed', async () => {
+        const file = '긴파일명'.repeat(18) + '.webp'
+        const rows = Array.from({ length: 24 }, (_, i) => batch({
+            id: i + 1, direction: i % 2 ? 'receive' : 'send',
+            groups: [{ kind: 'assets', count: 1, remove: false }],
+            items: [{ kind: 'assets', name: file }],
+        }))
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json(response(24, rows).data)))
+        deviceSyncState.status = { ...status, progress: {
+            phase: 'files', peerId: 'one', done: 1024, total: 4096, percent: 25, files: { done: 1, total: 4 },
+        } }
+        const target = document.createElement('div')
+        document.body.appendChild(target)
+        const component = mount(RestSyncStatus, { target })
+        try {
+            const toggle = target.querySelector<HTMLButtonElement>('[data-testid=rest-sync] > button')!
+            toggle.focus()
+            toggle.click()
+            await vi.waitFor(() => expect(target.querySelectorAll('li')).toHaveLength(24))
+            expect(document.activeElement).toBe(toggle)
+            const details = target.querySelector<HTMLElement>('[data-testid=rest-sync-details]')!
+            const region = details.closest('section')!
+            expect(region.id).toBe(toggle.getAttribute('aria-controls'))
+            expect(region.getAttribute('aria-label')).toBe('전송 상세')
+            const progress = target.querySelector('[role=progressbar]')!
+            expect(progress.getAttribute('aria-valuenow')).toBe('25')
+            expect(region.contains(progress)).toBe(false)
+            expect(details.textContent).toContain('최근 10분 · 최대 24묶음 · 묶음당 16개')
+            expect(details.textContent).toContain(file)
+            expect(details.querySelector('select')).not.toBeNull()
+            expect(details.querySelector('ul')!.classList.contains('overflow-y-auto')).toBe(false)
+            const filters = details.querySelectorAll<HTMLButtonElement>('[aria-pressed]')
+            expect(filters).toHaveLength(3)
+            filters[1].focus()
+            filters[1].click()
+            await tick()
+            expect(document.activeElement).toBe(filters[1])
+            expect(details.querySelectorAll('li')).toHaveLength(12)
+            expect(filters[1].getAttribute('aria-pressed')).toBe('true')
+            toggle.focus()
+            toggle.click()
+            await tick()
+            expect(document.activeElement).toBe(toggle)
+            expect(toggle.hasAttribute('aria-controls')).toBe(false)
+            expect(target.contains(region)).toBe(false)
+        } finally {
+            await unmount(component)
+            target.remove()
+        }
+    })
     it('shows inbound batch bytes, the last interruption and names from the resting screen using GET only', async () => {
         const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json(response().data))
         vi.stubGlobal('fetch', fetch)
@@ -275,6 +504,7 @@ describe('sync details shown on this device', () => {
             const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!
             await vi.waitFor(() => expect(dialog()?.textContent).toContain('연우 · 주말 여행'))
             expect(dialog().textContent).toContain('동기화 상세')
+            expect(dialog().querySelector('ul')!.classList.contains('overflow-y-auto')).toBe(true)
             expect(dialog().textContent).toContain('파일 2 / 8개')
             expect(dialog().querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('25')
             deviceSyncState.status = { ...status, transferRevision: 2 }

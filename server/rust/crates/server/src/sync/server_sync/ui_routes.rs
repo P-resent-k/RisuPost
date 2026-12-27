@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod status;
+
 // ── routes this device's own UI calls ──
 
 pub(super) async fn events_route(Extension(r): Extension<SyncRef>, Path(last): Path<u64>, req: Request) -> Resp {
@@ -24,31 +26,13 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         .filter(|v| !resting && !v.is_empty() && v.len() <= 128)
         .unwrap_or("")
         .to_string();
+    let mut snapshot = match s.blocking(|s| status::Snapshot::read(s.kv())).await {
+        Ok(snapshot) => snapshot,
+        Err(e) => return err_resp(e),
+    };
     let now = crate::auth::now_ms();
-    let (mode, last_used, paused, epoch, undo, peers, tokens, mut active, mut owner, devices, devices_epoch) = s
-        .blocking(|s| {
-            (
-                s.sync_mode(),
-                s.last_used_at(),
-                s.paused_since(),
-                s.meta("epoch").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                s.undo_state(),
-                s.get_peers(),
-                s.meta("tokens").filter(|t| t.is_obj()).unwrap_or_else(Value::new_obj),
-                s.meta("activeDevice"),
-                s.meta("activeScreen"),
-                s.other_rows(),
-                s.meta("devicesEpoch").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            )
-        })
-        .await;
-    if !s.is_offline_halted() {
-        s.probe_activation(&peers, false);
-    }
-    let ask = mode == "ask";
     let (screen_now, can_sync) = s.availability();
-    let handoff_ready = active.as_ref().is_some_and(|a| !a.has("from") || s.received(a));
-    let (other_screens, has_other_live) = {
+    let other_screens = {
         let mut vol = s.vol.lock_or_recover();
         if resting {
             vol.screens.shift_remove(&screen);
@@ -56,50 +40,20 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
             vol.screens.insert(screen.clone(), now);
         }
         vol.screens.retain(|_, seen| now - *seen <= SCREEN_SEEN_MS);
-        let others = vol.screens.keys().filter(|id| **id != screen).count();
-        let other_live = vol.presence.has_other_live_screen(&screen, now as f64);
-        (others, other_live)
+        vol.screens.keys().filter(|id| **id != screen).count()
     };
-    // Reopening the last active device after closing the app/tab creates a new
-    // per-tab screenId (sessionStorage is cleared). Atomically adopt it when no
-    // other live tab or active writer session holds this device, so the user
-    // never gets trapped on the "resting" screen on their own active device
-    // (including when sync is locally paused).
-    let active_writer = s.state.session_lock.active_id();
-    let other_writer_active = active_writer.as_deref().is_some_and(|a| !a.is_empty() && a != screen)
-        || (!s.state.session_lock.is_idle() && active_writer.as_deref() != Some(screen.as_str()));
-    if !activation_screen.is_empty()
-        && !has_other_live
-        && !other_writer_active
-        && handoff_ready
-        && active.as_ref().and_then(|a| a.get("id").as_str()) == Some(s.device_id.as_str())
-        && owner.as_ref().and_then(|v| v.as_str()) != Some(activation_screen.as_str())
-    {
-        let next_owner = activation_screen.clone();
-        let expected_owner = owner.as_ref().and_then(|v| v.as_str()).map(str::to_string);
-        let (fresh_active, fresh_owner, adopted) = s
-            .blocking(move |s| {
-                let _g = s.meta_lock.lock_or_recover();
-                let cur_active = s.meta("activeDevice");
-                let cur_owner = s.meta("activeScreen");
-                let still_ours = cur_active.as_ref().and_then(|a| a.get("id").as_str()) == Some(s.device_id.as_str());
-                let still_ready = cur_active.as_ref().is_some_and(|a| !a.has("from") || s.received(a));
-                let owner_unchanged = cur_owner.as_ref().and_then(|v| v.as_str()) == expected_owner.as_deref();
-                if still_ours && still_ready && owner_unchanged {
-                    let val = Value::from(next_owner.as_str());
-                    s.set_meta("activeScreen", &val);
-                    (cur_active, Some(val), true)
-                } else {
-                    (cur_active, cur_owner, false)
-                }
-            })
-            .await;
-        active = fresh_active;
-        owner = fresh_owner;
-        if adopted {
-            s.notify_ui();
-        }
+    if snapshot.can_adopt(&s, &screen, &activation_screen) {
+        snapshot = match s.blocking(move |s| snapshot.adopt(s, &screen, &activation_screen)).await {
+            Ok(fresh) => fresh,
+            Err(e) => return err_resp(e),
+        };
     }
+    let handoff_ready = snapshot.handoff_ready(&s);
+    let status::Snapshot { mode, last_used, paused, epoch, undo, peers, tokens, active, owner, devices, devices_epoch } = snapshot;
+    if !s.is_offline_halted() {
+        s.probe_activation(&peers, false);
+    }
+    let ask = mode == "ask";
     let questions = s.question_list(&peers, &tokens);
     let vol = s.vol.lock_or_recover();
     let peer_list: Vec<Value> = peers
@@ -126,6 +80,12 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
                         }
                     }
                     if matches!(st.get("state").as_str(), Some("offline" | "error")) {
+                        if paused.is_none() {
+                            if let Some(at) = vol.retries.get(pid).and_then(|r| r.next_quiet_at()) {
+                                let remaining = at.saturating_duration_since(Instant::now()).as_millis() as f64;
+                                e.set("retryAt", Value::Num(now as f64 + remaining));
+                            }
+                        }
                         if let Some(p) = vol.retries.get(pid).and_then(|r| r.stopped.as_ref()) {
                             e.set("stoppedAt", p.clone());
                         }
@@ -144,6 +104,7 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
                     jsobj! {
                         "id" => d.get("deviceId").clone(), "name" => d.get("name").clone(), "pairedAt" => d.get("pairedAt").clone(),
                         "lastSeenAt" => vol.inbound_seen.get(did).map(|t| Value::Num(*t)).unwrap_or(Value::Null),
+                        "recent" => vol.inbound_seen.get(did).is_some_and(|t| now as f64 - t < 60_000.0),
                         "paused" => vol.inbound_paused.contains(did),
                         "resting" => vol.resting_peers.contains(did) && now as f64 - vol.inbound_seen.get(did).copied().unwrap_or(0.0) < 60_000.0,
                         // Waiting for both devices' screens; only while that device keeps calling.
@@ -168,7 +129,7 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         "lastUsedAt" => last_used.map(Value::Num).unwrap_or(Value::Null),
         "paused" => match paused { Some(at) => jsobj! {"at" => at}, None => Value::Null },
         "activeDevice" => active.unwrap_or(Value::Null),
-        "activeScreen" => owner.unwrap_or(Value::Null),
+        "activeScreen" => owner,
         "otherScreens" => other_screens as f64,
         "questions" => Value::from(questions),
         "progress" => vol.transfers.view(vol.progress.as_ref()),
@@ -347,11 +308,17 @@ pub(super) async fn peers_delete(Extension(r): Extension<SyncRef>, Path(id): Pat
             peers.as_obj().map(|o| o.len()).unwrap_or(0)
         })
         .await;
+    forget_pair(&s, id, remaining_peers == 0);
+    json_resp(200, jsobj! {"ok" => true})
+}
+
+pub(super) fn forget_pair(s: &Sync, id: String, last: bool) {
     s.cache.lock_or_reset().exchange.forget(&id);
     let mut vol = s.vol.lock_or_recover();
     if let Some((_, _, task)) = vol.watching.remove(&id) { task.abort(); }
     if let Some(task) = vol.reconnecting.remove(&id) { task.abort(); }
     vol.retries.remove(&id);
+    vol.turns.forget(&id);
     vol.pending_chats.remove(&id);
     vol.verified.remove(&id);
     vol.activity.forget(&id);
@@ -366,13 +333,15 @@ pub(super) async fn peers_delete(Extension(r): Extension<SyncRef>, Path(id): Pat
     vol.snoozed.remove(&format!("out:{id}"));
     vol.questions.shift_remove(&id);
     vol.decisions.remove(&id);
-    if remaining_peers == 0 {
+    if vol.progress.as_ref().is_some_and(|p| p.get("peerId").as_str() == Some(&id)) {
+        vol.progress = None;
+    }
+    if last {
         vol.offline_halted = false;
         vol.offline_strikes = 0;
     }
     drop(vol);
     s.notify_ui();
-    json_resp(200, jsobj! {"ok" => true})
 }
 
 pub(super) async fn peers_urls(Extension(r): Extension<SyncRef>, Path(id): Path<String>, req: Request) -> Resp {
@@ -436,7 +405,7 @@ pub(super) async fn run_route(Extension(r): Extension<SyncRef>, req: Request) ->
     if let Err(e) = locked_refusal(&s) {
         return e;
     }
-    if s.blocking(|s| s.paused_since()).await.is_some() {
+    if s.updating() || s.blocking(|s| s.paused_since()).await.is_some() {
         return json_resp(409, jsobj! {"error" => "This device is resting.", "code" => "SYNC_PAUSED"});
     }
     // Normal UI requests check live versions. Keep the original full
@@ -454,9 +423,13 @@ pub(super) async fn run_route(Extension(r): Extension<SyncRef>, req: Request) ->
     // both sides *before* the user's save or mode change. Join that pass,
     // then require one that began after the request. Preserve any useful
     // work it already did in the response.
-    let running = s.running.lock_or_recover().clone();
-    let previous = match running { Some(r) => r.await, None => Value::Null };
-    let reports = s.sync_all().await;
+    let (previous, reports) = s.manual_pass(quick).await;
+    if let Err(e) = locked_refusal(&s) {
+        return e;
+    }
+    if s.updating() || s.blocking(|s| s.paused_since()).await.is_some() {
+        return json_resp(409, jsobj! {"error" => "Sync is paused.", "code" => "SYNC_PAUSED"});
+    }
     let mut out = Obj::new();
     let mut failures = Obj::new();
     if let Some(o) = reports.as_obj() {
@@ -474,7 +447,8 @@ pub(super) async fn run_route(Extension(r): Extension<SyncRef>, req: Request) ->
             let prior = previous.get(k);
             let stale_question = prior.get("question").truthy() && !vol.questions.contains_key(k.as_str());
             let keep = prior.truthy() && !prior.get("standby").truthy() && !stale_question;
-            out.insert(k.clone(), if v.truthy() { summarize(v) } else if keep { summarize(prior) } else { Value::Null });
+            let latest = after_recheck(prior, v);
+            out.insert(k.clone(), if latest.truthy() { summarize(latest) } else if keep { summarize(prior) } else { Value::Null });
         }
     }
     json_resp(200, jsobj! {"ok" => failures.is_empty(), "reports" => Value::from(out), "failures" => Value::from(failures)})
@@ -599,6 +573,7 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     let s = sync_or_resp!(r);
     check_auth!(s, req.headers());
     let id = header_str(req.headers(), "x-session-id").unwrap_or("").to_string();
+    let page = header_str(req.headers(), "x-risu-boot-id").unwrap_or("").to_string();
     let (_, body) = match read_json(req).await {
         Ok(v) => v,
         Err(e) => return e,
@@ -612,6 +587,38 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     let before = s.availability();
     let serial = body.get("serial").as_f64().filter(|v| v.is_finite() && *v > 0.).unwrap_or(0.);
     let flushed = body.get("flushed").as_bool() == Some(true);
+    // Enter the editor from a ready home screen. Resolve any in-flight
+    // automatic commit and mark the screen busy under the same queue. If
+    // the old page missed a change, leave it on Home to accept the exact
+    // update first. This cannot grant a writer lock or accept a new view.
+    if let Some(expected) = body.get("editEpoch").as_f64().filter(|_| screen == "other" && serial > 0. && !flushed) {
+        let sync = s.clone();
+        let (epoch, entered, moved) = s.state.with_db(move |_, _| {
+            let epoch = sync.meta("epoch").and_then(|v| v.as_f64()).unwrap_or(0.);
+            if epoch != expected { return (epoch, false, false); }
+            let mut vol = sync.vol.lock_or_recover();
+            let moved = vol.presence.report(id.clone(), "other", now_ms(), serial, false);
+            let entered = vol.presence.is_editing(&id, serial);
+            (epoch, entered, moved)
+        }).await;
+        if moved { s.notice_soon(); }
+        return json_resp(200, jsobj! {"ok" => true, "dataEpoch" => epoch, "editReady" => entered});
+    }
+    let saved = flushed && body.get("saved").as_bool() == Some(true);
+    if saved {
+        // A previously started file listing can predate this chat POST, or
+        // the peer may be unreachable. The acknowledgement of this completed
+        // save must stand on its own, even if the app is killed immediately.
+        // Join the storage queue before publishing readiness. This also waits
+        // for a write that just took the debounce timer. Ordinary presence
+        // heartbeats never take this path.
+        if let Err(e) = locked_refusal(&s) {
+            return e;
+        }
+        if let Err(e) = s.state.with_db(|ctx, st| ctx.flush_pending(st)).await {
+            return json_resp(500, jsobj! {"error" => e.message.as_str(), "code" => "SYNC_SAVE_FAILED"});
+        }
+    }
     // On the wire this remains a busy screen for all older clients.
     let source = screen == "other" && flushed && serial > 0.0 && body.get("sendOnly").as_bool() == Some(true);
     let resting = flushed && serial > 0. && matches!(screen.as_str(), "home" | "hidden") && body.get("resting").as_bool() == Some(true);
@@ -619,15 +626,23 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     if flushed && screen != "hidden" && s.state.session_lock.active_id().as_deref() == Some(id.as_str()) {
         s.vol.lock_or_recover().presence.writer_ready(&id);
     }
-    let moved = s.vol.lock_or_recover().presence.report(id, kind, now_ms(), serial, flushed);
+    let moved = s.vol.lock_or_recover().presence.report(id.clone(), kind, now_ms(), serial, flushed);
+    // Install the screen's actual state BEFORE releasing its startup guard.
+    if serial > 0.0 { s.state.session_lock.finish_loading(&id, &page); }
     let (now, can_sync) = s.availability();
-    let (paused, has_peers, epoch, devices_epoch) = s
-        .blocking(|s| {
+    let (paused, has_peers, epoch, devices_epoch, changed) = s
+        .blocking(move |s| {
+            let paused = s.paused_since().is_some();
+            let has_peers = s.get_peers().as_obj().is_some_and(|o| !o.is_empty());
+            let changed = can_sync && !paused && !s.locked() && !s.updating()
+                && (has_peers || s.meta("tokens").is_some_and(|v| v.as_obj().is_some_and(|o| !o.is_empty())))
+                && s.observe_ready_change();
             (
-                s.paused_since().is_some(),
-                s.get_peers().as_obj().map(|o| !o.is_empty()).unwrap_or(false),
+                paused,
+                has_peers,
                 s.meta("epoch").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 s.meta("devicesEpoch").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                changed,
             )
         })
         .await;
@@ -635,7 +650,6 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     // pass dates what changed). Otherwise date what changed on the screen left.
     let resume = body.get("resume").as_bool() == Some(true);
     let network_online = body.get("networkOnline").as_bool() == Some(true);
-    let saved = flushed && body.get("saved").as_bool() == Some(true);
     // A phone can miss the network-online event, even if the app remained
     // open. A completed save or entering rest can also wake a halted link.
     // Never restart discovery on an ordinary heartbeat or on each keystroke.
@@ -645,14 +659,17 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
         if retry { vol.last_activity_retry = Some(Instant::now()); }
         retry
     };
-    if (network_online || retry) && !paused {
+    if network_online && !paused {
+        s.wake_after_route_change();
+    } else if retry {
         s.resume_offline_search();
-        if network_online { s.vol.lock_or_recover().network_restored = true; }
+    } else if !paused && has_peers && now == "ready" && can_sync && (!before.1 || moved) {
+        s.shorten_quiet_backoff();
     }
     let halted = s.is_offline_halted();
-    let arrived = (can_sync && (!before.1 || moved || saved)
+    let arrived = (can_sync && (!before.1 || moved || saved || changed)
         || source && (moved || saved) && s.source_only()) && !paused;
-    if !paused && (arrived || resume || network_online || retry) {
+    if !paused && (arrived || resume || retry) {
         s.notify_peers();
         if has_peers && !halted { s.pass_wake.notify_one(); }
     }
@@ -660,7 +677,8 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     // so conflict ordering preserves real edit timestamps once reconnected.
     if moved && !(arrived && has_peers && !halted) { s.notice_soon(); }
     let syncing = s.running.lock_or_recover().is_some();
-    json_resp(200, jsobj! {"ok" => true, "screen" => now, "canSync" => can_sync, "dataEpoch" => epoch, "devicesEpoch" => devices_epoch, "syncing" => syncing})
+    let event_revision = *s.ui_event.borrow();
+    json_resp(200, jsobj! {"ok" => true, "screen" => now, "canSync" => can_sync, "dataEpoch" => epoch, "devicesEpoch" => devices_epoch, "syncing" => syncing, "eventRevision" => event_revision as f64})
 }
 
 /// Never change the user's persistent pause, pairing or active device.

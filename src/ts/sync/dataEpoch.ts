@@ -21,6 +21,8 @@ export class DataEpoch {
 
     // Observing or announcing an arrival never changes the snapshot on
     // screen. Without a definitive first-read header we must reload.
+    get displayedEpoch() { return this.loaded }
+
     isLoaded(epoch: number | undefined) {
         return this.loaded !== null && this.loaded === epoch && (this.latest === null || this.latest <= epoch)
     }
@@ -66,12 +68,28 @@ function readCarriedEpoch(): number | null {
 
 export const dataEpoch = new DataEpoch(typeof window === 'undefined' ? null : readCarriedEpoch())
 export const SYNC_DATA_ARRIVED_EVENT = 'risu-sync-data-arrived'
+let arrivalsReady = false
+let unversionedArrival = false
+
+/** A completed local apply (including undo) must use the same save/edit
+ * guard as an incoming sync. An old server may lack revision numbers. */
+export function reportAppliedSync(epoch?: number) {
+    if (Number.isSafeInteger(epoch) && epoch >= 0) dataEpoch.observe(epoch)
+    else if (arrivalsReady) window.dispatchEvent(new CustomEvent(SYNC_DATA_ARRIVED_EVENT))
+    else unversionedArrival = true
+}
 
 /** Called after the save loop has installed its unsaved-edit guard. */
 export function listenForSyncArrivals() {
+    arrivalsReady = true
     dataEpoch.listen(epoch => {
+        unversionedArrival = false
         // Older servers do not yet include the epoch with a database read.
         try { sessionStorage.setItem(EPOCH_KEY, JSON.stringify({ epoch, at: Date.now() })) } catch { /* best effort */ }
         window.dispatchEvent(new CustomEvent(SYNC_DATA_ARRIVED_EVENT, { detail: { epoch } }))
     })
+    if (unversionedArrival) {
+        unversionedArrival = false
+        reportAppliedSync()
+    }
 }

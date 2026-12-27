@@ -309,6 +309,10 @@ export class NodeStorage{
     /** This page's writer-lock id (device sync counts screens and releases the lock with it). */
     static currentSessionId(): string { return NodeStorage.sessionId }
 
+    // Unlike the writer session, this must change on every reload. A late
+    // pagehide from the previous document cannot speak for a starting page.
+    static readonly bootPageId = mintWriterSessionId()
+
     _lastDbEtag: string | null = null
 
     private _lastDbWriteDiagnostics: PatchHashDiagnostics | null = null
@@ -361,6 +365,7 @@ export class NodeStorage{
                 headers: {
                     'risu-auth': await this.createAuth(),
                     'x-session-id': NodeStorage.sessionId,
+                    'x-risu-boot-id': NodeStorage.bootPageId,
                 },
             }, async (res) => res.ok)
             if (registered) {
@@ -675,6 +680,7 @@ export class NodeStorage{
         }
         const isMainDb = key === 'database/database.bin'
         if (isMainDb) headers['x-risu-sync-epoch'] = '1'
+        if (boot && isMainDb) headers['x-risu-boot-id'] = NodeStorage.bootPageId
         const shell = (globalThis as { __RISUPOST_SHELL__?: { token?: string } }).__RISUPOST_SHELL__
         const token = boot && isMainDb && this._bootFlags && typeof shell?.token === 'string' ? shell.token : ''
         const cached = token ? await readBootView(token) : null
@@ -776,7 +782,7 @@ export class NodeStorage{
         const data = await authRequest('/api/shell-login', {
             method: 'POST',
             body: JSON.stringify(boot ? { token, sessionId: NodeStorage.sessionId } : { token }),
-            headers: { 'content-type': 'application/json' },
+            headers: { 'content-type': 'application/json', ...(boot ? { 'x-risu-boot-id': NodeStorage.bootPageId } : {}) },
         }, async (res) => res.ok ? await res.json() : null)
         if (!data?.token) return false
         this.cachedJwt = { token: data.token, expiresAt: Date.now() + 5 * 60 * 1000 }
@@ -1708,13 +1714,8 @@ export class NodeStorage{
     // ── Chat content (runtime lazy load) ────────────────────────────────────
 
     async fetchChatContent(chaId: string, chatIndex: number, chatId: string): Promise<any | null> {
-        const da = await this.authFetchGetWithFirstByteTimeout(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, {
-            headers: { 'x-chat-id': chatId },
-        })
-        if (da.status === 404) return null
-        if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
-        const buffer = new Uint8Array(await da.arrayBuffer())
-        return normalizeChat(await decodeRisuSave(buffer))
+        const result = await this.fetchChatContentDelta(chaId, chatIndex, chatId, null)
+        return result?.chat ?? null
     }
 
     /**
@@ -1732,7 +1733,14 @@ export class NodeStorage{
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const deltaHeader = da.headers.get('x-chat-delta-base')
-        const deltaBase = deltaHeader !== null && base && Number(deltaHeader) === base.count ? base.count : null
+        if (deltaHeader !== null && (!base || deltaHeader !== String(base.count))) {
+            // A partial body cannot be used as a full chat. Retry once
+            // without a prefix, then surface a protocol error to hydration.
+            void da.body?.cancel().catch(() => {})
+            if (base) return this.fetchChatContentDelta(chaId, chatIndex, chatId, null)
+            throw new Error('Unexpected chat delta on full request')
+        }
+        const deltaBase = deltaHeader === null ? null : base!.count
         const buffer = new Uint8Array(await da.arrayBuffer())
         return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
     }

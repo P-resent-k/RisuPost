@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { REPO, SERVER_ENTRY, freePort } from './helpers'
+import { observeFileRequest, type FileObserver } from './sync-file-wire'
 
 const require = createRequire(import.meta.url)
 const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash } = require('../../../../test/compat/helpers/risusave.cjs')
@@ -34,18 +35,34 @@ class Device {
         readonly env: Record<string, string> = {}) {}
     get url() { return `http://127.0.0.1:${this.port}` }
 
-    async start() {
-        this.process = spawn(process.execPath, [SERVER_ENTRY], {
+    async start(direct = false) {
+        // A crash test needs a handle to the Rust child itself. Killing the
+        // launcher only closes its stdin, which lets Rust flush before exit.
+        const bin = direct ? process.env.RISUPOST_TEST_SERVER_BIN : process.execPath
+        const overrides: Record<string, string> = {}
+        if (!bin) throw new Error('RISUPOST_TEST_SERVER_BIN is required')
+        if (direct) {
+            for (const part of (process.env.RISUPOST_TEST_SERVER_ENV_RUST ?? '').split(';')) {
+                const i = part.indexOf('=')
+                if (i > 0) overrides[part.slice(0, i).trim()] = part.slice(i + 1)
+            }
+            overrides.RISUPOST_EXIT_ON_STDIN_CLOSE = '1'
+        }
+        this.process = spawn(bin, direct ? [] : [SERVER_ENTRY], {
             cwd: this.dir,
             env: {
                 ...process.env,
+                ...overrides,
                 PORT: String(this.port),
                 POCKETRISU_HOST: '127.0.0.1',
+                // Include the secondary LAN listener and discovery sockets.
+                RISUPOST_SYNC_LOOPBACK_ONLY: '1',
                 POCKETRISU_APP_ROOT: repo,
+                RISUPOST_DEFAULT_DATA_DIR: this.dir,
                 POCKETRISU_DEVICE_NAME: this.name,
-                // The test drives every pass itself.
+                // Only tests exercising periodic recovery opt into short intervals.
                 POCKETRISU_SYNC_INTERVAL_MS: '3600000',
-                POCKETRISU_SYNC_DISCOVERY_PORT: String(this.discoveryPort),
+                POCKETRISU_SYNC_DISCOVERY_PORT: (direct && process.env.RISUPOST_TEST_DISCOVERY_PORT) || String(this.discoveryPort),
                 POCKETRISU_SYNC_RELOCATE_INTERVAL_MS: '0',
                 RISU_UPDATE_CHECK: 'false',
                 RISU_TUNNEL_DISABLED: 'true',
@@ -66,6 +83,17 @@ class Device {
             if (this.process.exitCode !== null || Date.now() > deadline) throw new Error(`${this.name} did not start:\n${this.log}`)
             await new Promise(resolve => setTimeout(resolve, 150))
         }
+    }
+
+    async crash() {
+        const child = this.process
+        if (!child || child.spawnfile !== process.env.RISUPOST_TEST_SERVER_BIN || child.exitCode !== null) {
+            throw new Error('Expected a live direct test server')
+        }
+        const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
+        expect(child.kill('SIGKILL')).toBe(true)
+        await exited
+        this.process = null
     }
 
     async stop() {
@@ -141,7 +169,7 @@ class Device {
         expect(response.status).toBe(200)
     }
 
-    async writeKey(key: string, value: Buffer) {
+    async writeKey(key: string, value: Buffer<ArrayBuffer>) {
         const response = await this.call('/api/write', {
             method: 'POST', headers: { 'file-path': hex(key), 'content-type': 'application/octet-stream' }, body: value,
         })
@@ -403,20 +431,52 @@ it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))('transfers on
 
 type InterceptAction = (() => Promise<void>) | 'disconnect' | 'cut-link' | 'gateway' | { during: () => Promise<void> }
 type InterceptNext = (url: string, action: InterceptAction) => void
+type TestLink = {
+    intercept: InterceptNext
+    pairBack: () => Promise<void>
+    observe: (observer: FileObserver) => void
+    policyChecks: () => number
+    reconnect: () => void
+    linkDown: () => boolean
+    cut: (to?: Device) => void
+    failedProbes: () => number
+}
 
 // Delay one peer response during a competing edit, or lose it after the
 // server has already handled the request and may have committed the write.
 async function withSyncInterception(test: (home: Device, phone: Device, intercept: InterceptNext, policyChecks: () => number, reconnect: () => void, linkDown: () => boolean) => Promise<void>) {
+    await withRoutedPair({}, async (home, phone, link) => {
+        await phone.run()
+        expect(link.policyChecks()).toBe(0)
+        await test(home, phone, link.intercept, link.policyChecks, link.reconnect, link.linkDown)
+    })
+}
+
+async function withRoutedPair(options: { reciprocal?: boolean | 'deferred', intervalMs?: number, legacyFiles?: boolean, crashTest?: boolean },
+    test: (home: Device, phone: Device, link: TestLink) => Promise<void>) {
     const root = mkdtempSync(path.join(tmpdir(), 'risupost-policy-'))
     const discovery = await freePort()
-    const home = new Device('home', mkdtempSync(path.join(root, 'home-')), await freePort(), discovery)
-    const phone = new Device('phone', mkdtempSync(path.join(root, 'phone-')), await freePort(), discovery)
+    const env: Record<string, string> = options.intervalMs ? {
+        POCKETRISU_SYNC_INTERVAL_MS: String(options.intervalMs),
+        POCKETRISU_SYNC_RELOCATE_INTERVAL_MS: '60000',
+    } : {}
+    const home = new Device('home', mkdtempSync(path.join(root, 'home-')), await freePort(), discovery, env)
+    const phone = new Device('phone', mkdtempSync(path.join(root, 'phone-')), await freePort(), discovery, env)
     const port = await freePort()
     let pending: { url: string, action: InterceptAction } | undefined
+    let observer: FileObserver | undefined
     let policyChecks = 0
+    let failedProbes = 0
     let failed: unknown
     let disconnected: false | 'disconnect' | 'cut-link' = false
-    const proxy = createServer((req, res) => {
+    let blocked: Device | undefined
+    const cut = (to?: Device) => {
+        disconnected = 'cut-link'
+        blocked = to
+        if (!to || to === home) proxy.closeAllConnections()
+        if (!to || to === phone) reverse?.closeAllConnections()
+    }
+    const route = (to: Device) => createServer((req, res) => {
         const unavailable = () => {
             if (disconnected === 'cut-link') return res.destroy()
             res.writeHead(502, { 'content-type': 'application/json' })
@@ -424,7 +484,8 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
         }
         // A watch can start a pass before the manual request. Keep the link
         // down across both passes until the caller observes the interruption.
-        if (disconnected) {
+        if (disconnected && (!blocked || blocked === to)) {
+            if (req.url === '/api/sync/hello' || req.url?.startsWith('/api/sync/version')) failedProbes++
             req.resume()
             return unavailable()
         }
@@ -434,10 +495,22 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
             return unavailable()
         }
         if (req.url === '/api/sync/version?automatic=1') policyChecks++
+        if (options.legacyFiles) delete req.headers['x-risu-blob-segments']
+        if (observer && (req.url === '/api/sync/blobs/read' || req.url === '/api/sync/blobs/write' ||
+            (observer.versions && req.url === '/api/sync/version'))) {
+            void observeFileRequest(observer, to, req, res).catch(error => { failed ??= error; res.destroy() })
+            return
+        }
+        // A segmented file starts with small head/status messages on the
+        // very same URL. Throttle the actual bytes, not that handshake.
+        const segment = req.headers['x-risu-blob-segment'] === '1'
         const slow = pending && req.url === pending.url && typeof pending.action === 'object' ? pending.action : null
-        if (slow) pending = undefined
-        const target = request({ hostname: '127.0.0.1', port: home.port, path: req.url, method: req.method, headers: req.headers }, reply => {
-            if (slow && req.url?.endsWith('/read')) {
+        const slowWrite = slow && req.url?.endsWith('/write') && (!segment || Number(req.headers['content-length']) > 128 * 1024)
+        if (slowWrite) pending = undefined
+        const target = request({ hostname: '127.0.0.1', port: to.port, path: req.url, method: req.method, headers: req.headers }, reply => {
+            reply.on('error', () => res.destroy())
+            if (slow && req.url?.endsWith('/read') && (!segment || Number(reply.headers['content-length']) > 128 * 1024)) {
+                pending = undefined
                 res.writeHead(reply.statusCode!, reply.headers)
                 reply.once('data', chunk => {
                     reply.pause()
@@ -447,6 +520,7 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
                 return
             }
             const forward = () => { res.writeHead(reply.statusCode!, reply.headers); reply.pipe(res) }
+            if (slow && segment) return forward()
             if (pending && req.url === pending.url) {
                 const { action } = pending
                 pending = undefined
@@ -455,7 +529,7 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
                     if (reply.statusCode !== 200) failed = new Error(`${req.url} returned ${reply.statusCode} before disconnect`)
                     disconnected = action
                     reply.resume()
-                    if (action === 'cut-link') proxy.closeAllConnections()
+                    if (action === 'cut-link') cut()
                     return unavailable()
                 }
                 void action().catch(e => { failed = e }).then(forward)
@@ -464,7 +538,7 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
         req.on('error', () => target.destroy())
         res.on('close', () => target.destroy())
         target.on('error', () => res.destroy())
-        if (slow && req.url?.endsWith('/write')) {
+        if (slow && slowWrite) {
             req.once('data', chunk => {
                 req.pause()
                 target.write(chunk)
@@ -472,33 +546,523 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
             })
         } else req.pipe(target)
     })
+    const proxy = route(home)
+    const reverse = options.reciprocal ? route(phone) : null
     try {
         await new Promise<void>((ok, fail) => proxy.once('error', fail).listen(port, '127.0.0.1', ok))
-        await Promise.all([home.start(), phone.start()])
+        await Promise.all([home.start(options.crashTest), phone.start(options.crashTest)])
         await Promise.all([home.login(), phone.login()])
         await home.writeDb(seedDb())
         const pair = await phone.json('/api/sync/peers', { url: 'http://127.0.0.1:' + port, password: PASSWORD, firstSync: 'adopt-remote' })
         expect(pair.status).toBe(200)
-        await phone.run()
-        expect(policyChecks).toBe(0)
-        await test(home, phone, (url, action) => { pending = { url, action } }, () => policyChecks, () => {
-            expect(disconnected, `Expected to intercept ${pending?.url}`).toBeTruthy()
-            disconnected = false
-        }, () => !!disconnected)
+        const pairBack = async () => {
+            if (!reverse) throw new Error('Test needs a reverse route')
+            const backPort = await freePort()
+            await new Promise<void>((ok, fail) => reverse.once('error', fail).listen(backPort, '127.0.0.1', ok))
+            const back = await home.json('/api/sync/peers', { url: 'http://127.0.0.1:' + backPort, password: PASSWORD, firstSync: 'merge-local' })
+            expect(back.status).toBe(200)
+            for (const d of [home, phone]) {
+                const { peers, inbound } = (await d.json('/api/sync/status')).body
+                expect(inbound.map((p: any) => p.id)).toEqual([peers[0].id])
+            }
+        }
+        if (options.reciprocal === true) await pairBack()
+        await test(home, phone, {
+            pairBack,
+            intercept: (url, action) => { pending = { url, action } },
+            observe: hooks => { observer = hooks },
+            policyChecks: () => policyChecks,
+            reconnect: () => {
+                expect(disconnected, `Expected to intercept ${pending?.url}`).toBeTruthy()
+                disconnected = false
+                blocked = undefined
+            },
+            linkDown: () => !!disconnected, cut, failedProbes: () => failedProbes,
+        })
         if (failed) throw failed
         expect(pending).toBeUndefined()
+    } catch (error) {
+        throw failed ?? error
     } finally {
         proxy.close()
         proxy.closeAllConnections()
+        reverse?.close()
+        reverse?.closeAllConnections()
         await Promise.all([home.stop(), phone.stop()])
         rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     }
 }
 
+describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))('automatic sync on ready screens', () => {
+    const screens = ['home', 'sync', 'rest'] as const
+    type Screen = typeof screens[number]
+    const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+    let serial = 0
+    async function ready(device: Device, screen: Screen, saved = false) {
+        const result = await device.present(screen === 'rest' ? 'home' : screen, undefined,
+            { serial: ++serial, flushed: true, resting: screen === 'rest', saved })
+        expect(result.canSync, device.name + ' on ' + screen).toBe(true)
+    }
+
+    // Write to independent rooms on both devices. Each message names its own
+    // asset so a files-only pass, duplicate chat or stale body can't pass.
+    async function edit(sender: Device, label: string, payload?: Buffer<ArrayBuffer>) {
+        const [cha, id] = sender.name === 'home' ? ['alice', 'a1'] : ['bob', 'b1']
+        const chat = await sender.readChat(cha, id)
+        const tag = sender.name + '-' + label
+        const key = 'assets/' + tag + '.png'
+        const bytes = payload ?? Buffer.from('payload for ' + tag)
+        chat.message.push({ role: 'user', chatId: tag, data: key })
+        await sender.writeKey(key, bytes)
+        await sender.writeChat(cha, id, chat)
+        return { cha, id, messages: chat.message, key, bytes }
+    }
+    type Edit = Awaited<ReturnType<typeof edit>>
+
+    async function check(device: Device, expected: Edit) {
+        const { cha, id, messages, key, bytes } = expected
+        expect((await device.readChat(cha, id)).message, device.name + ' ' + key).toEqual(messages)
+        expect((await device.readKey(key)).equals(bytes), device.name + ' ' + key).toBe(true)
+        const db = await device.readDb()
+        expect(db.characters.find((c: any) => c.chaId === cha).chats.map((c: any) => c.id)).toEqual([id])
+    }
+
+    // Only read local data until delivery. In particular, /status can trigger
+    // an activation probe and /presence can wake the scheduler.
+    async function delivered(device: Device, expected: Edit, ms = 8_000) {
+        const end = Date.now() + ms
+        while (Date.now() < end) {
+            const chat = await device.readChat(expected.cha, expected.id)
+            if (chat.message.at(-1)?.chatId === expected.messages.at(-1).chatId &&
+                (await device.readKey(expected.key)).equals(expected.bytes)) return check(device, expected)
+            await wait(100)
+        }
+        const { peers, offlineHalted, canSync } = (await device.json('/api/sync/status')).body
+        const fileArrived = (await device.readKey(expected.key)).equals(expected.bytes)
+        const state = peers.map((p: any) => p.state)
+        throw new Error(`${device.name} missed ${expected.key} or its chat after ${ms}ms: ` +
+            JSON.stringify({ canSync, offlineHalted, state, fileArrived }))
+    }
+
+    describe('resumable file protocol', () => {
+        const MiB = 1024 * 1024
+        const inspect = async (d: Device) => (await d.json('/api/sync/status')).body
+        const idle = async (d: Device) => {
+            const s = await inspect(d)
+            return !s.syncing && !s.transferActive && !s.progress
+        }
+
+        it('protects a starting editor from a late saved heartbeat of the previous document in that tab', () =>
+            withRoutedPair({ reciprocal: true }, async (home, phone, link) => {
+                await expect.poll(async () => (await idle(home)) && (await idle(phone)), { timeout: 5000 }).toBe(true)
+                const sid = 'screen-phone'
+                const headers = { 'x-session-id': sid, 'x-risu-boot-id': 'next-page' }
+                const report = async (page: string, screen: string, flushed: boolean) => {
+                    const result = await phone.call('/api/sync/presence', {
+                        method: 'POST',
+                        headers: { ...headers, 'x-risu-boot-id': page, 'content-type': 'application/json' },
+                        body: JSON.stringify({ screen, serial: ++serial, flushed }),
+                    })
+                    expect(result.status).toBe(200)
+                    return result.json()
+                }
+                expect((await phone.call('/api/session', { method: 'POST', headers })).status).toBe(200)
+                const view = await phone.call('/api/read', { headers: {
+                    ...headers, 'file-path': hex('database/database.bin'), 'x-risu-sync-epoch': '1',
+                } })
+                expect(view.status).toBe(200)
+                const initial = Number(view.headers.get('x-risu-sync-epoch'))
+                const late = await report('previous-page', 'hidden', true)
+                expect(late).toMatchObject({ canSync: false, dataEpoch: initial })
+                const responses: boolean[] = []
+                link.observe({
+                    versions: true,
+                    async after({ to, route }, reply) {
+                        if (route === 'version' && to === 'phone') responses.push(reply.canSync)
+                    },
+                })
+                const incoming = await edit(home, 'while-loading')
+                await ready(home, 'sync', true)
+                await expect.poll(() => responses.length, { timeout: 6000 }).toBeGreaterThan(0)
+                expect(responses.every(ready => !ready)).toBe(true)
+                // Finish decoding the original snapshot and immediately type.
+                expect((await decodeRisuSave(Buffer.from(await view.arrayBuffer()))).characters.length).toBeGreaterThan(0)
+                expect(await report('next-page', 'other', false)).toMatchObject({ canSync: false, dataEpoch: initial })
+                const local = await phone.readChat('bob', 'b1')
+                local.message.push({ role: 'user', data: 'typed at startup', chatId: 'startup' })
+                const posted = await phone.call('/api/chat-content/bob/0', {
+                    method: 'POST', headers: { ...headers, 'x-chat-id': 'b1', 'content-type': 'application/json', 'x-user-active': '1' },
+                    body: JSON.stringify(local),
+                })
+                expect(posted.status).toBe(200)
+                expect(await report('next-page', 'home', true)).toMatchObject({ canSync: true })
+                await delivered(phone, incoming)
+                await expect.poll(async () => (await home.readChat('bob', 'b1')).message, { timeout: 8000 }).toEqual(local.message)
+                expect((await phone.readChat('bob', 'b1')).message).toEqual(local.message)
+            }), 30_000)
+
+        it('only leaves home for a matching view and never accepts a delayed editor reservation', () =>
+            withRoutedPair({ reciprocal: true }, async (home, phone) => {
+                const before = (await inspect(phone)).dataEpoch
+                const openEditor = async (editEpoch: number, seq = ++serial) => {
+                    const r = await phone.call('/api/sync/presence', {
+                        method: 'POST', headers: { 'content-type': 'application/json', 'x-session-id': 'screen-phone' },
+                        body: JSON.stringify({ screen: 'other', serial: seq, flushed: false, editEpoch }),
+                    })
+                    expect(r.status).toBe(200)
+                    return r.json()
+                }
+                const change = await edit(home, 'while-clicking')
+                await ready(home, 'home', true)
+                await delivered(phone, change)
+                const after = (await inspect(phone)).dataEpoch
+                expect(after).toBeGreaterThan(before)
+                expect(await openEditor(before)).toMatchObject({ dataEpoch: after, editReady: false })
+                expect((await inspect(phone)).canSync).toBe(true)
+                const older = ++serial
+                await ready(phone, 'home')
+                expect(await openEditor(after, older)).toMatchObject({ editReady: false })
+                expect((await inspect(phone)).canSync).toBe(true)
+                expect(await openEditor(after)).toMatchObject({ editReady: true, dataEpoch: after })
+                expect((await inspect(phone)).canSync).toBe(false)
+                // A heartbeat already in flight before the click cannot
+                // allow a commit on top of this editor.
+                expect((await phone.present('home', undefined, { serial: older, flushed: true })).canSync).toBe(false)
+                await ready(phone, 'rest')
+            }), 20_000)
+
+        it('persists a completed save before acknowledging readiness even if no file listing can run', () =>
+            withRoutedPair({ reciprocal: true, crashTest: true }, async (home, phone, link) => {
+                link.cut()
+                const [a, b] = await Promise.all([edit(home, 'offline'), edit(phone, 'offline')])
+                await Promise.all([ready(home, 'rest', true), ready(phone, 'sync', true)])
+                // The checkpoint is the last request before both processes die.
+                // Neither a debounced write nor a subsequent peer can rescue it.
+                await Promise.all([home.crash(), phone.crash()])
+                await Promise.all([home.start(), phone.start()])
+                await Promise.all([home.login(), phone.login()])
+                await Promise.all([check(home, a), check(phone, b)])
+                link.reconnect()
+                await Promise.all([delivered(phone, a, 20_000), delivered(home, b, 20_000)])
+            }), 45_000)
+
+        it('sends each file exactly once when both devices notice simultaneous saves', () =>
+            withRoutedPair({ reciprocal: true }, async (home, phone, link) => {
+                await expect.poll(async () => (await idle(home)) && (await idle(phone)), { timeout: 5000 }).toBe(true)
+                const gate = () => {
+                    let release!: () => void
+                    const open = new Promise<void>(resolve => { release = resolve })
+                    return { open, release }
+                }
+                // Cross both probes before forwarding either request. Hold the
+                // replies too, so neither side can start a transfer early.
+                const requests = new Set<string>()
+                const offers = new Map<string, boolean>()
+                const probes = gate(), answers = gate()
+                const wire: { to: string, route: string, key: string, bytes: Uint8Array }[] = []
+                const record = (to: string, route: string, assets: Record<string, Uint8Array>) => {
+                    for (const [key, bytes] of Object.entries(assets)) wire.push({ to, route, key, bytes })
+                }
+                link.observe({
+                    versions: true,
+                    async before({ to, route, body }) {
+                        // Count uploads even if the receiver rejects a duplicate.
+                        if (route === 'write') record(to, route, body.assets)
+                        if (route !== 'version') return
+                        requests.add(to)
+                        await probes.open
+                    },
+                    async after({ to, route }, reply) {
+                        if (route === 'version') {
+                            if (!offers.has(to)) offers.set(to, reply.peerPass === true)
+                            await answers.open
+                        }
+                        if (route === 'read') record(to, route, reply.assets)
+                    },
+                })
+                let left: Edit, right: Edit
+                try {
+                    [left, right] = await Promise.all([
+                        edit(home, 'crossed', Buffer.alloc(MiB + 103, 0xa1)),
+                        edit(phone, 'crossed', Buffer.alloc(MiB + 207, 0xb2)),
+                    ])
+                    await Promise.all([ready(home, 'rest', true), ready(phone, 'sync', true)])
+                    await expect.poll(() => requests.size, { timeout: 5000, interval: 20 }).toBe(2)
+                    probes.release()
+                    await expect.poll(() => offers.size, { timeout: 3000, interval: 20 }).toBe(2)
+                    expect([...offers.values()].sort()).toEqual([false, true])
+                } finally {
+                    probes.release()
+                    answers.release()
+                }
+                await Promise.all([delivered(phone, left), delivered(home, right)])
+                await expect.poll(async () => (await idle(home)) && (await idle(phone)), { timeout: 5000 }).toBe(true)
+                expect(wire.map(x => x.key).sort()).toEqual([left.key, right.key].sort())
+                expect(wire.map(x => x.route).sort()).toEqual(['read', 'write'])
+                for (const { to, key, bytes } of wire) {
+                    expect(offers.get(to)).toBe(false)
+                    expect((key === left.key ? left : right).bytes.equals(bytes)).toBe(true)
+                }
+            }), 30_000)
+
+        for (const mode of ['manual', 'initial'] as const) {
+            it('reserves the ' + mode + ' exchange while the other device saves automatically', () =>
+                withRoutedPair({ reciprocal: mode === 'initial' ? 'deferred' : true }, async (home, phone, link) => {
+                    await expect.poll(async () => (await idle(home)) && (await idle(phone)), { timeout: 5000 }).toBe(true)
+                    // Hold the owner's first version request. The other device
+                    // should see its reservation before any bytes are sent.
+                    let release!: () => void
+                    const gate = new Promise<void>(resolve => { release = resolve })
+                    let started = false
+                    const offers: boolean[] = []
+                    const sent: string[] = []
+                    link.observe({
+                        versions: true,
+                        async before({ to, route, body }) {
+                            if (route === 'version' && to === 'phone') {
+                                started = true
+                                await gate
+                            }
+                            if (route === 'write') sent.push(...Object.keys(body.assets))
+                        },
+                        async after({ to, route }, reply) {
+                            if (route === 'version' && to === 'home') offers.push(reply.peerPass === true)
+                            if (route === 'read') sent.push(...Object.keys(reply.assets))
+                        },
+                    })
+                    const owner = mode === 'initial' ? link.pairBack() : home.run()
+                    let change: Edit
+                    try {
+                        await expect.poll(() => started, { timeout: 4000, interval: 20 }).toBe(true)
+                        change = await edit(phone, mode, Buffer.alloc(MiB + 18, 0xa3))
+                        await ready(phone, 'rest', true)
+                        await expect.poll(() => offers.length, { timeout: 5000, interval: 20 }).toBeGreaterThan(0)
+                        expect(offers[0]).toBe(true)
+                    } finally {
+                        release()
+                        await owner
+                    }
+                    if (mode === 'initial') {
+                        // The reverse pairing explicitly chose merge-local.
+                        // Keep its original and the phone's edit in ONE shared
+                        // conflict copy, on both sides, even after a recheck.
+                        await phone.run()
+                        let copyId: string | undefined
+                        for (const side of [home, phone]) {
+                            const slots = (await side.readDb()).characters.find((c: any) => c.chaId === change.cha).chats
+                            expect(slots).toHaveLength(2)
+                            expect(slots[0].id).toBe(change.id)
+                            expect(slots[1].id).not.toBe(change.id)
+                            copyId ??= slots[1].id
+                            expect(slots[1].id).toBe(copyId)
+                            expect((await side.readChat(change.cha, change.id)).message).toEqual([])
+                            expect((await side.readChat(change.cha, slots[1].id)).message).toEqual(change.messages)
+                            expect((await side.readKey(change.key)).equals(change.bytes)).toBe(true)
+                        }
+                    } else {
+                        await delivered(home, change)
+                    }
+                    await expect.poll(async () => (await idle(home)) && (await idle(phone)), { timeout: 5000 }).toBe(true)
+                    expect(sent.filter(key => key === change.key)).toEqual([change.key])
+                }), 30_000)
+        }
+
+        for (const route of ['write', 'read'] as const) {
+            it('resumes an automatic ' + route + ' after both servers crash and preserves the acknowledged chat', () =>
+                withRoutedPair({ crashTest: true }, async (home, phone, link) => {
+                    const [sender, receiver] = route === 'write' ? [phone, home] : [home, phone]
+                    const file = Buffer.alloc(9 * MiB + 317, 0x63)
+                    // Make every segment distinct, including the short tail.
+                    for (let i = 0; i < file.length - 4; i += 65536) file.writeUInt32LE(i, i)
+                    const key = 'assets/' + sender.name + '-restart-' + route + '.png'
+                    const states: string[] = []
+                    const offsets: number[] = []
+                    let rejected = 0, received = 0, commits = 0, restartAt = 0
+                    link.observe({
+                        before({ body, route: op }) {
+                            expect(op).toBe(route)
+                            expect(body.segment?.name).toBe(key)
+                            const seg = body.segment
+                            if (seg.op !== 'chunk') return
+                            // Force one resize, then interrupt at the next request.
+                            // Both sender and receiver have acknowledged the prefix.
+                            if (!rejected) {
+                                rejected = seg.data?.length ?? seg.length
+                                return 413
+                            }
+                            if (!restartAt && seg.offset > 0) {
+                                restartAt = seg.offset
+                                link.cut()
+                                return 'cut'
+                            }
+                        },
+                        async during({ state, body }) {
+                            const seg = body.segment
+                            expect(seg.op).toBe(state === 'verifying' ? 'commit' : 'chunk')
+                            for (const [device, direction] of [[sender, 'send'], [receiver, 'receive']] as const) {
+                                // The peer has to authenticate the request before publishing its meter.
+                                const p = async () => (await inspect(device)).progress
+                                await expect.poll(async () => (await p())?.segmentState,
+                                    { timeout: 3000, interval: 25, message: device.name + ' ' + state }).toBe(state)
+                                const progress = await p()
+                                expect(progress).toMatchObject({
+                                    phase: 'files', segmented: true, direction, segmentState: state, unit: 'bytes',
+                                    total: file.length, files: { done: 0, total: 1 },
+                                })
+                                expect(progress.done).toBeLessThan(file.length)
+                                if (state === 'verifying') expect(progress.done).toBeGreaterThanOrEqual(restartAt)
+                                else expect(progress.done).toBe(seg.offset)
+                                expect(JSON.stringify(progress)).not.toContain(key)
+                            }
+                            if (state === 'verifying') expect((await receiver.readKey(key)).length).toBe(0)
+                            states.push(state!)
+                        },
+                        after({ body }, reply) {
+                            const seg = body.segment
+                            if (seg.op === 'commit') {
+                                expect(reply).toMatchObject({ committed: true, written: 1, offset: file.length })
+                                commits++
+                            }
+                            if (seg.op !== 'chunk') return
+                            const data: Uint8Array = route === 'write' ? seg.data : reply.data
+                            expect(seg.offset).toBe(received)
+                            expect(file.subarray(received, received + data.length).equals(data)).toBe(true)
+                            if (!received) expect(data.length).toBeLessThan(rejected)
+                            offsets.push(seg.offset)
+                            received += data.length
+                            expect(reply.offset).toBe(route === 'write' ? received : seg.offset)
+                        },
+                    })
+                    const saved = await edit(sender, 'restart-' + route, file)
+                    await ready(sender, 'sync', true)
+                    await expect.poll(link.linkDown, { timeout: 10_000, interval: 10 }).toBe(true)
+                    // No database read, manual flush or graceful stop on the
+                    // source between the acknowledged chat POST and power loss.
+                    await Promise.all([home.crash(), phone.crash()])
+                    expect(restartAt).toBeGreaterThan(0)
+                    expect(received).toBe(restartAt)
+                    await Promise.all([home.start(), phone.start()])
+                    await Promise.all([home.login(), phone.login()])
+                    // While disconnected, neither device can mask data loss by
+                    // restoring the other's file or last message over the wire.
+                    await check(sender, saved)
+                    expect((await receiver.readKey(key)).length).toBe(0)
+                    expect((await receiver.readChat(saved.cha, saved.id)).message).toEqual(saved.messages.slice(0, -1))
+                    link.reconnect()
+                    // No run, status poll or second save may kick recovery.
+                    await delivered(receiver, saved, 20_000)
+                    await check(sender, saved)
+                    expect(offsets.slice(0, 2)).toEqual([0, restartAt])
+                    expect(received).toBe(file.length)
+                    expect(states).toEqual(route === 'write' ? ['retrying', 'resuming', 'verifying'] : ['retrying', 'resuming'])
+                    expect(commits).toBe(route === 'write' ? 1 : 0)
+                    await expect.poll(async () => (await idle(home)) && (await idle(phone)), { timeout: 5000 }).toBe(true)
+                }), 60_000)
+        }
+    })
+
+    it('merges two simultaneous saves in all nine home, settings and rest combinations and persists both directions', () =>
+        withRoutedPair({ reciprocal: true }, async (home, phone, link) => {
+            const changes: Edit[] = []
+            for (const a of screens) for (const b of screens) {
+                const label = a + '-' + b
+                await Promise.all([ready(home, a), ready(phone, b)])
+                const [left, right] = await Promise.all([edit(home, label), edit(phone, label)])
+                if (changes.length) {
+                    expect(left.messages.slice(0, -1)).toEqual(changes.at(-2)!.messages)
+                    expect(right.messages.slice(0, -1)).toEqual(changes.at(-1)!.messages)
+                }
+                changes.push(left, right)
+                // A completed save is the only signal, without leaving either screen.
+                await Promise.all([ready(home, a, true), ready(phone, b, true)])
+                await Promise.all([delivered(phone, left), delivered(home, right)])
+            }
+            // Neither device can repair the other's disk after restart.
+            link.cut()
+            for (const d of [home, phone]) {
+                await d.stop()
+                await d.start()
+                d.screen = null
+                await d.login()
+                for (const saved of changes.slice(-2)) await check(d, saved)
+                for (const { key, bytes } of changes) expect(await d.readKey(key), d.name + ' ' + key).toEqual(bytes)
+            }
+        }), 90_000)
+
+    it('exchanges both ways when only one of the two registered devices can initiate connections', () =>
+        withRoutedPair({ reciprocal: true }, async (home, phone, link) => {
+            // Only one device can dial; the other can still respond to a
+            // request. Reverse the restriction on the very same pair.
+            for (const blocked of [home, phone]) {
+                link.cut(blocked)
+                const label = 'blocked-' + blocked.name
+                const [left, right] = await Promise.all([edit(home, label), edit(phone, label)])
+                await Promise.all([ready(home, 'sync', true), ready(phone, 'rest', true)])
+                await Promise.all([delivered(phone, left), delivered(home, right)])
+                link.reconnect()
+            }
+        }), 30_000)
+
+    it('recovers after the fourth retry on both links with no later save, status, manual sync or resume', () =>
+        withRoutedPair({ reciprocal: true, intervalMs: 2500 }, async (home, phone, link) => {
+            link.cut()
+            const [left, right] = await Promise.all([edit(home, 'offline'), edit(phone, 'offline')])
+            await Promise.all([ready(home, 'home', true), ready(phone, 'sync', true)])
+            // Exhaust all quick retries (~10 s) plus three missed periodic
+            // passes. A pair that halts on both sides has no inbound rescuer.
+            await wait(21_000)
+            expect(link.failedProbes()).toBeGreaterThanOrEqual(4)
+            expect(link.failedProbes()).toBeLessThan(120)
+            expect((await phone.readKey(left.key)).equals(left.bytes)).toBe(false)
+            expect((await home.readKey(right.key)).equals(right.bytes)).toBe(false)
+            link.reconnect()
+            await Promise.all([delivered(phone, left, 23_000), delivered(home, right, 23_000)])
+            for (const d of [home, phone]) {
+                expect((await d.json('/api/sync/status')).body.offlineHalted).toBe(false)
+            }
+        }), 65_000)
+
+    it('rediscovers the only inbound peer after starting offline without an established watch', () =>
+        withRoutedPair({ intervalMs: 2500 }, async (home, phone, link) => {
+            await phone.stop()
+            link.cut()
+            const saved = await edit(home, 'while-phone-off')
+            await ready(home, 'rest', true)
+            await phone.start()
+            await phone.login()
+            await ready(phone, 'rest')
+            await wait(9_000)
+            expect(link.failedProbes()).toBeGreaterThan(0)
+            expect((await phone.readKey(saved.key)).equals(saved.bytes)).toBe(false)
+            link.reconnect()
+            await delivered(phone, saved, 23_000)
+        }), 55_000)
+
+    it('resumes the accompanying chat when the file reply is lost during a push or pull', () =>
+        withRoutedPair({}, async (home, phone, link) => {
+            for (const [sender, receiver, route] of [[phone, home, 'write'], [home, phone, 'read']] as const) {
+                link.intercept('/api/sync/blobs/' + route, 'cut-link')
+                const saved = await edit(sender, 'lost-' + route)
+                await ready(sender, 'home', true)
+                const deadline = Date.now() + 6_000
+                while (!link.linkDown() && Date.now() < deadline) await wait(50)
+                expect(link.linkDown(), route).toBe(true)
+                const late = await edit(sender, 'after-' + route)
+                await ready(sender, 'home', true)
+                expect((await receiver.readChat(saved.cha, saved.id)).message).toHaveLength(saved.messages.length - 1)
+                link.reconnect()
+                await delivered(receiver, late)
+                await check(sender, late)
+                expect(await receiver.readKey(saved.key)).toEqual(saved.bytes)
+            }
+        }), 45_000)
+})
+
 describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2'))('edits during automatic sync', () => {
     it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
         'shows actual HTTP body progress on both sides of a throttled upload and download', () =>
-            withSyncInterception(async (home, phone, intercept) => {
+            withRoutedPair({ legacyFiles: true }, async (home, phone, { intercept }) => {
+                await phone.run()
                 for (const pull of [false, true]) {
                     const [sender, receiver] = pull ? [home, phone] : [phone, home]
                     const key = 'assets/large-' + sender.name + '.webp'
@@ -528,6 +1092,38 @@ describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2'))('
                     expect(inspected, sender.name + ' to ' + receiver.name).toBe(true)
                     expect((await receiver.readKey(key)).equals(bytes)).toBe(true)
                     expect((await home.json('/api/sync/status')).body.progress).toBeFalsy()
+                }
+            }), 60_000)
+
+    it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))(
+        'distinguishes one segment from the whole file on throttled uploads and downloads', () =>
+            withRoutedPair({}, async (home, phone, { intercept }) => {
+                for (const pull of [false, true]) {
+                    const [sender, receiver] = pull ? [home, phone] : [phone, home]
+                    const key = 'assets/segmented-' + sender.name + '.webp'
+                    const bytes = Buffer.alloc(12 * 1024 * 1024 + 369, pull ? 43 : 87)
+                    let inspected = false
+                    intercept('/api/sync/blobs/' + (pull ? 'read' : 'write'), { during: async () => {
+                        const deadline = Date.now() + 4_000
+                        while (Date.now() < deadline) {
+                            const { progress } = (await receiver.json('/api/sync/status')).body
+                            if (progress?.batch?.done) {
+                                expect(progress).toMatchObject({ phase: 'files', direction: 'receive', total: bytes.length })
+                                expect(progress.batch.done).toBeLessThan(progress.batch.total)
+                                expect(progress.batch.total).toBeLessThan(bytes.length)
+                                expect(progress.done).toBeLessThan(bytes.length)
+                                expect(JSON.stringify(progress)).not.toContain(key)
+                                inspected = true
+                                break
+                            }
+                            await new Promise(resolve => setTimeout(resolve, 30))
+                        }
+                    } })
+                    await sender.writeKey(key, bytes)
+                    await phone.run()
+                    expect(inspected, sender.name + ' to ' + receiver.name).toBe(true)
+                    expect((await receiver.readKey(key)).equals(bytes)).toBe(true)
+                    expect((await receiver.json('/api/sync/status')).body.progress).toBeFalsy()
                 }
             }), 60_000)
 

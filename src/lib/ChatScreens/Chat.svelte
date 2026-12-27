@@ -1,3 +1,98 @@
+<script lang="ts" module>
+    import { MediaQuery } from "svelte/reactivity"
+    import { ReloadChatPointer as SharedReloadChatPointer, ReloadGUIPointer as SharedReloadGUIPointer } from "src/ts/stores.svelte"
+    import { safeSubscriber as sharedSafeSubscriber } from "src/ts/safeSubscriber"
+    import type { NativeReason } from "src/lib/UI/ContextMenu/contextMenuAction"
+
+    // Shared reactive breakpoints across all mounted message instances (#79).
+    const wide640 = new MediaQuery('(min-width: 640px)')
+    // New UI's phone layout starts below 720px (NewApp.svelte).
+    const notPhone720 = new MediaQuery('(min-width: 720px)')
+    const MESSAGE_MENU_NATIVE: NativeReason[] = ['editable', 'selection', 'link', 'media']
+
+    // Shared ResizeObserver for the bottom button row check across all mounted messages.
+    const bottomRowCallbacks = new WeakMap<Element, (height: number) => void>()
+    let bottomRowObserver: ResizeObserver | null = null
+    function observeBottomRowHeight(el: Element, cb: (height: number) => void): () => void {
+        if (typeof ResizeObserver === 'undefined') return () => {}
+        if (!bottomRowObserver) {
+            bottomRowObserver = new ResizeObserver((entries) => {
+                for (const entry of entries) {
+                    const h = entry.contentRect.height
+                    if (h > 0) bottomRowCallbacks.get(entry.target)?.(h)
+                }
+            })
+        }
+        bottomRowCallbacks.set(el, cb)
+        bottomRowObserver.observe(el)
+        return () => {
+            bottomRowCallbacks.delete(el)
+            bottomRowObserver?.unobserve(el)
+        }
+    }
+
+    // Shared store listeners so mounting N messages does not allocate 2N store
+    // subscriptions and run 2N synchronous initial callbacks.
+    const guiReloadHandlers = new Set<() => void>()
+    const chatReloadHandlers = new Set<(pointers: Record<number, number>) => void>()
+    let unsubGuiReload: (() => void) | null = null
+    let unsubChatReload: (() => void) | null = null
+    let lastGuiPointer: number | null = null
+    let lastChatPointers: Record<number, number> = {}
+
+    function subscribeGuiReload(handler: () => void): () => void {
+        guiReloadHandlers.add(handler)
+        if (!unsubGuiReload) {
+            lastGuiPointer = null
+            unsubGuiReload = SharedReloadGUIPointer.subscribe(sharedSafeSubscriber('chat-reload-gui', (v: number) => {
+                const isInitial = lastGuiPointer === null
+                const changed = !isInitial && v !== lastGuiPointer
+                lastGuiPointer = v
+                if (!changed) return
+                for (const fn of [...guiReloadHandlers]) {
+                    try { fn() } catch (e) { console.error('[chat-reload-gui]', e) }
+                }
+            }))
+        }
+        return () => {
+            guiReloadHandlers.delete(handler)
+            if (guiReloadHandlers.size === 0 && unsubGuiReload) {
+                unsubGuiReload()
+                unsubGuiReload = null
+                lastGuiPointer = null
+            }
+        }
+    }
+
+    function subscribeChatReload(handler: (pointers: Record<number, number>) => void): { initial: Record<number, number>, unsubscribe: () => void } {
+        chatReloadHandlers.add(handler)
+        if (!unsubChatReload) {
+            let isInitial = true
+            unsubChatReload = SharedReloadChatPointer.subscribe(sharedSafeSubscriber('chat-reload-chat', (pointers: Record<number, number>) => {
+                lastChatPointers = pointers ?? {}
+                if (isInitial) {
+                    isInitial = false
+                    return
+                }
+                for (const fn of [...chatReloadHandlers]) {
+                    try { fn(lastChatPointers) } catch (e) { console.error('[chat-reload-chat]', e) }
+                }
+            }))
+        }
+        return {
+            initial: lastChatPointers,
+            unsubscribe: () => {
+                chatReloadHandlers.delete(handler)
+                if (chatReloadHandlers.size === 0 && unsubChatReload) {
+                    unsubChatReload()
+                    unsubChatReload = null
+                    lastChatPointers = {}
+                }
+            }
+        }
+    }
+</script>
+
 <script lang="ts">
     import { openPostPanel } from 'src/ts/postTools/panel'
     import { branchChat } from "src/ts/chatClone";
@@ -7,7 +102,6 @@
     import { ArrowLeft, ArrowLeftRightIcon, ArrowRight, BookmarkIcon, BotIcon, CopyIcon, PowerOff, GitBranch, HamburgerIcon, LanguagesIcon, MenuIcon, PencilIcon, RefreshCcwIcon, SplitIcon, TrashIcon, UserIcon, Volume2Icon, Scissors, EyeOff } from "@lucide/svelte"
     import { aiLawApplies, changeChatTo, foldChatToMessage, getFileSrc, createChatCopyName } from "src/ts/globalApi.svelte"
     import { ColorSchemeTypeStore } from "src/ts/gui/colorscheme"
-    import { MediaQuery } from "svelte/reactivity"
     import { innerHeight } from "svelte/reactivity/window"
     import { getModelInfo } from "src/ts/model/modellist"
     import { runLuaInteractionTrigger } from 'src/ts/process/scriptings'
@@ -19,9 +113,8 @@
 
     import { capitalize, getUserIcon, getUserName, sleep } from "src/ts/util"
     import { withShownScope } from "src/ts/process/generationPin"
-    import { onDestroy, onMount, untrack } from "svelte"
+    import { onMount, untrack } from "svelte"
     import { holdHeightWhileRerendering, watchForHold } from "src/ts/gui/bodyHeightHold"
-    import { type Unsubscriber } from "svelte/store"
     import { v4 as uuidv4, v4 } from 'uuid'
     import { language } from "../../lang"
     import { alertClear, alertConfirm, alertConfirmMulti, alertInput, alertRequestData, alertWait, notifyInfo, notifySuccess, type AlertAction } from "../../ts/alert"
@@ -30,7 +123,6 @@
     import { getShownCharacter, type MessageGenerationInfo, type StreamingDisplayOptimizationMode } from "../../ts/storage/database.svelte"
     import { cloneVars, getTurnSnapshots, replaceTurnSnapshots, snapshotsForMessages } from "src/ts/chatTools/rpgStateSnapshots"
     import { selectedCharID } from "../../ts/stores.svelte"
-    import { safeSubscriber } from 'src/ts/safeSubscriber'
     import { HideIconStore, ReloadGUIPointer, selIdState } from "../../ts/stores.svelte"
     import AutoresizeArea from "../UI/GUI/TextAreaResizable.svelte"
     import ChatBody from './ChatBody.svelte'
@@ -41,11 +133,6 @@
     import { contextMenu } from "src/lib/UI/ContextMenu/contextMenuAction";
     import { messageMenuEntries } from "src/ts/contextMenus/entries";
 
-    // Reactive breakpoint: a raw window.innerWidth read here is evaluated once
-    // at mount and never follows a resize (#79).
-    const wide640 = new MediaQuery('(min-width: 640px)')
-    // New UI's phone layout starts below 720px (NewApp.svelte).
-    const notPhone720 = new MediaQuery('(min-width: 720px)')
     let translating = $state(false)
     let editMode = $state(false)
     let statusMessage:string = $state('')
@@ -61,16 +148,10 @@
     let editTranslationText = $state('')
     let editTranslationKey: string | null = null
     let chatBodyRevision = $state(0)
-    const inlineArt = $derived.by(() => {
-        if (idx < 0 || DBState.db.hideAllImages) return
-        const selected = DBState.db.characters?.[selIdState.selId]
-        const room = selected?.chats?.[selected.chatPage]
-        if (!room?.postArt) return
-        return inlineIllustration(room, room.message[idx])
-    })
     let bodyRoot:HTMLElement|null = $state(null)
     interface Props {
         message?: string;
+        chatId?: string;
         name?: string;
         largePortrait?: boolean;
         isLastMemory: boolean;
@@ -99,6 +180,7 @@
 
     let {
         message = $bindable(''),
+        chatId = '',
         name = '',
         largePortrait = false,
         isLastMemory,
@@ -125,9 +207,20 @@
         rawStreamingText = message,
     }: Props = $props();
 
-    let msgDisplay = $state('')
+    let guiDisplayRevision = $state(0)
     let translated = $state(false)
     let partialEditEnabled = $state(true)
+    const selectedChar = $derived(DBState.db.characters?.[selIdState.selId])
+    const selectedChat = $derived(selectedChar?.chats?.[selectedChar.chatPage])
+    const currentMsg = $derived(idx >= 0 ? selectedChat?.message?.[idx] : undefined)
+    const inlineArt = $derived.by(() => {
+        if (idx < 0 || DBState.db.hideAllImages) return
+        const room = selectedChat
+        if (!room?.postArt) return
+        return inlineIllustration(room, room.message[idx])
+    })
+    const resolvedChatId = $derived(chatId || currentMsg?.chatId || '')
+    const isPlayground = $derived(selectedChar?.chaId === '§playground')
     let translationViewControlsDisabled = $derived(editMode || editTranslationMode || loadingTranslationEdit)
     let originalEditControlDisabled = $derived(editTranslationMode || loadingTranslationEdit)
     let translationEditControlDisabled = $derived(editMode || loadingTranslationEdit)
@@ -191,19 +284,16 @@
     const bottomRowPossible = $derived(uiMode.current === 'new' && themeHasTopButtonRow(DBState.db.theme) && !isComment)
     $effect(() => {
         const el = sharedRoot
-        if (!bottomRowPossible || !el || typeof ResizeObserver === 'undefined') return
+        if (!bottomRowPossible || !el) return
         let frame = 0
-        const ro = new ResizeObserver((entries) => {
-            const h = entries[entries.length - 1]?.contentRect.height ?? 0
-            if (h <= 0) return
+        const stop = observeBottomRowHeight(el, (h) => {
             // Next frame: showing the row from inside the callback changes this
             // box again and raises "ResizeObserver loop" (an error event the app
             // turns into an error dialog).
             cancelAnimationFrame(frame)
             frame = requestAnimationFrame(() => { bodyHeight = h })
         })
-        ro.observe(el)
-        return () => { cancelAnimationFrame(frame); ro.disconnect() }
+        return () => { cancelAnimationFrame(frame); stop() }
     })
 
     async function rm(){
@@ -637,7 +727,6 @@
         if (msg.swipes && msg.swipeId !== undefined) {
             msg.swipes[msg.swipeId] = e.detail.newData
         }
-        displaya(e.detail.newData)
     }
 
     async function updateTranslationCache(key: string, data: string) {
@@ -667,7 +756,7 @@
         try{
             const cbsConditions:CbsConditions = {
                 firstmsg: firstMessage ?? false,
-                chatRole: DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage]?.message?.[idx]?.role ?? null,
+                chatRole: role ?? currentMsg?.role ?? null,
             }
             return cbsConditions
         }
@@ -715,12 +804,6 @@
         editTranslationMode = false
     }
 
-    function displaya(message:string){
-        // The message is drawn on screen: its chat variables and chat macros
-        // are the open chat's, also while a reply generates in another chat.
-        msgDisplay = withShownScope(() => risuChatParser(message, {chara: name, chatID: idx, rmVar: true, visualize: true, cbsConditions: getCbsCondition()}))
-    }
-
     const setStatusMessage = (message:string, timeout:number = 0)=>{
         statusMessage = message
         if(timeout === 0) return
@@ -740,16 +823,15 @@
     let displayMessage = $derived(isOptimizedStreamingMessage ? rawStreamingText : message)
     let renderRawStreaming = $derived(isOptimizedStreamingMessage && streamingOptimizationMode === 'strong')
 
-    function updateDisplayedMessage(){
-        if(renderRawStreaming){
-            return
+    let msgDisplay = $derived.by(() => {
+        void guiDisplayRevision
+        if (renderRawStreaming && !translated && !retranslate) {
+            return ''
         }
-        displaya(displayMessage)
-    }
-
-    $effect.pre(() => {
-        updateDisplayedMessage()
-    });
+        // The message is drawn on screen: its chat variables and chat macros
+        // are the open chat's, also while a reply generates in another chat.
+        return withShownScope(() => risuChatParser(displayMessage, {chara: name, chatID: idx, rmVar: true, visualize: true, cbsConditions: getCbsCondition()}))
+    })
 
     let bodyKey = $derived(`${$ReloadGUIPointer + ($ReloadChatPointer[idx] ?? 0)}`)
 
@@ -768,29 +850,22 @@
         if (el) return watchForHold(el)
     })
 
-    const unsubscribers:Unsubscriber[] = []
-
     onMount(()=>{
-        let guiPointer: number | null = null
-        // Runs the chat parser and plugin macros right inside the store's
-        // set(): a throw here must not reach svelte/store (safeSubscriber.ts).
-        unsubscribers.push(ReloadGUIPointer.subscribe(safeSubscriber('chat-reload-gui', (v: number) => {
-            const isInitial = guiPointer === null
-            if (!isInitial && v !== guiPointer) holdBodyForReload()
-            guiPointer = v
-            if (isInitial) return
-            updateDisplayedMessage()
-        })))
-        let chatPointer: number | null = null
-        unsubscribers.push(ReloadChatPointer.subscribe(safeSubscriber('chat-reload-chat', (pointers: Record<number, number>) => {
+        const unsubGui = subscribeGuiReload(() => {
+            holdBodyForReload()
+            guiDisplayRevision += 1
+        })
+        let chatPointer = 0
+        const chatSub = subscribeChatReload((pointers) => {
             const v = pointers[untrack(() => idx)] ?? 0
-            if (chatPointer !== null && v !== chatPointer) holdBodyForReload()
+            if (v !== chatPointer) holdBodyForReload()
             chatPointer = v
-        })))
-    })
-
-    onDestroy(()=>{
-        unsubscribers.forEach(u => u())
+        })
+        chatPointer = chatSub.initial[untrack(() => idx)] ?? 0
+        return () => {
+            unsubGui()
+            chatSub.unsubscribe()
+        }
     })
 
     function RenderGUIHtml(html:string){
@@ -892,9 +967,9 @@
     }
 
     let isBookmarked = $derived(
-        DBState.db.characters[selIdState.selId]
-            ?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]
-            ?.bookmarks?.includes(DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]?.chatId) ?? false
+        !selectedChat?.bookmarks?.length
+            ? false
+            : (resolvedChatId ? selectedChat.bookmarks.includes(resolvedChatId) : false)
     );
 
     async function toggleBookmark() {
@@ -1144,13 +1219,13 @@
                 {@render translationButton()}
                 {#if wide640.current}
                     {@render majorIconButtonsBody(false)}
-                    {#if DBState.db.characters[selIdState.selId] && idx > -1}
+                    {#if selectedChar && idx > -1}
                         <PopupButton>
                             {@render minorIconButtonsBody(true)}
                         </PopupButton>
                     {/if}
                 {:else}
-                    {#if DBState.db.characters[selIdState.selId] && idx > -1}
+                    {#if selectedChar && idx > -1}
                         <PopupButton>
                             {@render majorIconButtonsBody(true)}
                             {@render minorIconButtonsBody(true)}
@@ -1191,7 +1266,7 @@
     </button>    
 {/if}
 {#if idx > -1}
-    {#if DBState.db.characters[selIdState.selId]?.ttsMode !== 'none' && (DBState.db.characters[selIdState.selId]?.ttsMode)}
+    {#if selectedChar?.ttsMode !== 'none' && (selectedChar?.ttsMode)}
         <button class="flex items-center hover:text-primary transition-colors button-icon-tts" title="TTS" aria-label="TTS" onclick={speakMessage}>
             <Volume2Icon size={20}/>
             {#if showNames}
@@ -1382,7 +1457,7 @@
 
 {#snippet senderIcon(options:{rounded?:boolean,styleFix?:string} = {})}
     {#if !blankMessage && !$HideIconStore}
-        {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground"}
+        {#if isPlayground}
         <div class="shadow-lg border-textcolor2 border flex justify-center items-center text-textcolor2" style={options?.styleFix ?? `height:${DBState.db.iconsize * 3.5 / 100}rem;width:${DBState.db.iconsize * 3.5 / 100}rem;min-width:${DBState.db.iconsize * 3.5 / 100}rem`}
             class:rounded-md={options?.rounded} class:rounded-full={options?.rounded}>
                 {#if name === 'assistant'}
@@ -1391,6 +1466,14 @@
                     <UserIcon />
                 {/if}
             </div>
+        {:else if typeof img === 'string'}
+            {#if largePortrait && (!options?.rounded)}
+                <div class="shadow-lg bg-textcolor2" style={img + (options?.styleFix ?? `height:${DBState.db.iconsize * 3.5 / 100 / 0.75}rem;width:${DBState.db.iconsize * 3.5 / 100}rem;min-width:${DBState.db.iconsize * 3.5 / 100}rem`)}
+                class:rounded-md={!options?.rounded} class:rounded-full={options?.rounded}></div>
+            {:else}
+                <div class="shadow-lg bg-textcolor2" style={img + (options?.styleFix ?? `height:${DBState.db.iconsize * 3.5 / 100}rem;width:${DBState.db.iconsize * 3.5 / 100}rem;min-width:${DBState.db.iconsize * 3.5 / 100}rem`)}
+                class:rounded-md={!options?.rounded} class:rounded-full={options?.rounded}></div>
+            {/if}
         {:else}
             {#await img}
                 <div class="shadow-lg bg-textcolor2" style={options?.styleFix ??`height:${DBState.db.iconsize * 3.5 / 100}rem;width:${DBState.db.iconsize * 3.5 / 100}rem;min-width:${DBState.db.iconsize * 3.5 / 100}rem`}
@@ -1556,10 +1639,10 @@
 <!-- NodeOnly Standard: 전용 외부 구조 -->
 <div class="flex max-w-full justify-center risu-chat"
      data-chat-index={idx}
-     data-chat-id={DBState.db.characters?.[selIdState.selId]?.chats?.[DBState.db.characters?.[selIdState.selId]?.chatPage]?.message?.[idx]?.chatId ?? ''}
+     data-chat-id={resolvedChatId}
      data-role={role === 'user' ? 'user' : role === 'char' ? 'char' : undefined}
      style={isLastMemory ? `border-top:${DBState.db.memoryLimitThickness}px solid rgba(98, 114, 164, 0.7);` : ''}
-     use:contextMenu={{ items: messageMenu, label: language.contextMenu.messageMenu, native: ['editable', 'selection', 'link', 'media'], touchText: '.chattext' }}
+     use:contextMenu={{ items: messageMenu, label: language.contextMenu.messageMenu, native: MESSAGE_MENU_NATIVE, touchText: '.chattext' }}
      onclickcapture={handleButtonTriggerWithin}
      onsubmitcapture={handleFormTriggerWithin}>
     <div class="text-textcolor grow max-w-full sm:px-4 py-4">
@@ -1572,9 +1655,9 @@
                 <!-- Header: icon + name -->
                 <div class="flex items-center gap-3 mb-4">
                     {@render senderIcon({rounded: DBState.db.roundIcons})}
-                    {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground" && DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]}
+                    {#if isPlayground && currentMsg}
                         <span class="text-lg sm:text-xl text-textcolor flex items-center">
-                            <span>{DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]?.role === 'char' ? 'Assistant' : 'User'}</span>
+                            <span>{currentMsg.role === 'char' ? 'Assistant' : 'User'}</span>
                             <button class="ml-2 text-textcolor2 hover:text-textcolor" onclick={() => {
                                 togglePlaygroundRole()
                                 ReloadChatPointer.update((v) => {
@@ -1618,10 +1701,10 @@
 <div class="flex max-w-full justify-center risu-chat"
      bind:this={sharedRoot}
      data-chat-index={idx}
-     data-chat-id={DBState.db.characters?.[selIdState.selId]?.chats?.[DBState.db.characters?.[selIdState.selId]?.chatPage]?.message?.[idx]?.chatId ?? ''}
+     data-chat-id={resolvedChatId}
      data-role={role === 'user' ? 'user' : role === 'char' ? 'char' : undefined}
      style={isLastMemory ? `border-top:${DBState.db.memoryLimitThickness}px solid rgba(98, 114, 164, 0.7);` : ''}
-     use:contextMenu={{ items: messageMenu, label: language.contextMenu.messageMenu, native: ['editable', 'selection', 'link', 'media'], touchText: '.chattext' }}
+     use:contextMenu={{ items: messageMenu, label: language.contextMenu.messageMenu, native: MESSAGE_MENU_NATIVE, touchText: '.chattext' }}
      onclickcapture={handleButtonTriggerWithin}
      onsubmitcapture={handleFormTriggerWithin}>
     <div class="text-textcolor mt-1 ml-4 mr-4 mb-1 p-2 bg-transparent grow border-t-gray-900 border-opacity/30 border-transparent flexium items-start max-w-full" >
@@ -1683,9 +1766,9 @@
             {@render senderIcon({rounded: DBState.db.roundIcons})}
             <span class="flex flex-col ml-4 w-full max-w-full min-w-0 text-black">
                 <div class="flexium items-center chat-width">
-                    {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground" && !blankMessage && DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]}
+                    {#if isPlayground && !blankMessage && currentMsg}
                         <span class="chat-width text-xl border-darkborderc flex items-center text-textcolor">
-                            <span>{DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]?.role === 'char' ? 'Assistant' : 'User'}</span>
+                            <span>{currentMsg.role === 'char' ? 'Assistant' : 'User'}</span>
                             <button class="ml-2 text-textcolor2 hover:text-textcolor" onclick={() => {
                                 togglePlaygroundRole()
                                 ReloadChatPointer.update((v) => {
@@ -1716,9 +1799,9 @@
             {@render senderIcon({rounded: DBState.db.roundIcons})}
             <span class="flex flex-col ml-4 w-full max-w-full min-w-0 text-black">
                 <div class="flexium items-center chat-width">
-                    {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground" && !blankMessage && DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]}
+                    {#if isPlayground && !blankMessage && currentMsg}
                         <span class="chat-width text-xl border-darkborderc flex items-center text-textcolor">
-                            <span>{DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]?.role === 'char' ? 'Assistant' : 'User'}</span>
+                            <span>{currentMsg.role === 'char' ? 'Assistant' : 'User'}</span>
                             <button class="ml-2 text-textcolor2 hover:text-textcolor" onclick={() => {
                                 togglePlaygroundRole()
                                 ReloadChatPointer.update((v) => {

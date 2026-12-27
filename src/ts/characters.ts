@@ -1,6 +1,7 @@
 import { get, writable } from "svelte/store";
 import { saveImage, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getShownChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
 import { ensureChatHydrated } from "./storage/chatStorage";
+import { beforeOpeningChat } from "./sync/editorEntry";
 import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertWait, notifySuccess, notifyInfo, notifyWarning } from "./alert";
 import { isCharacterGenerating } from "./process/generationState";
 import { archiveCharacter } from "./characterArchive";
@@ -500,6 +501,7 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     updateInteraction?:boolean,
 } = {}){
     let cha = typeof(indexOrCharacter) === 'number' ? getCharacterByIndex(indexOrCharacter) : indexOrCharacter
+    const originalCha = cha
     if(cha.chats.length === 0){
         cha.chats = [{
             message: [],
@@ -527,23 +529,23 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     if(checkNullish(cha.utilityBot)){
         cha.utilityBot = false
     }
-    cha.triggerscript = cha.triggerscript ?? []
-    cha.alternateGreetings = cha.alternateGreetings ?? []
-    cha.exampleMessage = cha.exampleMessage ?? ''
-    cha.creatorNotes = cha.creatorNotes ?? ''
-    cha.systemPrompt = cha.systemPrompt ?? ''
-    cha.tags = cha.tags ?? []
-    cha.creator = cha.creator ?? ''
-    cha.characterVersion = cha.characterVersion ?? ''
-    cha.personality = cha.personality ?? ''
-    cha.scenario = cha.scenario ?? ''
-    cha.firstMsgIndex = cha.firstMsgIndex ?? -1
-    cha.additionalData = cha.additionalData ?? {
+    cha.triggerscript ??= []
+    cha.alternateGreetings ??= []
+    cha.exampleMessage ??= ''
+    cha.creatorNotes ??= ''
+    cha.systemPrompt ??= ''
+    cha.tags ??= []
+    cha.creator ??= ''
+    cha.characterVersion ??= ''
+    cha.personality ??= ''
+    cha.scenario ??= ''
+    cha.firstMsgIndex ??= -1
+    cha.additionalData ??= {
         tag: [],
         creator: '',
         character_version: ''
     }
-    cha.voicevoxConfig = cha.voicevoxConfig ?? {
+    cha.voicevoxConfig ??= {
         SPEED_SCALE: 1,
         PITCH_SCALE: 0,
         INTONATION_SCALE: 1,
@@ -566,7 +568,10 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     cha.backgroundHTML ??= ''
     cha.backgroundCSS ??= ''
     cha.creation_date ??= Date.now()
-    cha.globalLore = updateLorebooks(cha.globalLore)
+    const updatedLore = updateLorebooks(cha.globalLore)
+    if (updatedLore !== cha.globalLore) {
+        cha.globalLore = updatedLore
+    }
     if(!cha.newGenData){
         cha = updateInlayScreen(cha)
     }
@@ -580,23 +585,48 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
         cha.customscript = []
     }
     cha.lastInteraction = Date.now()
-    if(typeof(indexOrCharacter) === 'number'){
+    if(typeof(indexOrCharacter) === 'number' && cha !== originalCha){
         setCharacterByIndex(indexOrCharacter, cha)
     }
-    for(let i = 0; i < cha.chats.length; i++){
-        const chat = cha.chats[i]
+    const ensureChatFields = (chat: Chat) => {
+        if (!chat) return
         chat.fmIndex ??= cha.firstMsgIndex ?? -1
-        if(!chat.id){
+        if (!chat.id) {
             chat.id = uuidv4()
         }
-        if(!chat.localLore){
+        if (!chat.localLore) {
             chat.localLore = []
+        }
+    }
+    if (arg.updateInteraction) {
+        // Opening a character: boot assignIds + stubToPlaceholder already
+        // populated id/fmIndex/localLore on all chats. Only validate the active
+        // chat here instead of walking thousands of placeholder chats through
+        // Svelte 5 proxies on every character switch.
+        ensureChatFields(cha.chats[cha.chatPage])
+    } else {
+        for(let i = 0; i < cha.chats.length; i++){
+            ensureChatFields(cha.chats[i])
         }
     }
     return cha
 }
 
 export function updateLorebooks(book:loreBook[]){
+    if (!Array.isArray(book) || book.length === 0) {
+        return book
+    }
+    let needsUpdate = false
+    for (let i = 0; i < book.length; i++) {
+        const v = book[i]
+        if (!v || !v.bookVersion || v.bookVersion < 2) {
+            needsUpdate = true
+            break
+        }
+    }
+    if (!needsUpdate) {
+        return book
+    }
     return book.map((v) => {
         v.bookVersion ??= 1
         if(v.bookVersion >= 2){
@@ -704,6 +734,22 @@ export async function addCharacter(arg:{
 export function changeChar(index: number, arg:{
     reseter?:()=>any,
 } = {}) {
+    if (get(selectedCharID) < 0) {
+        const id = getDatabase().characters[index]?.chaId
+        if (id) {
+            const waiting = beforeOpeningChat(id, () => {
+                if (get(selectedCharID) >= 0) return
+                const chars = getDatabase().characters
+                const live = chars[index]?.chaId === id ? index : chars.findIndex(c => c?.chaId === id)
+                if (live >= 0) openCharacter(live, arg)
+            })
+            if (waiting) return waiting
+        }
+    }
+    openCharacter(index, arg)
+}
+
+function openCharacter(index: number, arg: { reseter?: () => any }) {
     const reseter = arg.reseter ?? (() => {})
     // Opening another character while a reply generates is fine (0.7.2): the
     // send keeps writing to its own chat (process/generationPin.ts).

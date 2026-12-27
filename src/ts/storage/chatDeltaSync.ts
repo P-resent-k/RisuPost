@@ -1,5 +1,6 @@
 import type { Chat } from './database.svelte'
-import { createMessageFingerprinter, messageFingerprints, prefixFingerprint } from './chatFingerprint'
+import { createMessageFingerprinter, messageFingerprint, prefixFingerprint } from './chatFingerprint'
+import { yieldTask } from '../gui/yieldTask'
 
 // Chat delta sync — transfer only what changed for long chats.
 //
@@ -24,14 +25,27 @@ export interface ChatDeltaTransport {
     saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'>
 }
 
+export interface ChatCopyEntry {
+    chat: Chat
+    fingerprints?: string[]
+}
+
 export interface ChatCopyStore {
     get(key: string): Promise<Chat | null>
-    put(key: string, chat: Chat): Promise<void>
+    put(key: string, chat: Chat, fingerprints?: string[]): Promise<void>
+    /** Optional fast path returning stored message fingerprints alongside the copy. */
+    getEntry?(key: string): Promise<ChatCopyEntry | null>
+    /** True when put() synchronously snapshots chat (e.g. open IDB store.put), avoiding a duplicate structuredClone. */
+    readonly syncSnapshotPut?: boolean
 }
 
 // Only long chats are worth a local copy; short ones load fast anyway.
 export const CACHE_MIN_MESSAGES = 40
 export const CACHE_MAX_ENTRIES = 24
+const FINGERPRINT_SLICE_MS = 8
+// A blocked IndexedDB open/transaction (e.g. during WebView recovery)
+// must not keep a server-backed chat stuck behind its optional cache.
+const CACHE_READ_TIMEOUT_MS = 500
 
 function chatCopyKey(chaId: string, chatId: string) {
     return `${chaId}|${chatId}`
@@ -39,6 +53,43 @@ function chatCopyKey(chaId: string, chatId: string) {
 
 function isUsableCopy(chat: any): chat is Chat {
     return !!chat && typeof chat === 'object' && Array.isArray(chat.message) && chat.message.length > 0 && !chat._placeholder
+}
+
+function hasValidFingerprints(fingerprints: unknown, count: number): fingerprints is string[] {
+    if (!Array.isArray(fingerprints) || fingerprints.length !== count) return false
+    for (const fp of fingerprints) {
+        if (typeof fp !== 'string' || !/^[a-f0-9]{16}$/.test(fp)) return false
+    }
+    return true
+}
+
+async function readCopy(copies: ChatCopyStore, key: string): Promise<ChatCopyEntry | null> {
+    const read = copies.getEntry ? copies.getEntry(key) : copies.get(key).then(chat => chat ? { chat } : null)
+    let timer: ReturnType<typeof setTimeout>
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Chat cache read timed out')), CACHE_READ_TIMEOUT_MS)
+    })
+    try {
+        return await Promise.race([read, timeout])
+    } finally {
+        clearTimeout(timer!)
+    }
+}
+
+async function messageFingerprintsChunked(messages: readonly unknown[], expected?: string[]): Promise<string[]> {
+    const out = expected ?? new Array<string>(messages.length)
+    let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0
+    for (let i = 0; i < messages.length; i++) {
+        const fp = messageFingerprint(messages[i])
+        if (expected) {
+            if (fp !== expected[i]) throw new Error('Cached chat does not match its fingerprints')
+        } else out[i] = fp
+        if (typeof performance !== 'undefined' && performance.now() - sliceStart >= FINGERPRINT_SLICE_MS) {
+            await yieldTask()
+            sliceStart = performance.now()
+        }
+    }
+    return out
 }
 
 export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatCopyStore) {
@@ -60,44 +111,83 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
     async function fetchChat(chaId: string, chatIndex: number, chatId: string): Promise<Chat | null> {
         const key = chatCopyKey(chaId, chatId)
         let copy: Chat | null = null
+        let copyFingerprints: string[] | null = null
+        let cachedFingerprints = false
+        let cacheAvailable = true
         try {
-            const stored = await copies.get(key)
-            if (isUsableCopy(stored)) copy = stored
+            const entry = await readCopy(copies, key)
+            if (entry && isUsableCopy(entry.chat)) {
+                copy = entry.chat
+                if (hasValidFingerprints(entry.fingerprints, copy.message.length)) {
+                    copyFingerprints = entry.fingerprints
+                    cachedFingerprints = true
+                } else {
+                    copyFingerprints = await messageFingerprintsChunked(copy.message)
+                }
+            }
         } catch {
+            // Do not retain large pending writes behind a blocked database.
+            cacheAvailable = !!copy
             copy = null
+            copyFingerprints = null
         }
-        const copyFingerprints = copy ? messageFingerprints(copy.message) : null
         const base = copy && copyFingerprints
             ? { count: copy.message.length, fp: prefixFingerprint(copyFingerprints, copy.message.length) }
             : null
 
-        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, base)
+        // The server verifies the stored hashes, not the bytes read out of
+        // IDB. Check the latter concurrently, without allocating a second
+        // fingerprint array. Never expose a stale or partial prefix.
+        const [first, verified] = await Promise.all([
+            transport.fetchChatContentDelta(chaId, chatIndex, chatId, base),
+            cachedFingerprints && copy && copyFingerprints
+                ? messageFingerprintsChunked(copy.message, copyFingerprints).then(() => true, () => false)
+                : true,
+        ])
+        let result = first
+        if (result && result.deltaBase !== null && (!verified || result.deltaBase !== base?.count)) {
+            if (base) result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, null)
+            if (result && result.deltaBase !== null) throw new Error('Unexpected chat delta on full request')
+        }
         if (!result) return null
 
         let full: Chat = result.chat
         let fingerprints: string[]
         if (result.deltaBase !== null && copy && copyFingerprints && result.deltaBase === copy.message.length) {
             full = { ...result.chat, message: copy.message.concat(result.chat.message) }
-            fingerprints = copyFingerprints.concat(messageFingerprints(result.chat.message))
+            const tail = result.chat.message.length > 0
+                ? await messageFingerprintsChunked(result.chat.message)
+                : []
+            fingerprints = tail.length > 0 ? copyFingerprints.concat(tail) : copyFingerprints
         } else {
-            fingerprints = messageFingerprints(full.message ?? [])
+            fingerprints = await messageFingerprintsChunked(full.message ?? [])
         }
         remember(key, fingerprints)
 
         // The copy supplies only the prefix. If the server returned no
-        // extra lines, its current metadata is already in full, and there
-        // is no reason to write an identical multi-MB prefix back to IDB.
-        if ((full.message?.length ?? 0) >= CACHE_MIN_MESSAGES &&
-            !(copy && result.deltaBase === copy.message.length && full.message.length === copy.message.length)) {
-            // Clone now, while `full` is still a plain object (it becomes
-            // reactive state once the caller applies it).
-            let snapshot: Chat | null = null
-            try {
-                snapshot = structuredClone(full)
-            } catch {
-                snapshot = null
+        // extra lines and the stored entry already carries fingerprints,
+        // there is no reason to write an identical multi-MB prefix back to IDB.
+        const unchangedWithFingerprints = !!(
+            copy && cachedFingerprints &&
+            result.deltaBase === copy.message.length &&
+            full.message.length === copy.message.length
+        )
+        if (cacheAvailable && (full.message?.length ?? 0) >= CACHE_MIN_MESSAGES && !unchangedWithFingerprints) {
+            if (copies.syncSnapshotPut) {
+                // IndexedDB store.put() runs structured clone synchronously at
+                // call time, so cloning beforehand would clone the multi-MB chat twice.
+                void copies.put(key, full, fingerprints).catch(() => {})
+            } else {
+                // Clone now, while `full` is still a plain object (it becomes
+                // reactive state once the caller applies it).
+                let snapshot: Chat | null = null
+                try {
+                    snapshot = structuredClone(full)
+                } catch {
+                    snapshot = null
+                }
+                if (snapshot) void copies.put(key, snapshot, fingerprints).catch(() => {})
             }
-            if (snapshot) void copies.put(key, snapshot).catch(() => {})
         }
         return full
     }
@@ -164,6 +254,7 @@ const DB_NAME = 'pocketrisu-chat-copies'
 const STORE = 'chats'
 
 let dbPromise: Promise<IDBDatabase> | null = null
+let openedDb: IDBDatabase | null = null
 
 function openCopyDb(): Promise<IDBDatabase> {
     if (dbPromise) return dbPromise
@@ -180,10 +271,22 @@ function openCopyDb(): Promise<IDBDatabase> {
                 store.createIndex('usedAt', 'usedAt')
             }
         }
-        request.onsuccess = () => resolve(request.result)
+        request.onsuccess = () => {
+            const db = request.result
+            openedDb = db
+            const reset = () => {
+                if (openedDb === db) {
+                    openedDb = null
+                    dbPromise = null
+                }
+            }
+            db.onclose = reset
+            db.onversionchange = () => { reset(); db.close() }
+            resolve(db)
+        }
         request.onerror = () => reject(request.error)
     })
-    dbPromise.catch(() => { dbPromise = null })
+    dbPromise.catch(() => { dbPromise = null; openedDb = null })
     return dbPromise
 }
 
@@ -195,8 +298,34 @@ function done(tx: IDBTransaction): Promise<void> {
     })
 }
 
+function writeCopyRecord(db: IDBDatabase, key: string, chat: Chat, fingerprints?: string[]): Promise<void> {
+    const tx = db.transaction(STORE, 'readwrite')
+    const store = tx.objectStore(STORE)
+    store.put(fingerprints ? { key, chat, fingerprints, usedAt: Date.now() } : { key, chat, usedAt: Date.now() })
+    // Evict least recently written copies. A hit never rewrites a blob.
+    const countRequest = store.count()
+    countRequest.onsuccess = () => {
+        let excess = countRequest.result - CACHE_MAX_ENTRIES
+        if (excess <= 0) return
+        const cursorRequest = store.index('usedAt').openCursor()
+        cursorRequest.onsuccess = () => {
+            const cursor = cursorRequest.result
+            if (!cursor || excess <= 0) return
+            if (cursor.primaryKey !== key) {
+                cursor.delete()
+                excess--
+            }
+            cursor.continue()
+        }
+    }
+    return done(tx)
+}
+
 export const indexedDbChatCopies: ChatCopyStore = {
-    async get(key) {
+    // Both the open transaction and the reopen fallback below snapshot
+    // synchronously. Even a connection closing mid-request needs only one clone.
+    syncSnapshotPut: true,
+    async getEntry(key) {
         const db = await openCopyDb()
         const tx = db.transaction(STORE, 'readonly')
         const store = tx.objectStore(STORE)
@@ -206,29 +335,31 @@ export const indexedDbChatCopies: ChatCopyStore = {
             request.onerror = () => reject(request.error)
         })
         await done(tx)
-        return record?.chat ?? null
+        if (!record?.chat) return null
+        return { chat: record.chat, fingerprints: record.fingerprints }
     },
-    async put(key, chat) {
-        const db = await openCopyDb()
-        const tx = db.transaction(STORE, 'readwrite')
-        const store = tx.objectStore(STORE)
-        store.put({ key, chat, usedAt: Date.now() })
-        // Evict least recently written copies. A hit never rewrites a blob.
-        const countRequest = store.count()
-        countRequest.onsuccess = () => {
-            let excess = countRequest.result - CACHE_MAX_ENTRIES
-            if (excess <= 0) return
-            const cursorRequest = store.index('usedAt').openCursor()
-            cursorRequest.onsuccess = () => {
-                const cursor = cursorRequest.result
-                if (!cursor || excess <= 0) return
-                if (cursor.primaryKey !== key) {
-                    cursor.delete()
-                    excess--
-                }
-                cursor.continue()
+    async get(key) {
+        const entry = await indexedDbChatCopies.getEntry!(key)
+        return entry?.chat ?? null
+    },
+    put(key, chat, fingerprints) {
+        // When the DB is already open (always true right after getEntry), start
+        // the transaction synchronously so store.put() snapshots the plain chat
+        // before the caller wraps/mutates it — no separate structuredClone needed.
+        if (openedDb) {
+            try {
+                return writeCopyRecord(openedDb, key, chat, fingerprints)
+            } catch {
+                openedDb = null
+                dbPromise = null
             }
         }
-        await done(tx)
+        let snapshot: Chat
+        try {
+            snapshot = structuredClone(chat)
+        } catch {
+            return Promise.resolve()
+        }
+        return openCopyDb().then((db) => writeCopyRecord(db, key, snapshot, fingerprints))
     },
 }

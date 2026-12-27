@@ -63,17 +63,75 @@ fn base_bytes(base: &Base) -> Vec<u8> {
     out
 }
 
+pub(super) fn parse_base(v: &Value) -> Result<Arc<Base>, String> {
+    let entries = v.as_obj().ok_or("invalid sync base")?;
+    if entries.has_duplicate_keys() { return Err("duplicate sync base key".into()); }
+    let mut base = Base::with_capacity(entries.len());
+    for (id, hash) in entries.iter() {
+        base.insert(id.to_string(), hash.as_str().ok_or("invalid sync base hash")?.to_owned());
+    }
+    Ok(Arc::new(base))
+}
+
+// Protocol 6 peers without snapshots keep their original request shape.
+pub(super) fn base_condition(check: &session::BaseCheck) -> Value {
+    let Some(snapshot) = &check.snapshot else { return Value::Undefined };
+    jsobj! {"previous" => check.previous.as_deref().map(Value::from).unwrap_or(Value::Null), "snapshot" => snapshot.as_str()}
+}
+
+pub(super) fn read_condition(body: &Value) -> Result<Option<session::BaseCheck>, ()> {
+    let condition = body.get("condition");
+    if matches!(condition, Value::Undefined) { return Ok(None); }
+    if condition.as_obj().ok_or(())?.has_duplicate_keys() { return Err(()); }
+    let snapshot = condition.get("snapshot").as_str().filter(|s| !s.is_empty() && s.len() <= 1024).ok_or(())?;
+    let previous = match condition.get("previous") {
+        Value::Null => None,
+        value => Some(value.as_str().filter(|s| s.len() == 27 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).ok_or(())?.to_owned()),
+    };
+    Ok(Some(session::BaseCheck { previous, snapshot: Some(snapshot.to_owned()) }))
+}
+
 impl Sync {
-    pub(super) fn save_agreement(&self, peer: &str, base: Arc<Base>) -> Result<(), String> {
+    pub(super) fn save_agreement(&self, peer: &str, base: Arc<Base>, check: Option<session::BaseCheck>) -> Result<bool, String> {
+        let before = self.revisions()?;
+        let current = self.load_agreement(peer)?;
+        if current.as_deref() == Some(base.as_ref()) {
+            return Ok(self.revisions()?.bases == before.bases);
+        }
+        let changed = check.as_ref().is_some_and(|g| g.previous != current.as_deref().map(session::base_digest));
+        if changed {
+            // The other side may be one receipt behind after a disconnect.
+            // Only a fresh view of this device can supersede an unexpected
+            // agreement. Independent media writes do not invalidate that view.
+            let prefix = format!("{}|{}:", self.data_at(before), before.pointers);
+            if !check.as_ref().and_then(|g| g.snapshot.as_deref()).is_some_and(|s| s.starts_with(&prefix)) {
+                return Ok(false);
+            }
+        }
         let bytes = base_bytes(&base);
+        let key = format!("sync/meta/base/{peer}");
+        // Keep sorting, hashing and encoding outside the peer/settings lock.
+        // The write transaction rechecks the revision we actually read.
         let _guard = self.meta_lock.lock_or_recover();
-        let before = self.revisions()?.bases;
-        self.kv().set(&format!("sync/meta/base/{peer}"), &bytes).map_err(|e| e.to_string())?;
-        let after = self.revisions()?.bases;
-        if before.followed_by(after) {
+        let saved = (|| -> rusqlite::Result<Option<revisions::Revision>> {
+            let mut conn = self.kv().lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let live = revisions::Revisions::read(&tx)?;
+            if before.bases != live.bases || (changed && (live.data != before.data || live.pointers != before.pointers)) {
+                return Ok(None);
+            }
+            tx.prepare_cached("INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")?
+                .execute(rusqlite::params![key, bytes, crate::auth::now_ms() as i64])?;
+            let after = revisions::Revisions::read(&tx)?.bases;
+            tx.commit()?;
+            Ok(Some(after))
+        })().map_err(|e| e.to_string())?;
+        let Some(after) = saved else { return Ok(false) };
+        if before.bases.followed_by(after) {
             self.cache.lock_or_reset().base = Some((peer.to_string(), after, base));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn load_agreement(&self, peer: &str) -> Result<Option<Arc<Base>>, String> {
@@ -91,12 +149,7 @@ impl Sync {
         if v.is_nullish() {
             return Ok(None);
         }
-        let entries = v.as_obj().ok_or("invalid sync base")?;
-        let mut base = Base::with_capacity(entries.len());
-        for (id, hash) in entries.iter() {
-            base.insert(id.to_string(), hash.as_str().ok_or("invalid sync base hash")?.to_owned());
-        }
-        let base = Arc::new(base);
+        let base = parse_base(&v)?;
         self.cache.lock_or_reset().base = Some((peer.to_string(), current, base.clone()));
         Ok(Some(base))
     }
@@ -106,6 +159,60 @@ impl Sync {
 mod tests {
     use super::*;
     use crate::sync::index::{index_to_stored_value, Entry};
+
+    fn sample_base(h: &str) -> Arc<Base> {
+        Arc::new(Base::from([("root:temperature".into(), h.to_owned())]))
+    }
+
+    #[test]
+    fn base_conditions_are_optional_for_legacy_peers_but_checked_when_present() {
+        let old = jsobj! {"base" => store::base_to_value(&sample_base("a"))};
+        let mut legacy = old.clone();
+        legacy.set("condition", base_condition(&session::BaseCheck { previous: None, snapshot: None }));
+        assert_eq!(crate::jsjson::to_vec(&old), crate::jsjson::to_vec(&legacy));
+        assert!(read_condition(&old).unwrap().is_none());
+        assert_eq!(parse_base(old.get("base")).unwrap(), sample_base("a"));
+        assert!(parse_base(&jsobj! {"key" => Value::Null}).is_err());
+        assert!(read_condition(&jsobj! {"condition" => Value::Null}).is_err());
+        assert!(read_condition(&jsobj! {"condition" => jsobj! {"snapshot" => "bad"}}).is_err());
+        for previous in [None, Some(session::base_digest(&sample_base("b")))] {
+            let check = session::BaseCheck { previous, snapshot: Some("db|2:media".into()) };
+            let body = jsobj! {"condition" => base_condition(&check)};
+            let roundtrip = read_condition(&body).unwrap().unwrap();
+            assert_eq!(roundtrip.previous, check.previous);
+            assert_eq!(roundtrip.snapshot, check.snapshot);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_receipt_cannot_rewind_an_agreement_after_an_intervening_edit() {
+        let (sync, dir) = super::super::host::prewarm_tests::make_sync_for_platform("android");
+        let first = sample_base("a");
+        let next = sample_base("b");
+        let expected = |snapshot: String| Some(session::BaseCheck {
+            previous: Some(session::base_digest(&first)), snapshot: Some(snapshot),
+        });
+        let store = |base, check| sync.save_agreement("other", base, check).unwrap();
+        assert!(store(first.clone(), None));
+        let old = sync.sync_version();
+        sync.kv().set("plugin-storage/test", b"changed").unwrap();
+        assert!(store(next.clone(), expected(sync.sync_version())));
+        let revision = sync.revisions().unwrap().bases;
+        assert!(!store(sample_base("late"), expected(old.clone())));
+        assert!(store(next.clone(), expected(old)));
+        assert_eq!(sync.load_agreement("other").unwrap(), Some(next));
+        assert_eq!(sync.revisions().unwrap().bases, revision);
+        let current = sync.sync_version();
+        sync.kv().set("assets/image", b"payload").unwrap();
+        assert!(store(sample_base("c"), expected(current)));
+        let old = sync.sync_version();
+        sync.kv().set("sync/meta/devices", b"{}").unwrap();
+        assert!(!store(first.clone(), expected(old)));
+        assert_eq!(sync.load_agreement("other").unwrap(), Some(sample_base("c")));
+        drop(sync);
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn typed_metadata_matches_the_protocol_6_json() {

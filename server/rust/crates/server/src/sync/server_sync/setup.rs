@@ -36,6 +36,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         ui_event: tokio::sync::watch::channel(crate::auth::now_ms() as u64).0,
         pass_wake: Arc::new(tokio::sync::Notify::new()),
         standby_wake: Arc::new(tokio::sync::Notify::new()),
+        quiet_wake: Arc::new(tokio::sync::Notify::new()),
         weak: Mutex::new(Weak::new()),
     });
     *sync.weak.lock_or_recover() = Arc::downgrade(&sync);
@@ -54,6 +55,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
             Some(s) => {
                 if let Ok(mut c) = s.cache.try_lock() {
                     *c = DecodedCache::default();
+                }
+                if let Ok(v) = s.vol.try_lock() {
+                    let catalog = v.file_catalog.clone();
+                    drop(v);
+                    if let Ok(mut c) = catalog.try_lock() { c.evict(); };
                 }
                 true
             }
@@ -100,6 +106,39 @@ fn hostname() -> String {
 }
 
 pub(super) fn start(sync: &Arc<Sync>) {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        let weak = Arc::downgrade(sync);
+        let mut network = crate::app_shell::network_events();
+        let mut epoch = *network.borrow_and_update();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = network.changed() => if changed.is_err() { return; },
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        if weak.strong_count() == 0 { return; }
+                        continue;
+                    }
+                }
+                // Let addresses and DNS settle. The latest event is enough.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let current = *network.borrow_and_update();
+                let changed_route = std::mem::replace(&mut epoch, current) != current;
+                let Some(s) = weak.upgrade() else { return };
+                if s.locked() || s.updating() || s.state.stopping.load(std::sync::atomic::Ordering::SeqCst) { continue; }
+                if !changed_route {
+                    if crate::app_shell::screen_visible() {
+                        // The WebView can still be paused. Wake only pending
+                        // probes. The rediscovery loop checks explicit pause.
+                        s.advance_quiet_discovery(Instant::now());
+                    }
+                    continue;
+                }
+                if s.blocking(|s| s.paused_since().is_none() && s.has_partners()).await {
+                    s.wake_after_route_change();
+                }
+            }
+        });
+    }
     let interval = env_num(&sync.state, "POCKETRISU_SYNC_INTERVAL_MS").filter(|n| *n > 0.0).map(|n| n as u64).unwrap_or(DEFAULT_INTERVAL_MS);
     let poll = env_num(&sync.state, "POCKETRISU_SYNC_QUESTION_POLL_MS").filter(|n| *n > 0.0).map(|n| n as u64).unwrap_or(DEFAULT_QUESTION_POLL_MS);
     let weak = Arc::downgrade(sync);
@@ -111,8 +150,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
             iv.tick().await;
             let Some(s) = weak.upgrade() else { break };
             s.vol.lock_or_recover().activity.prune();
-            // Stop all periodic probes, LAN discovery, and DB decoding when no
-            // peer was found on the network; resume on manual sync or peer contact.
+            // Only lightweight rediscovery runs while all peers are offline.
             if s.is_offline_halted() {
                 continue;
             }
@@ -189,6 +227,38 @@ pub(super) fn start(sync: &Arc<Sync>) {
                 let f = s.sync_background();
                 drop(s);
                 f.await;
+            }
+        }
+    });
+    // Quiet periodic low-cost rediscovery: continues probing offline peers
+    // (including when offline_halted evicted DB caches, or on a standalone
+    // server with no open screen) using read-only identity + revision checks
+    // and throttled LAN discovery, never decoding the database.
+    let weak = Arc::downgrade(sync);
+    let wake = sync.quiet_wake();
+    tokio::spawn(async move {
+        loop {
+            let Some(s) = weak.upgrade() else { break };
+            let next_at = s.run_quiet_rediscovery_step().await;
+            drop(s);
+            match next_at {
+                Some(at) => {
+                    let delay = at
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(25));
+                    tokio::select! {
+                        _ = wake.notified() => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                            if weak.strong_count() == 0 { break; }
+                        }
+                    }
+                }
             }
         }
     });

@@ -123,11 +123,15 @@ export function resetScriptCache(){
     templateIds.clear()
     processScriptCache.clear()
     bestMatchCache = new Map()
-    compiledRegexCache.clear()
 }
 // stores.svelte.ts runs it (storeHooks.ts) when the GUI reloads (ReloadGUIPointer).
+// Keep compiledRegexCache warm across chat/GUI reloads (RegExp compilation depends
+// only on pattern+flags and is LRU-capped); clear it on memory pressure.
 setScriptCacheResetHandler(resetScriptCache)
-registerMemoryTrimHook(resetScriptCache)
+registerMemoryTrimHook(() => {
+    resetScriptCache()
+    compiledRegexCache.clear()
+})
 
 const MAX_SCRIPT_CBS_PASSES = 5
 

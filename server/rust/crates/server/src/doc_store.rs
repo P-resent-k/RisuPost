@@ -147,6 +147,19 @@ pub trait DocStore: Send + Sync {
 
     /// The whole document as legacy RisuSave bytes.
     fn read_encoded(&self) -> KvResult<Option<Vec<u8>>>;
+    /// Atomically reads the encoded document together with its fingerprint.
+    /// Legacy stores fetch unchunked blobs in one SQLite read instead of three
+    /// and avoid scanning `manifest_chunks` twice for chunked blobs.
+    fn read_encoded_with_fingerprint(&self) -> KvResult<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(fp) = self.fingerprint()? else { return Ok(None) };
+        let Some(raw) = self.read_encoded()? else { return Ok(None) };
+        if self.fingerprint()?.as_deref() != Some(fp.as_slice()) {
+            let Some(fp2) = self.fingerprint()? else { return Ok(None) };
+            let Some(raw2) = self.read_encoded()? else { return Ok(None) };
+            return Ok(Some((raw2, fp2)));
+        }
+        Ok(Some((raw, fp)))
+    }
     /// Encodes a whole document for [`Self::write`] / [`Self::write_in`].
     fn prepare(&self, full: &Value) -> PreparedDoc {
         PreparedDoc::from_encoded(Bytes::from(risusave::encode_legacy(full)))
@@ -218,6 +231,11 @@ pub trait DocStore: Send + Sync {
     fn load_view_value(&self) -> KvResult<Option<Value>> {
         Ok(self.read_encoded()?.and_then(|raw| risusave::decode_view_raw(&Bytes::from(raw))))
     }
+    /// Like [`Self::load_view_value`], also returning the live [`crate::doc_rows::RowSource`]
+    /// and content fingerprint when backed by rows so callers avoid rescanning `doc_rows`.
+    fn load_view_with_rows(&self) -> KvResult<Option<(Value, Option<crate::doc_rows::RowSource>, Option<Vec<u8>>)>> {
+        Ok(self.load_view_value()?.map(|v| (v, None, None)))
+    }
     /// Details for `/api/db/storage-format`.
     fn status(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -256,6 +274,38 @@ impl DocStore for LegacyDoc {
     }
     fn read_encoded(&self) -> KvResult<Option<Vec<u8>>> {
         self.kv.get(DB_BLOB_KEY)
+    }
+    fn read_encoded_with_fingerprint(&self) -> KvResult<Option<(Vec<u8>, Vec<u8>)>> {
+        use rusqlite::types::ValueRef;
+        use rusqlite::OptionalExtension;
+        let conn = self.kv.lock();
+        let row: Option<Vec<u8>> = conn
+            .prepare_cached("SELECT value FROM kv WHERE key = ?")?
+            .query_row([DB_BLOB_KEY], |r| {
+                Ok(match r.get_ref(0)? {
+                    ValueRef::Blob(b) => b.to_vec(),
+                    ValueRef::Text(t) => t.to_vec(),
+                    _ => Vec::new(),
+                })
+            })
+            .optional()?;
+        let Some(v) = row else { return Ok(None) };
+        if v == crate::kv::CHUNK_MARKER {
+            let mut fp = b"C".to_vec();
+            let mut st = conn.prepare_cached("SELECT hash FROM manifest_chunks WHERE manifest_key = ? ORDER BY seq")?;
+            let rows = st.query_map([DB_BLOB_KEY], |r| r.get::<_, String>(0))?;
+            for h in rows {
+                fp.extend_from_slice(h?.as_bytes());
+                fp.push(b',');
+            }
+            let Some(raw) = raw::get(&conn, DB_BLOB_KEY)? else { return Ok(None) };
+            Ok(Some((raw, fp)))
+        } else {
+            let mut fp = Vec::with_capacity(1 + v.len());
+            fp.push(b'R');
+            fp.extend_from_slice(&v);
+            Ok(Some((v, fp)))
+        }
     }
     fn write(&self, doc: &PreparedDoc) -> KvResult<()> {
         self.kv.set(DB_BLOB_KEY, &doc.encoded)
@@ -477,6 +527,9 @@ impl DocStore for DocSwitch {
     fn read_encoded(&self) -> KvResult<Option<Vec<u8>>> {
         self.current().read_encoded()
     }
+    fn read_encoded_with_fingerprint(&self) -> KvResult<Option<(Vec<u8>, Vec<u8>)>> {
+        self.current().read_encoded_with_fingerprint()
+    }
     fn prepare(&self, full: &Value) -> PreparedDoc {
         self.current().prepare(full)
     }
@@ -525,6 +578,9 @@ impl DocStore for DocSwitch {
     }
     fn load_view_value(&self) -> KvResult<Option<Value>> {
         self.current().load_view_value()
+    }
+    fn load_view_with_rows(&self) -> KvResult<Option<(Value, Option<crate::doc_rows::RowSource>, Option<Vec<u8>>)>> {
+        self.current().load_view_with_rows()
     }
     fn status(&self) -> serde_json::Value {
         self.current().status()
@@ -583,5 +639,20 @@ mod tests {
         assert!(open(kv.clone()).unwrap().lock.is_none(), "an interrupted migration opens the old document");
         kv.set(storage_format::DOC_META_KEY, br#"{"format":2,"state":"active"}"#).unwrap();
         assert!(open(kv.clone()).unwrap().lock.is_some(), "no row implementation yet: locked, as in 0.8.6");
+    }
+
+    #[test]
+    fn legacy_read_encoded_with_fingerprint_matches_plain_and_chunked() {
+        for threshold in [16 * 1024 * 1024, 512] {
+            let kv = Arc::new(Kv::open_in_memory(threshold).unwrap());
+            let doc = LegacyDoc::new(kv.clone());
+            assert_eq!(doc.read_encoded_with_fingerprint().unwrap(), None);
+            let payload: Vec<u8> = (0..12_000).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            doc.write(&PreparedDoc::from_encoded(payload.clone())).unwrap();
+            let (raw, fp) = doc.read_encoded_with_fingerprint().unwrap().unwrap();
+            assert_eq!(raw, payload);
+            assert_eq!(fp, doc.fingerprint().unwrap().unwrap());
+            assert_eq!(fp[0], if threshold == 512 { b'C' } else { b'R' });
+        }
     }
 }

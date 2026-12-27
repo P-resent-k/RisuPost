@@ -7,7 +7,7 @@
 //! - [`list`] — `(key, bytes)` of every `assets/` row without reading a value
 //!   (`kvListWithSizes('assets/')`); [`stats`] — count + bytes in one query.
 //! - [`read`] / [`write`] / [`write_if_missing`] / [`delete`] — whole values
-//!   (plain kv rows; assets are never CDC-chunked).
+//!   (plain kv rows and chunk manifests for large assets).
 //! - [`open_stream`] — a kv value as an HTTP body without loading it whole
 //!   (own read-only connection + one read transaction, 256 KiB pieces).
 //! - [`mime_for_key`], [`detect_mime`], [`ext_mime`] — the Node MIME rules.
@@ -20,6 +20,8 @@ use axum::body::Body;
 use bytes::Bytes;
 use rusqlite::{params, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
+
+mod range_index;
 
 pub const PREFIX: &str = "assets/";
 /// KV prefixes synchronized via the blob union channel (`Kind::Assets`).
@@ -158,18 +160,41 @@ pub fn read(kv: &Kv, key: &str) -> KvResult<Option<Vec<u8>>> {
 
 /// Batch read multiple sync blob keys under a single `kv.lock()` acquisition.
 pub fn read_many(kv: &Kv, keys: &[String]) -> KvResult<Vec<(String, Bytes)>> {
+    use rusqlite::types::ValueRef;
     if keys.is_empty() {
         return Ok(Vec::new());
     }
     let c = kv.lock();
+    let mut get = c.prepare_cached("SELECT value FROM kv WHERE key = ?")?;
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         if !is_sync_key(key) {
             continue;
         }
-        if let Some(v) = crate::kv::raw::get(&c, key)? {
-            out.push((key.clone(), Bytes::from(v)));
-        }
+        // The active SELECT pins one read snapshot while checking a marker.
+        // Ordinary blobs still need just one lookup and one byte copy.
+        let mut rows = get.query([key])?;
+        let Some(row) = rows.next()? else { continue };
+        let bytes = match row.get_ref(0)? {
+            ValueRef::Blob(b) if b == crate::kv::CHUNK_MARKER => {
+                // The generic KV reader joins whatever chunks exist. A
+                // missing chunk would agree with the shortened listing, or
+                // become a literal marker if every referenced chunk vanished.
+                let valid: bool = c.prepare_cached(
+                    "SELECT COUNT(*) = 0 OR (MIN(m.seq) = 0 AND MAX(m.seq) = COUNT(*) - 1
+                     AND MIN(typeof(m.seq) = 'integer' AND typeof(c.data) = 'blob') = 1)
+                     FROM manifest_chunks m LEFT JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ?"
+                )?.query_row([key], |r| r.get(0))?;
+                if !valid { continue; }
+                let Some(data) = crate::kv::raw::get(&c, key)? else { continue };
+                Bytes::from(data)
+            }
+            ValueRef::Blob(b) | ValueRef::Text(b) => Bytes::copy_from_slice(b),
+            ValueRef::Integer(n) => Bytes::from(n.to_string()),
+            ValueRef::Real(n) => Bytes::from(n.to_string()),
+            ValueRef::Null => Bytes::new(),
+        };
+        out.push((key.clone(), bytes));
     }
     Ok(out)
 }
@@ -178,9 +203,10 @@ pub fn write(kv: &Kv, key: &str, value: &[u8]) -> KvResult<()> {
     kv.set(key, value)
 }
 
-const LOGICAL_SIZE_SQL: &str =
+pub(crate) const LOGICAL_SIZE_SQL: &str =
     "SELECT CASE WHEN typeof(value) = 'blob' AND LENGTH(value) = 13 AND value = ? \
      THEN COALESCE((SELECT SUM(LENGTH(c.data)) FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = kv.key), LENGTH(value)) \
+     WHEN typeof(value) = 'text' THEN LENGTH(CAST(value AS BLOB)) \
      ELSE LENGTH(value) END FROM kv WHERE key = ?";
 
 /// Store only when the key is absent, or when the existing row has 0 logical
@@ -299,6 +325,294 @@ fn write_many_if_missing_with_chunk_min(kv: &Kv, items: &[(String, bytes::Bytes)
         let _ = kv.checkpoint("PASSIVE");
     }
     Ok(written)
+}
+
+/// Store a large sync asset from `reader` without loading it into memory,
+/// preserving the same no-clobber / empty-repair rules as [`write_if_missing`].
+/// Rolls back the SQLite transaction if the stream yields fewer or more bytes
+/// than `expected_len`. True = written.
+pub fn write_stream_if_missing(kv: &Kv, key: &str, expected_len: u64, reader: &mut impl std::io::Read) -> KvResult<bool> {
+    if !is_sync_key(key) {
+        return Ok(false);
+    }
+    struct ExactReader<'a, R> {
+        inner: &'a mut R,
+        read: u64,
+        limit: u64,
+    }
+    impl<R: std::io::Read> std::io::Read for ExactReader<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rem = self.limit.saturating_sub(self.read);
+            if rem == 0 {
+                return Ok(0);
+            }
+            let cap = (rem as usize).min(buf.len());
+            let n = self.inner.read(&mut buf[..cap])?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+    let written = {
+        let mut c = kv.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let did_write = {
+            let mut size_stmt = tx.prepare_cached(LOGICAL_SIZE_SQL)?;
+            let existing_size: Option<i64> = size_stmt
+                .query_row(params![crate::kv::CHUNK_MARKER, key], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .map(|o| o.unwrap_or(0));
+            match existing_size {
+                Some(sz) if sz > 0 => false,
+                Some(_) if expected_len == 0 => false,
+                None | Some(_) => {
+                    let mut exact = ExactReader { inner: reader, read: 0, limit: expected_len };
+                    crate::kv::raw::set_chunked_stream(&tx, key, &mut exact)?;
+                    if exact.read != expected_len {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(
+                            format!("staged asset truncated: expected {expected_len}, read {}", exact.read).into(),
+                        ));
+                    }
+                    let mut extra = [0u8; 1];
+                    match reader.read(&mut extra) {
+                        Ok(0) => {}
+                        Ok(_) => {
+                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                format!("staged asset longer than expected {expected_len}").into(),
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e))),
+                    }
+                    true
+                }
+            }
+        };
+        tx.commit()?;
+        did_write
+    };
+    if written {
+        kv.bump_blob_gen();
+        if expected_len >= 16 * 1024 * 1024 {
+            let _ = kv.checkpoint("PASSIVE");
+        }
+    }
+    Ok(written)
+}
+
+/// Snapshot metadata for a synced KV blob, used by segmented sync to detect
+/// mid-transfer replacement without reading the entire payload into memory.
+/// Only compare this row. A global write generation changes during unrelated
+/// chat saves, and SQLite data_version is local to each read connection.
+/// The receiver verifies the complete SHA-256 before publishing, including
+/// same-size edits that keep a rowid and collide within a timestamp tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncBlobMeta {
+    pub len: u64,
+    pub updated_at: i64,
+    pub rowid: i64,
+    pub is_chunked: bool,
+}
+
+fn with_read_snapshot<T>(kv: &Kv, f: impl FnOnce(&rusqlite::Connection) -> KvResult<T>) -> KvResult<T> {
+    if kv.path() == Path::new(":memory:") {
+        return f(&kv.lock());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        kv.path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update(None, "cache_size", -4096)?;
+    conn.pragma_update(None, "mmap_size", 0)?;
+    conn.execute_batch("BEGIN")?;
+    let res = f(&conn);
+    let _ = conn.execute_batch("ROLLBACK");
+    res
+}
+
+struct SyncRowLayout {
+    meta: SyncBlobMeta,
+    ty: String,
+    chunks: Vec<(i64, usize)>,
+}
+
+fn inspect_sync_row(conn: &rusqlite::Connection, key: &str) -> KvResult<Option<SyncRowLayout>> {
+    let row: Option<(i64, i64, String, i64)> = conn
+        .prepare_cached(
+            "SELECT rowid, updated_at, typeof(value), \
+             CASE typeof(value) WHEN 'blob' THEN LENGTH(value) WHEN 'text' THEN LENGTH(CAST(value AS BLOB)) ELSE 0 END \
+             FROM kv WHERE key = ?",
+        )?
+        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(0))))
+        .optional()?;
+    let Some((rowid, updated_at, ty, raw_len)) = row else {
+        return Ok(None);
+    };
+    if ty == "blob" && raw_len == crate::kv::CHUNK_MARKER.len() as i64 {
+        let mut marker = [0u8; 13];
+        let blob = conn.blob_open(rusqlite::MAIN_DB, "kv", "value", rowid, true)?;
+        let is_marker = blob.read_at_exact(&mut marker, 0).is_ok() && marker == crate::kv::CHUNK_MARKER;
+        drop(blob);
+        if is_marker {
+            let Some((chunks, total)) = range_index::chunks(conn, key, None)? else { return Ok(None) };
+            if !chunks.is_empty() {
+                return Ok(Some(SyncRowLayout {
+                    meta: SyncBlobMeta { len: total, updated_at, rowid, is_chunked: true },
+                    ty,
+                    chunks,
+                }));
+            }
+        }
+    }
+    let len = if ty == "blob" || ty == "text" {
+        raw_len.max(0) as u64
+    } else {
+        crate::kv::raw::get(conn, key)?.map(|v| v.len() as u64).unwrap_or(0)
+    };
+    Ok(Some(SyncRowLayout {
+        meta: SyncBlobMeta { len, updated_at, rowid, is_chunked: false },
+        ty,
+        chunks: Vec::new(),
+    }))
+}
+
+/// Fast metadata snapshot of a sync KV blob without reading its payload.
+pub fn sync_blob_meta(kv: &Kv, key: &str) -> KvResult<Option<SyncBlobMeta>> {
+    if !is_sync_key(key) {
+        return Ok(None);
+    }
+    with_read_snapshot(kv, |conn| Ok(inspect_sync_row(conn, key)?.map(|r| r.meta)))
+}
+
+/// Stream-hash a sync KV blob from a consistent read snapshot. One 256 KiB
+/// buffer plus the manifest's row identifiers and lengths, never the whole BLOB.
+pub fn hash_sync_blob(kv: &Kv, key: &str) -> KvResult<Option<(SyncBlobMeta, [u8; 32])>> {
+    use sha2::{Digest, Sha256};
+    if !is_sync_key(key) {
+        return Ok(None);
+    }
+    let stamp = range_index::stamp(kv);
+    with_read_snapshot(kv, |conn| {
+        let Some(layout) = inspect_sync_row(conn, key)? else {
+            return Ok(None);
+        };
+        range_index::remember(stamp, key, &layout);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_PIECE];
+        if layout.meta.is_chunked {
+            for (chunk_rowid, clen) in &layout.chunks {
+                if *clen == 0 {
+                    continue;
+                }
+                let blob = conn.blob_open(rusqlite::MAIN_DB, "chunks", "data", *chunk_rowid, true)?;
+                if blob.len() != *clen {
+                    return Err(rusqlite::Error::ToSqlConversionFailure("chunk size changed".into()));
+                }
+                let mut off = 0usize;
+                while off < *clen {
+                    let n = STREAM_PIECE.min(*clen - off);
+                    blob.read_at_exact(&mut buf[..n], off)?;
+                    hasher.update(&buf[..n]);
+                    off += n;
+                }
+            }
+        } else if layout.ty == "blob" || layout.ty == "text" {
+            let total = layout.meta.len as usize;
+            if total > 0 {
+                let blob = conn.blob_open(rusqlite::MAIN_DB, "kv", "value", layout.meta.rowid, true)?;
+                if blob.len() != total {
+                    return Err(rusqlite::Error::ToSqlConversionFailure("asset size changed".into()));
+                }
+                let mut off = 0usize;
+                while off < total {
+                    let n = STREAM_PIECE.min(total - off);
+                    blob.read_at_exact(&mut buf[..n], off)?;
+                    hasher.update(&buf[..n]);
+                    off += n;
+                }
+            }
+        } else if let Some(raw) = crate::kv::raw::get(conn, key)? {
+            hasher.update(&raw);
+        }
+        Ok(Some((layout.meta, hasher.finalize().into())))
+    })
+}
+
+/// Read `[offset .. min(offset + max_len, len))` of a sync KV blob from a
+/// consistent read snapshot without loading the full value into memory.
+pub fn read_sync_range(kv: &Kv, key: &str, offset: u64, max_len: usize) -> KvResult<Option<(SyncBlobMeta, Vec<u8>)>> {
+    if !is_sync_key(key) {
+        return Ok(None);
+    }
+    let mut stamp = range_index::stamp(kv);
+    if let Some(index) = stamp.as_ref().and_then(|s| range_index::get(s, key)) {
+        let result = with_read_snapshot(kv, |conn| {
+            let Some((layout, start)) = index.window(conn, key, offset, max_len)? else { return Ok(None) };
+            read_window(conn, key, layout, start, offset, max_len)
+        });
+        // Compare on the same writer connection, after releasing the WAL
+        // snapshot. Never publish a cached result across an intervening edit.
+        let after = range_index::stamp(kv);
+        if after == stamp && !matches!(result, Ok(None)) { return result; }
+        stamp = after;
+    }
+    with_read_snapshot(kv, |conn| {
+        let Some(layout) = inspect_sync_row(conn, key)? else {
+            return Ok(None);
+        };
+        range_index::remember(stamp, key, &layout);
+        read_window(conn, key, layout, 0, offset, max_len)
+    })
+}
+
+fn read_window(
+    conn: &rusqlite::Connection, key: &str, layout: SyncRowLayout, start: u64, offset: u64, max_len: usize,
+) -> KvResult<Option<(SyncBlobMeta, Vec<u8>)>> {
+    if offset >= layout.meta.len || max_len == 0 {
+        return Ok(Some((layout.meta, Vec::new())));
+    }
+    let end = offset.saturating_add(max_len as u64).min(layout.meta.len);
+    let want = (end - offset) as usize;
+    let mut out = vec![0u8; want];
+    if layout.meta.is_chunked {
+        let mut cursor = start;
+        let mut out_off = 0usize;
+        for (chunk_rowid, clen) in &layout.chunks {
+            let c_start = cursor;
+            let c_end = cursor + *clen as u64;
+            cursor = c_end;
+            if c_end <= offset || *clen == 0 {
+                continue;
+            }
+            if c_start >= end {
+                break;
+            }
+            let local_off = offset.saturating_sub(c_start) as usize;
+            let local_end = (end - c_start).min(*clen as u64) as usize;
+            let n = local_end - local_off;
+            let blob = conn.blob_open(rusqlite::MAIN_DB, "chunks", "data", *chunk_rowid, true)?;
+            if blob.len() != *clen {
+                return Err(rusqlite::Error::ToSqlConversionFailure("chunk size changed".into()));
+            }
+            blob.read_at_exact(&mut out[out_off..out_off + n], local_off)?;
+            out_off += n;
+        }
+        if out_off != want { return Ok(None); }
+    } else if layout.ty == "blob" || layout.ty == "text" {
+        let blob = conn.blob_open(rusqlite::MAIN_DB, "kv", "value", layout.meta.rowid, true)?;
+        if blob.len() as u64 != layout.meta.len {
+            return Err(rusqlite::Error::ToSqlConversionFailure("asset size changed".into()));
+        }
+        blob.read_at_exact(&mut out, offset as usize)?;
+    } else if let Some(raw) = crate::kv::raw::get(conn, key)? {
+        let s = (offset as usize).min(raw.len());
+        let e = (end as usize).min(raw.len());
+        out.truncate(e - s);
+        out.copy_from_slice(&raw[s..e]);
+    } else {
+        out.clear();
+    }
+    Ok(Some((layout.meta, out)))
 }
 
 pub fn delete(kv: &Kv, key: &str) -> KvResult<()> {
@@ -555,6 +869,9 @@ pub fn file_stream(path: PathBuf, range: Option<(u64, u64)>) -> Body {
 }
 
 #[cfg(test)]
+mod range_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -723,5 +1040,71 @@ mod tests {
             0
         );
         assert_eq!(read(&kv, "assets/literal_marker.bin").unwrap().as_deref(), Some(crate::kv::CHUNK_MARKER));
+    }
+
+    #[test]
+    fn stream_write_hash_and_range_read_handle_plain_text_chunked_and_noclobber() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("risupost-assets-stream-{}", uuid::Uuid::new_v4()));
+        let kv = Kv::open(&dir, 1024).unwrap();
+
+        // Plain binary asset
+        let plain: Vec<u8> = (0..50_000u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        kv.set("assets/plain.bin", &plain).unwrap();
+        let (m1, h1) = hash_sync_blob(&kv, "assets/plain.bin").unwrap().unwrap();
+        assert_eq!(m1.len, plain.len() as u64);
+        assert!(!m1.is_chunked);
+        assert_eq!(h1, <[u8; 32]>::from(Sha256::digest(&plain)));
+        let (_, slice) = read_sync_range(&kv, "assets/plain.bin", 1234, 4096).unwrap().unwrap();
+        assert_eq!(slice, plain[1234..1234 + 4096]);
+
+        // Text sync row (e.g. inlay_meta/)
+        let text = "hello-한글-metadata".as_bytes();
+        kv.set_text("inlay_meta/t1", text).unwrap();
+        let (mt, ht) = hash_sync_blob(&kv, "inlay_meta/t1").unwrap().unwrap();
+        assert_eq!(mt.len, text.len() as u64);
+        assert_eq!(ht, <[u8; 32]>::from(Sha256::digest(text)));
+        let (_, tslice) = read_sync_range(&kv, "inlay_meta/t1", 6, 6).unwrap().unwrap();
+        assert_eq!(tslice, &text[6..12]);
+
+        // Stream-write new chunked asset (over 2 MiB chunk boundary)
+        let big: Vec<u8> = (0..(2 * 1024 * 1024 + 9999) as u32).map(|i| (i.wrapping_mul(17) % 253) as u8).collect();
+        let mut cur = std::io::Cursor::new(&big);
+        assert!(write_stream_if_missing(&kv, "assets/streamed.bin", big.len() as u64, &mut cur).unwrap());
+        assert!(kv.is_chunked_key("assets/streamed.bin").unwrap());
+
+        // No-clobber: non-empty row is never overwritten
+        let mut clobber = std::io::Cursor::new(b"overwrite");
+        assert!(!write_stream_if_missing(&kv, "assets/streamed.bin", 9, &mut clobber).unwrap());
+
+        // Hash & cross-chunk range read match original bytes
+        let (mb, hb) = hash_sync_blob(&kv, "assets/streamed.bin").unwrap().unwrap();
+        assert_eq!(mb.len, big.len() as u64);
+        assert!(mb.is_chunked);
+        assert_eq!(hb, <[u8; 32]>::from(Sha256::digest(&big)));
+        let off = (2 * 1024 * 1024 - 128) as u64;
+        let (_, cross) = read_sync_range(&kv, "assets/streamed.bin", off, 512).unwrap().unwrap();
+        assert_eq!(cross, big[off as usize..off as usize + 512]);
+
+        // 0-byte repair via stream write
+        kv.set("assets/zero.bin", b"").unwrap();
+        let mut repair = std::io::Cursor::new(b"repaired-stream");
+        assert!(write_stream_if_missing(&kv, "assets/zero.bin", 15, &mut repair).unwrap());
+        assert_eq!(read(&kv, "assets/zero.bin").unwrap().as_deref(), Some(&b"repaired-stream"[..]));
+
+        // Truncated stream rolls back cleanly without exposing a partial key
+        let mut short = std::io::Cursor::new(b"too-short");
+        assert!(write_stream_if_missing(&kv, "assets/trunc.bin", 100, &mut short).is_err());
+        assert!(read(&kv, "assets/trunc.bin").unwrap().is_none());
+
+        // Literal CHUNK_MARKER value
+        kv.set("assets/marker.bin", crate::kv::CHUNK_MARKER).unwrap();
+        let (mm, hm) = hash_sync_blob(&kv, "assets/marker.bin").unwrap().unwrap();
+        assert_eq!(mm.len, 13);
+        assert!(!mm.is_chunked);
+        assert_eq!(hm, <[u8; 32]>::from(Sha256::digest(crate::kv::CHUNK_MARKER)));
+
+        drop(kv);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

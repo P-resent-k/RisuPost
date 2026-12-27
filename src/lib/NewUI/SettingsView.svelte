@@ -3,8 +3,8 @@
     import { ArrowLeftIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
     import { settingsOpen, SettingsMenuIndex } from 'src/ts/stores.svelte'
-    import Settings from 'src/lib/Setting/Settings.svelte'
-    import RenderBoundary from '../UI/RenderGuard/RenderBoundary.svelte'
+    import LazyPanel from '../UI/LazyPanel.svelte'
+    import { panels } from '../UI/lazyPanel'
 
     // Below 700px the embedded Classic settings shows either the menu or one
     // page, and its own (hidden) corner button stepped back to the menu.
@@ -29,6 +29,6 @@
         <AssistantButton />
     </header>
     <div class="nu-embed">
-        <RenderBoundary where="settings" autoRetry={2} resetKey={$SettingsMenuIndex}><Settings /></RenderBoundary>
+        <LazyPanel source={panels.settings} inline resetKey={$SettingsMenuIndex} close={() => { $settingsOpen = false; $SettingsMenuIndex = -1 }} />
     </div>
 </div>

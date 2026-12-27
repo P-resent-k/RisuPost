@@ -5,7 +5,9 @@ import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 const h = vi.hoisted(() => {
     ;(globalThis as any).__NODE__ = true
     ;(globalThis as any).__PATCH_SYNC__ = true
-    return { uuid: 0 }
+    // Imports and pagehide may issue auxiliary requests outside NodeStorage.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
+    return { uuid: 0, checkArrival: vi.fn(() => null) }
 })
 
 vi.mock('uuid', () => {
@@ -32,12 +34,17 @@ vi.mock('src/lang', () => {
     return { language, changeLanguage: () => {} }
 })
 vi.mock('../sync/deviceSyncStatus.svelte', () => ({ startDeviceSyncPolling: () => {} }))
+vi.mock('../sync/screenRest.svelte', async original => ({
+    ...(await original<any>()), pendingScreenSwitch: h.checkArrival,
+}))
 vi.mock('../process/modules', async (importOriginal) => ({ ...(await importOriginal<any>()), moduleUpdate: () => {} }))
 
 const { setDatabase, getDatabase } = await import('./database.svelte')
 const globalApi = await import('../globalApi.svelte')
 const { DBState, selectedCharID } = await import('../stores.svelte')
 const { NodeStorage } = await import('./nodeStorage')
+const { encodeRisuSaveLegacy, RisuSavePatcher } = await import('./risuSave')
+const { SYNC_DATA_ARRIVED_EVENT } = await import('../sync/dataEpoch')
 const { tick } = await import('svelte')
 
 const server = {
@@ -109,6 +116,10 @@ function makeDb() {
     }
 }
 
+const boot = {
+    dirtyBeforePaint: false, earlyRequests: [] as string[], earlyArrivals: 0,
+    expectedHash: '', patch: null as any,
+}
 beforeAll(async () => {
     ;(NodeStorage as any).sessionInitialized = true
     ;(NodeStorage as any).sessionPending = null
@@ -120,22 +131,64 @@ beforeAll(async () => {
 
     setDatabase(makeDb() as any)
     selectedCharID.set(0)
-    globalApi.setPatchSyncBaseline(getDatabase())
-    let paint!: () => void
-    void globalApi.saveDb(new Promise<void>(resolve => { paint = resolve }))
+    DBState.db.characters[0].chats.push({ id: 'chat-a2', name: 'Inactive', note: '', localLore: [], message: [msg('user', 'initial', 'm2')] } as any)
+    const snapshot = safeStructuredClone(getDatabase())
+    const reference = new RisuSavePatcher()
+    await reference.init(snapshot)
+    boot.expectedHash = reference.hash()
+    globalApi.setPatchSyncBaselineBytes(encodeRisuSaveLegacy(snapshot), snapshot)
+    let begin!: () => void, resume!: () => void
+    const started = new Promise<void>(resolve => { begin = resolve })
+    const blocked = new Promise<void>(resolve => { resume = resolve })
+    const init = RisuSavePatcher.prototype.init
+    const hold = vi.spyOn(RisuSavePatcher.prototype, 'init').mockImplementationOnce(async function (...args) {
+        begin()
+        await blocked
+        await init.apply(this, args)
+    })
+    // A background WebView may never deliver the first frame.
+    void globalApi.saveDb(new Promise<void>(() => {}))
     await tick()
     DBState.db.characters[0].chats[0].message[0].data = 'edited before paint'
     await tick()
-    paint()
+    boot.dirtyBeforePaint = globalApi.hasUnsavedChanges()
+    window.dispatchEvent(new Event('pagehide'))
+    await started
+    DBState.db.username = 'edited while seeding'
+    DBState.db.characters[0].chats[1].message[0].data = 'edited off screen'
+    await tick()
+    window.dispatchEvent(new Event('input'))
+    window.dispatchEvent(new CustomEvent(SYNC_DATA_ARRIVED_EVENT, { detail: { epoch: 11 } }))
+    window.dispatchEvent(new Event('pagehide'))
+    const fullFlush = globalApi.flushSavesFull()
+    await new Promise(r => setTimeout(r, 40))
+    boot.earlyArrivals = h.checkArrival.mock.calls.length
+    boot.earlyRequests = server.requests.map(r => r.path)
+    resume()
+    expect(await fullFlush).toBe(true)
+    await vi.waitFor(() => expect(server.attempts.length).toBeGreaterThan(0))
+    boot.patch = server.attempts[0]
+    await vi.waitFor(() => expect(h.checkArrival).toHaveBeenCalled())
     expect(await globalApi.flushSaves()).toBe(true)
-    expect(server.requests.some(r => r.path.startsWith('/api/chat-content/'))).toBe(true)
+    hold.mockRestore()
+    expect(server.requests.some(r => r.path === '/api/chat-content/char-a/0')).toBe(true)
+    expect(server.requests.some(r => r.path === '/api/chat-content/char-a/1')).toBe(true)
 }, 60_000)
 
 afterAll(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
 })
 
 describe('flushSaves concurrency and character deletion', () => {
+    test('edits remain guarded across a slow boot, sync arrival and page leave', () => {
+        expect(boot.dirtyBeforePaint).toBe(true)
+        expect(boot.earlyRequests).toEqual([])
+        expect(boot.earlyArrivals).toBe(0)
+        expect(boot.patch.expectedHash).toBe(boot.expectedHash)
+        expect(boot.patch.patch).toContainEqual(expect.objectContaining({ path: '/username', value: 'edited while seeding' }))
+    })
+
     test('concurrent flushSaves calls succeed without livelocking while an active character is tracked', async () => {
         DBState.db.characters[0].desc = 'edited'
         DBState.db.characters[0].chats[0].message.push(msg('char', 'hello', 'm2') as any)

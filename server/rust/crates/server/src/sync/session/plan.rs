@@ -25,6 +25,7 @@ pub(super) enum Action {
 
 pub(super) struct Transfer {
     pub plan: Plan,
+    pub copy_slots: copies::Candidates,
     pub need_local: Vec<String>,
     pub need_remote: Vec<String>,
     pub clock: Option<decide::Clock>,
@@ -123,14 +124,24 @@ pub(super) fn compare(li: &IndexResult, ri: &IndexResult, original_base: Option<
         need_local.insert(id.clone());
         need_remote.insert(id.clone());
     }
+    let mut copy_slots = copies::Candidates::new();
     for (id, loser) in &plan.copies {
         match loser {
             Side::Local => need_local.insert(id.clone()),
             Side::Remote => need_remote.insert(id.clone()),
         };
+        let slots = copies::slots(id, *loser, li, ri);
+        // Retry after a lost reply. Verify existing copies before reusing
+        // them, even if they are identical on both devices.
+        for key in &slots[..slots.len() - 1] {
+            if li.entries.get(key).is_some_and(|e| e.h.is_some()) { need_local.insert(key.clone()); }
+            if ri.entries.get(key).is_some_and(|e| e.h.is_some()) { need_remote.insert(key.clone()); }
+        }
+        copy_slots.insert(id.clone(), slots);
     }
     Ok(Action::Transfer(Box::new(Transfer {
         plan,
+        copy_slots,
         need_local: need_local.into_iter().collect(),
         need_remote: need_remote.into_iter().collect(),
         clock,

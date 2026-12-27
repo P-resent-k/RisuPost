@@ -232,11 +232,11 @@
 
 {#if showRest && !question}
     <ShDialog open tier="top" size="sm" closable={false} closeOnEscape={false} closeOnOutsideClick={false}
-        overlayClass="bg-bgcolor/90 backdrop-blur-sm" ariaLabel={text.current.screenRestTitle}>
-        <div class="flex flex-col items-center gap-3 min-w-0 text-center" data-testid="screen-resting">
-            <div aria-live="polite" class="space-y-2 w-full">
-                <h2 class="flex items-center justify-center gap-2 text-lg font-semibold text-textcolor">
-                    <span class="shrink-0 rounded-full bg-primary/10 p-1.5 text-primary" aria-hidden="true">
+        contentClass="rp-rest-dialog p-0" overlayClass="bg-bgcolor/90 backdrop-blur-sm" ariaLabel={text.current.screenRestTitle}>
+        <div class="rest-panel flex min-w-0 flex-col text-center" data-testid="screen-resting">
+            <div aria-live="polite" class="rest-heading shrink-0 space-y-1">
+                <h2 class="flex items-center justify-center gap-2 text-lg font-semibold leading-tight text-textcolor">
+                    <span class="shrink-0 rounded-full bg-primary/10 p-1 text-primary" aria-hidden="true">
                         {#if screenRest.switching}
                             <LoaderCircleIcon size={20} class="animate-spin" />
                         {:else}
@@ -246,7 +246,7 @@
                     {screenRest.openingLocal ? text.current.openingLocal : screenRest.switching ? text.current.handoffTitle : text.current.screenRestTitle}
                 </h2>
                 {#if !screenRest.openingLocal}
-                    <p class="text-sm leading-relaxed text-textcolor2">
+                    <p class="text-sm leading-snug text-textcolor2">
                         {screenRest.switching ? text.current.handoffDesc : screenRest.issue ? text.current[screenRest.issue] : text.current.screenRestDesc}
                     </p>
                 {/if}
@@ -260,12 +260,15 @@
             </div>
             {#if !screenRest.openingLocal}
                 <RestSyncStatus switching={screenRest.switching} />
-                <div class="flex w-full flex-col gap-2">
+                <div class="rest-actions flex min-w-0 shrink-0 flex-col gap-1.5">
                     {#if screenRest.switching}
                         <ShButton variant="outline" onclick={cancelActivation}>{language.cancel}</ShButton>
                     {:else if screenRest.issue === 'handoffQuestion' && openQuestions(deviceSyncState.status).length}
                         <ShButton variant="primary" onclick={() => {syncPrompt.forced = openQuestions(deviceSyncState.status)[0]?.signature ?? null}}>{text.current.handoffReview}</ShButton>
                     {:else}
+                        {#if openQuestions(deviceSyncState.status).length}
+                            <ShButton data-testid="rest-review" variant="outline" onclick={() => {syncPrompt.forced = openQuestions(deviceSyncState.status)[0]?.signature ?? null}}>{text.current.handoffReview}</ShButton>
+                        {/if}
                         <ShButton data-testid="rest-activate" variant="primary" onclick={() => void activateDevice()}>{screenRest.issue ? text.current.handoffRetry : text.current.screenRestUse}</ShButton>
                     {/if}
                     <ShButton data-testid="rest-local" variant="outline" onclick={() => void openLocalCopy()}>{text.current.handoffLocal}</ShButton>
@@ -281,3 +284,44 @@
         </div>
     </ShDialog>
 {/if}
+
+<style>
+    /* The dialog is portalled directly under the zoomed body. Reserve the
+       physical safe area before converting the viewport to layout units. */
+    :global(.rp-rest-dialog) {
+        --rest-zoom: var(--rp-ui-scale, 1);
+        --rest-x: max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px));
+        --rest-top: env(safe-area-inset-top, 0px);
+        --rest-bottom: env(safe-area-inset-bottom, 0px);
+        --rest-available: calc((100dvh - var(--rest-top) - var(--rest-bottom)) / var(--rest-zoom) - 1rem);
+        width: calc((100vw - 2 * var(--rest-x)) / var(--rest-zoom) - 1rem);
+        max-height: var(--rest-available);
+        top: calc(50% + (var(--rest-top) - var(--rest-bottom)) / var(--rest-zoom) / 2);
+        overscroll-behavior: contain;
+    }
+    .rest-panel {
+        --rest-gap: clamp(0.5rem, 1.4dvh, 0.75rem);
+        max-height: calc(var(--rest-available) - 2px);
+        padding: clamp(0.625rem, 3.5vw, 1rem);
+        overflow-wrap: anywhere;
+        container: rest-panel / inline-size;
+    }
+    .rest-heading:not(:last-child) {
+        margin-bottom: var(--rest-gap);
+    }
+    .rest-actions {
+        margin-top: var(--rest-gap);
+    }
+    .rest-actions :global(button) {
+        height: auto;
+        min-height: 2.5rem;
+        padding-block: 0.375rem;
+        white-space: normal;
+        line-height: 1.25;
+    }
+    @container rest-panel (max-width: 18rem) {
+        .rest-heading h2 { font-size: 1rem; }
+        .rest-heading p { font-size: 0.8125rem; }
+        .rest-actions :global(button) { font-size: 0.9375rem; }
+    }
+</style>

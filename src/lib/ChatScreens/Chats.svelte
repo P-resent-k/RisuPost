@@ -11,6 +11,9 @@
     import { createScrollAnchorKeeper, distanceFromBottom, isScrollgodPluginActive, MESSAGE_KEY_ATTR, type ScrollAnchorKeeper } from 'src/ts/gui/scrollAnchor';
     import { holdElementHeight } from 'src/ts/gui/bodyHeightHold';
     import { createOffscreenSkipper, revealMessage, type OffscreenSkipper } from 'src/ts/gui/offscreenMessages';
+    import { isMobile } from 'src/ts/platform';
+    import { isLowSpecDevice } from 'src/ts/gui/lowSpec.svelte';
+    import { computeRevealBoundary, selectRevealProfile, shouldMountOffscreenSkipped, type RevealProfile } from './revealPlan';
 
     // Keeps the message being read in place when the list re-renders under it
     // (src/ts/gui/scrollAnchor.ts). Off when the setting is off, or while the
@@ -35,20 +38,26 @@
 
     // Opening a chat mounts every loaded message at once, and each one parses
     // (markdown, display scripts, sanitizing) before any of them shows: with
-    // messages of tens of KB the newest one appeared only after all of them
-    // were done. A fresh render mounts the newest messages first, up to a text
-    // budget, and the older ones in bounded batches after each paint.
-    const REVEAL_FIRST_CHARS = 30_000;
-    const REVEAL_STEP_CHARS = 300_000;
-    // Also cap by row count. Even tiny lines each mount their own Svelte
-    // root, so measuring text alone can admit thousands in a single frame.
-    const REVEAL_BATCH_ROWS = 48;
+    // messages of tens of KB or dozens of turns, the newest message appeared
+    // only after all of them were done. A fresh render mounts the newest
+    // messages first (bounded by both row count and text length), and the older
+    // ones in bounded batches after each paint so the first frame stays fast
+    // and later frames stay below the long-task threshold.
+    const activeRevealProfile = (): RevealProfile => selectRevealProfile({
+        mobile: isMobile,
+        lowSpec: isLowSpecDevice(),
+        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : undefined,
+    });
     /** Oldest message index mounted while a fresh render is staged; -1 when not staging. */
     let revealUntil = -1;
     /** Where the batch being mounted starts: indices below it are the newly revealed (older) range. */
     let revealBatchFrom = -1;
-    /** loadPages when staging began: any change (more pages, "load all") finishes the staging at once. */
+    /** Active target floor and window bounds when staging began. */
+    let revealFloor = 0;
     let revealLoadPages = 0;
+    let revealRangeStart: number | undefined;
+    let revealRangeEnd: number | undefined;
+    let revealProfile: RevealProfile = activeRevealProfile();
     let revealTick = $state(0);
     let revealBatchPending = false;
     const setStaging = (on: boolean) => { if (staging !== on) staging = on; };
@@ -62,19 +71,7 @@
         revealUntil = -1;
         setStaging(false);
     };
-    /** Oldest index to mount so that the messages from `from` down hold about `budget` characters. */
-    const revealBoundary = (from: number, floor: number, budget: number) => {
-        floor = Math.max(floor, from - REVEAL_BATCH_ROWS + 1)
-        let chars = 0;
-        let i = from;
-        for (; i > floor; i--) {
-            const d = messages[i]?.data;
-            chars += typeof d === 'string' ? d.length : 0;
-            if (chars >= budget) break;
-        }
-        return i;
-    };
-    const scheduleReveal = (floor: number) => {
+    const scheduleReveal = () => {
         const handle = { raf: 0, timer: null as ReturnType<typeof setTimeout> | null };
         revealHandle = handle;
         // After the batch just mounted is painted.
@@ -82,10 +79,22 @@
             handle.timer = setTimeout(() => {
                 if (revealHandle !== handle) return;
                 revealHandle = null;
-                const next = revealBoundary(revealUntil - 1, floor, REVEAL_STEP_CHARS);
+                if (revealUntil <= revealFloor) {
+                    revealUntil = -1;
+                    setStaging(false);
+                    return;
+                }
+                const next = computeRevealBoundary(
+                    messages,
+                    revealUntil - 1,
+                    revealFloor,
+                    revealProfile.stepBudget,
+                    revealProfile.stepMaxRows,
+                    revealProfile.rowBaseCost,
+                );
                 revealBatchFrom = revealUntil;
-                revealUntil = next <= floor ? -1 : next;
-                if (revealUntil !== -1) scheduleReveal(floor);
+                revealUntil = next <= revealFloor ? -1 : next;
+                if (revealUntil !== -1) scheduleReveal();
                 else setStaging(false);
                 revealBatchPending = true;
                 revealTick++;
@@ -180,8 +189,24 @@
     let pass = 0
     const byKey = new Map<string, HTMLDivElement>()
     let serial = 0
-    const charImage = $derived(getCharImage(currentCharacter.image, 'css'))
-    const userImage = $derived(getCharImage(userIcon, 'css'))
+    function avatarResolver() {
+        let cached: { loc: string, css: string | Promise<string> } | null = null
+        return (loc: string): string | Promise<string> => {
+            if (!loc || DBState.db.hideAllImages) return ''
+            if (cached?.loc === loc) return cached.css
+            const css = getCharImage(loc, 'css')
+            const current = cached = { loc, css }
+            // Only the web media cache knows whether a blob URL survived a
+            // trim. Do not retain it (even inside a fulfilled promise) past
+            // this render. A late resolution must not replace a newer icon.
+            void Promise.resolve(css).then(value => {
+                if (cached === current) cached = value && !value.includes('blob:') ? { loc, css: value } : null
+            }, () => { if (cached === current) cached = null })
+            return css
+        }
+    }
+    const charImage = avatarResolver()
+    const userImage = avatarResolver()
     const simpleChar = $derived(createSimpleCharacter(currentCharacter))
 
     function releaseRow(row: Row) {
@@ -265,31 +290,55 @@
         revealBatchPending = false;
         const batchFrom = revealBatchFrom;
         const floor = Math.max(0, loadEnd);
-        if (revealUntil !== -1 && loadPages !== revealLoadPages) {
-            // more pages were asked for (scrolled to the top, "load all"): mount the rest now
+        revealFloor = floor;
+        if (revealUntil !== -1 && (
+            loadPages !== revealLoadPages ||
+            range?.start !== revealRangeStart ||
+            range?.end !== revealRangeEnd ||
+            revealUntil > loadStart ||
+            revealUntil <= floor
+        )) {
+            // More pages were asked for, the window jumped, or the list shrank past the staging cursor.
             cancelReveal();
         }
         if (!staged) {
             cancelReveal();
         } else if (freshRender) {
             cancelReveal();
-            const first = untrack(() => revealBoundary(loadStart, floor, REVEAL_FIRST_CHARS));
+            revealProfile = activeRevealProfile();
+            const first = loadStart > floor
+                ? untrack(() => computeRevealBoundary(
+                    messages,
+                    loadStart,
+                    floor,
+                    revealProfile.firstBudget,
+                    revealProfile.firstMaxRows,
+                    revealProfile.rowBaseCost,
+                ))
+                : floor;
             if (first > floor) {
                 revealUntil = first;
                 revealLoadPages = loadPages;
+                revealRangeStart = range?.start;
+                revealRangeEnd = range?.end;
                 setStaging(true);
-                scheduleReveal(floor);
+                scheduleReveal();
             }
         }
         if (revealUntil !== -1) {
             loadEnd = Math.max(loadEnd, revealUntil);
         }
 
+        // Resolve each avatar only if a new row actually needs it.
+        let charImgForPass: string | Promise<string> | undefined
+        let userImgForPass: string | Promise<string> | undefined
+
         for(let i=loadStart ; i >= loadEnd; i--){
             if(i < 0) break; // Prevent out of bounds
             const message = messages[i];
             // A hole in the array (an entry gone while switching): skip it.
             if (!message) continue;
+            const mountedBelow = visibleCount;
             const charsBefore = charsFromNewest;
             // Only the separate streaming effect subscribes to the growing
             // text. All other fields (swipes, edits, flags) remain tracked.
@@ -324,10 +373,13 @@
                     target: b,
                     props: {
                         message: text,
+                        chatId: message.chatId ?? '',
                         isLastMemory: false,
                         idx: i,
                         totalLength: messages.length,
-                        img: message.role === 'user' ? userImage : charImage,
+                        img: message.role === 'user'
+                            ? (userImgForPass ??= userImage(userIcon))
+                            : (charImgForPass ??= charImage(currentCharacter.image)),
                         onReroll: onReroll,
                         unReroll: unReroll,
                         ...rerollTargetState(message, isRerollTarget),
@@ -355,7 +407,16 @@
                     mode: performanceMode, active: activeStreamingMessage, streaming: isStreaming, reroll: isRerollTarget,
                     genInfo: message.generationInfo })
                 anchorKeeper?.observe(b);
-                const mountedFar = (stagedBatch && i < batchFrom) || (freshRender && charsBefore >= REVEAL_FIRST_CHARS);
+                const mountedFar = shouldMountOffscreenSkipped({
+                    staged,
+                    freshRender,
+                    stagedBatch,
+                    index: i,
+                    batchFrom,
+                    mountedBelow,
+                    charsBefore,
+                    profile: revealProfile,
+                });
                 offscreenSkipper?.observe(b, mountedFar, replaces);
                 if (row) releaseRow(row)
             }
@@ -472,12 +533,15 @@
         ensureAnchorKeeper();
         ensureOffscreenSkipper();
         ensureAutoScrollCancelListeners();
-        untrack(() => anchorKeeper?.beforeMutation());
-        const wasAtBottom = checkIfAtBottom();
-        updateChatBody()
-
         const currentChatRoomId = getCurrentChatRoomId();
         const isSameChat = currentChatRoomId === previousChatRoomId;
+        const mayAutoScroll = isSameChat && messages.length > previousLength && !(range && range.end < messages.length);
+        untrack(() => anchorKeeper?.beforeMutation());
+        // Only measure scroll position before mutating when a newly appended
+        // message in the same chat could trigger auto-scroll.
+        const wasAtBottom = mayAutoScroll ? checkIfAtBottom() : true;
+        updateChatBody()
+
         untrack(() => anchorKeeper?.afterMutation({ sameChat: isSameChat }));
 
         // Only auto-scroll if it's the same chat and new messages were added

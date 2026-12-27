@@ -62,6 +62,15 @@ beforeEach(() => {
   resetChatVariables()
 })
 
+test('looking up a variable in a fresh chat never writes scriptstate while rendering', () => {
+  const chat = Object.freeze({ message: [] }) as never
+  DBState.db.templateDefaultVariables = 'color=blue'
+  expect(getChatVarOf(chat, 'hp', 'hp=10')).toBe('10')
+  expect(getChatVarOf(chat, 'color')).toBe('blue')
+  expect(getChatVarOf(chat, 'missing')).toBe('null')
+  expect('scriptstate' in chat).toBe(false)
+})
+
 test('can get a character default variable', () => {
   fc.assert(
     fc.property(anyValidDefaultVarKey, anyValidDefaultVarValue, (key, value) => {

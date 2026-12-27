@@ -8,6 +8,7 @@ use futures_util::{stream, StreamExt};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(super) const HEADER: &str = "x-risu-sync-progress";
+pub(super) const SEGMENT_STATE_HEADER: &str = "x-risu-blob-state";
 pub(super) const LARGE: u64 = 128 * 1024;
 const BLOCK: usize = 64 * 1024;
 const LIMIT: u64 = (1 << 53) - 1;
@@ -81,6 +82,10 @@ struct Stats {
 }
 
 impl Transfers {
+    pub fn has_peer(&self, id: &str) -> bool {
+        self.active.values().any(|s| s.phase.get("peerId").as_str() == Some(id))
+    }
+
     pub fn view(&self, local: Option<&Value>) -> Value {
         let Some(stats) = self.active.values().rev().find(|s| {
             local.is_none_or(|p| p.get("peerId").as_str() == s.phase.get("peerId").as_str())
@@ -112,23 +117,28 @@ pub(super) struct Meter {
     id: u64,
     sync: Weak<Sync>,
     stats: Arc<Stats>,
+    inbound: bool,
 }
 
 impl Drop for Meter {
     fn drop(&mut self) {
         if let Some(s) = self.sync.upgrade() {
-            s.vol
-                .lock_or_recover()
-                .transfers
-                .active
-                .shift_remove(&self.id);
+            {
+                let mut v = s.vol.lock_or_recover();
+                v.transfers.active.shift_remove(&self.id);
+                if self.inbound {
+                    if let Some(peer) = self.stats.phase.get("peerId").as_str() {
+                        v.turns.inbound_data(peer, Instant::now());
+                    }
+                }
+            }
             s.notify_activity();
         }
     }
 }
 
 impl Sync {
-    fn meter(&self, phase: Value, flow: &'static str) -> Arc<Meter> {
+    fn meter(&self, phase: Value, flow: &'static str, inbound: bool) -> Arc<Meter> {
         let stats = Arc::new(Stats {
             phase,
             direction: flow,
@@ -137,6 +147,14 @@ impl Sync {
         });
         let id = {
             let mut vol = self.vol.lock_or_recover();
+            if inbound || stats.phase.has("segmentState") {
+                vol.activity.note_step(&stats.phase);
+            }
+            if inbound {
+                if let Some(peer) = stats.phase.get("peerId").as_str() {
+                    vol.turns.inbound_data(peer, Instant::now());
+                }
+            }
             let transfers = &mut vol.transfers;
             transfers.serial = transfers.serial.wrapping_add(1);
             if transfers.active.len() >= 16 {
@@ -149,6 +167,7 @@ impl Sync {
         Arc::new(Meter {
             id,
             stats,
+            inbound,
             sync: Arc::downgrade(&self.me()),
         })
     }
@@ -156,7 +175,15 @@ impl Sync {
     pub(super) fn incoming_meter(&self, device: &Value, req: &Request) -> Arc<Meter> {
         let (phase, flow) = direction(req.uri().path()).unwrap_or(("compare", ""));
         let peer = device.get("deviceId").as_str().unwrap_or_default();
-        self.meter(decode(peer, phase, header_str(req.headers(), HEADER)), flow)
+        let mut counters = decode(peer, phase, header_str(req.headers(), HEADER));
+        if phase == "files" && !flow.is_empty() && header_str(req.headers(), segments::SEGMENT_HEADER) == Some("1") {
+            counters.set("segmented", Value::Bool(true));
+            // Strict allowlist. Do not relay arbitrary peer text to the UI.
+            if let Some(state @ ("resuming" | "retrying" | "verifying")) = header_str(req.headers(), SEGMENT_STATE_HEADER) {
+                counters.set("segmentState", state.into());
+            }
+        }
+        self.meter(counters, flow, true)
     }
 }
 
@@ -168,8 +195,9 @@ impl Remote {
         (p.get("peerId").as_str() == self.peer_id.as_deref()).then_some((sync, p))
     }
 
-    pub(super) fn progress_header(&self, path: &str) -> Option<String> {
-        self.data_progress(path).map(|(_, p)| encode(&p))
+    pub(super) fn progress_header(&self, path: &str) -> Option<(String, Option<String>)> {
+        let (_, p) = self.data_progress(path)?;
+        Some((encode(&p), p.get("segmentState").as_str().map(str::to_owned)))
     }
 
     pub(super) fn data_meter(
@@ -182,7 +210,7 @@ impl Remote {
             return None;
         }
         let (sync, p) = self.data_progress(path)?;
-        let meter = sync.meter(p, flow);
+        let meter = sync.meter(p, flow, false);
         meter.stats.total.store(total, Relaxed);
         Some(meter)
     }
@@ -196,10 +224,19 @@ fn length(h: &axum::http::HeaderMap) -> u64 {
 }
 
 impl Meter {
+    pub(super) fn completed_bytes(&self) -> u64 {
+        self.stats.done.load(Relaxed)
+    }
+
     pub fn add(&self, n: usize) {
         let before = self.stats.done.fetch_add(n as u64, Relaxed);
         if (before + n as u64) / LARGE != before / LARGE {
             if let Some(s) = self.sync.upgrade() {
+                if self.inbound {
+                    if let Some(peer) = self.stats.phase.get("peerId").as_str() {
+                        s.vol.lock_or_recover().turns.inbound_data(peer, Instant::now());
+                    }
+                }
                 s.notify_activity();
             }
         }

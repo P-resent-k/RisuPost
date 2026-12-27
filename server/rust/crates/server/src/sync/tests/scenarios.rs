@@ -8,13 +8,15 @@ use super::super::entities::hash_value;
 use super::super::index::Index;
 use super::super::local_data::{self, MemoryLocal};
 use super::super::reconcile::Base;
-use super::super::session::{conflicts_to_value, sync_once, LocalSide, Outcome, SyncError, SyncOpts, SyncSide};
+use super::super::session::{conflicts_to_value, sync_once, BaseCheck, LocalSide, Outcome, SyncError, SyncOpts, SyncSide};
 use super::super::store::{self, ApplyResult, Change, Host, IndexResult, MemoryHost};
 use crate::jsobj;
 use crate::value::{Obj, Value};
 use indexmap::IndexMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+
+mod reciprocal;
 
 // ── devices ──
 
@@ -32,9 +34,9 @@ impl<H: Host + Send> SyncSide for Dev<H> {
     async fn apply(&self, change: Change) -> Result<ApplyResult, SyncError> {
         store::apply(&mut *self.host.lock().unwrap(), change).map_err(SyncError::new)
     }
-    async fn set_base(&self, peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
+    async fn set_base(&self, peer: &str, base: Arc<Base>, _: BaseCheck) -> Result<bool, SyncError> {
         store::set_base(&mut *self.host.lock().unwrap(), peer, &base);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -804,7 +806,7 @@ async fn interrupted_open_chat_recovers_only_the_exact_received_content_on_eithe
             if self.1 { return Err(SyncError::offline("apply reply was lost")); }
             Ok(result)
         }
-        async fn set_base(&self, _: &str, _: Arc<Base>) -> Result<(), SyncError> {
+        async fn set_base(&self, _: &str, _: Arc<Base>, _: BaseCheck) -> Result<bool, SyncError> {
             Err(SyncError::offline("missing receipt"))
         }
     }
@@ -936,7 +938,7 @@ async fn session_retries_when_planned_entity_is_missing_on_fetch() {
             Ok(map)
         }
         async fn apply(&self, change: Change) -> Result<store::ApplyResult, SyncError> { self.inner.apply(change).await }
-        async fn set_base(&self, peer_id: &str, base: Arc<Base>) -> Result<(), SyncError> { self.inner.set_base(peer_id, base).await }
+        async fn set_base(&self, peer_id: &str, base: Arc<Base>, check: BaseCheck) -> Result<bool, SyncError> { self.inner.set_base(peer_id, base, check).await }
     }
 
     let clock: Clock = Arc::new(AtomicI64::new(1000));
@@ -967,10 +969,10 @@ async fn session_rechecks_changed_content_and_retries_lost_base_acknowledgement(
             Ok(map)
         }
         async fn apply(&self, change: Change) -> Result<ApplyResult, SyncError> { self.inner.apply(change).await }
-        async fn set_base(&self, peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
-            self.inner.set_base(peer, base).await?;
+        async fn set_base(&self, peer: &str, base: Arc<Base>, check: BaseCheck) -> Result<bool, SyncError> {
+            let saved = self.inner.set_base(peer, base, check).await?;
             if self.confirms.fetch_add(1, Ordering::SeqCst) == 0 { return Err(SyncError::offline("lost acknowledgement")); }
-            Ok(())
+            Ok(saved)
         }
     }
     let clock: Clock = Arc::new(AtomicI64::new(1000));
@@ -1042,7 +1044,7 @@ async fn session_counts_remote_live_vs_local_tombstone_as_diverged() {
         }
         async fn entities(&self, ids: Vec<String>) -> Result<indexmap::IndexMap<String, Value>, SyncError> { self.inner.entities(ids).await }
         async fn apply(&self, change: Change) -> Result<store::ApplyResult, SyncError> { self.inner.apply(change).await }
-        async fn set_base(&self, peer_id: &str, base: Arc<Base>) -> Result<(), SyncError> { self.inner.set_base(peer_id, base).await }
+        async fn set_base(&self, peer_id: &str, base: Arc<Base>, check: BaseCheck) -> Result<bool, SyncError> { self.inner.set_base(peer_id, base, check).await }
     }
     impl super::super::session::LocalSide for TombstoneAfterLocal {
         async fn get_base(&self, peer_id: &str) -> Result<Option<Arc<Base>>, SyncError> { self.inner.get_base(peer_id).await }

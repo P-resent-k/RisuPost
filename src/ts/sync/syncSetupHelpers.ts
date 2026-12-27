@@ -56,8 +56,8 @@ export function normalizeSyncAddress(raw: string): NormalizedSyncAddress {
     // Warn when someone pastes a Phone Server / Browser Server URL (port 6137)
     // into Two-Device Sync (default port 16100).
     if (parsed.port === BROWSER_SERVER_PORT) {
-        const hostPart = parsed.hostname.includes(':') ? `[${parsed.hostname}]` : parsed.hostname
-        const suggestedUrl = `http://${hostPart}:${DEFAULT_SYNC_PORT}`
+        // The URL parser retains the brackets around an IPv6 literal.
+        const suggestedUrl = `http://${parsed.hostname}:${DEFAULT_SYNC_PORT}`
         return {
             url: `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`,
             changed,
@@ -66,18 +66,20 @@ export function normalizeSyncAddress(raw: string): NormalizedSyncAddress {
         }
     }
 
-    // Auto-append default sync port 16100 when omitted on http:// IPv4 or bare host input.
-    if (!parsed.port && parsed.protocol === 'http:' && (isBareIpv4(parsed.hostname) || !hasScheme)) {
-        const hostPart = parsed.hostname.includes(':') ? `[${parsed.hostname}]` : parsed.hostname
+    // Only add the default sync port to IP literals and bare host input.
+    // URL.port is empty for an explicit :80, so preserve that choice.
+    const explicitPort = /:(\d+)$/.exec(candidate.split('://')[1]?.split('/')[0] ?? '')?.[1]
+    if (!explicitPort && parsed.protocol === 'http:' && (isBareIpv4(parsed.hostname) || parsed.hostname.startsWith('[') || !hasScheme)) {
         const pathPart = parsed.pathname.replace(/\/+$/, '')
         return {
-            url: `http://${hostPart}:${DEFAULT_SYNC_PORT}${pathPart}`,
+            url: `http://${parsed.hostname}:${DEFAULT_SYNC_PORT}${pathPart}`,
             changed: true,
         }
     }
 
     const cleanPath = parsed.pathname.replace(/\/+$/, '')
-    const finalUrl = `${parsed.protocol}//${parsed.host}${cleanPath}`
+    const defaultPort = !parsed.port && explicitPort ? ':' + Number(explicitPort) : ''
+    const finalUrl = `${parsed.protocol}//${parsed.host}${defaultPort}${cleanPath}`
     return {
         url: finalUrl,
         changed: changed || finalUrl !== trimmed,
@@ -108,7 +110,7 @@ export function describeSyncSetupError(
 ): SyncErrorDiagnosis {
     const err = (rawError ?? '').trim()
     const isTimeout = code === 'TIMEOUT' || /timeout|timed out|aborted due to timeout/i.test(err)
-    const isUnreachable = code === 'UNREACHABLE' || /fetch failed|econnrefused|network|unreachable/i.test(err)
+    const isUnreachable = code === 'UNREACHABLE' || /fetch failed|econnrefused|connection (refused|failed)|network|unreachable/i.test(err)
 
     if (code === 'BAD_PASSWORD') {
         return {

@@ -66,7 +66,7 @@ export async function openDestination(dest: Target, ready: () => boolean = () =>
     const chat = character?.chats.findIndex(c => c?.id === dest.chatId) ?? -1
     if (chat < 0 || screenRest.resting || !get(loadedStore) || !ready()) return false
     character.chatPage = chat
-    changeChar(index, { reseter() { settingsOpen.set(false); CharEmotion.set({}) } })
+    await changeChar(index, { reseter() { settingsOpen.set(false); CharEmotion.set({}) } })
     return true
 }
 

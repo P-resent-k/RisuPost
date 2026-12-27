@@ -1,6 +1,8 @@
 // Device sync notices, derived from the shared status reader
 // (sync/deviceSyncStatus.svelte.ts, read only).
 import { language } from '../../lang'
+import { untrack } from 'svelte'
+import { syncActivity } from '../sync/transferActivity.svelte'
 import { notify } from './center.svelte'
 import { diffSyncStatus, emptySyncMemory, sanitizeSyncMemory, type SyncEvent, type SyncWatchMemory } from './syncDiff'
 
@@ -55,8 +57,10 @@ export async function startSyncWatcher(): Promise<void> {
                     memory = result.memory
                     if (snapshot) writeMemory(memory)
                     for (const event of result.events) {
-                        // The question dialog opens on its own; its row is for later.
-                        notify(syncEventNotice(event), { toast: event.type !== 'question' })
+                        // Update the notification center without covering
+                        // the same receipt in the open transfer dialog.
+                        const visible = event.type === 'applied' && untrack(() => syncActivity.open)
+                        notify(syncEventNotice(event), { toast: event.type !== 'question' && !visible })
                     }
                 } catch (error) {
                     console.warn('[notifications] sync diff failed', error)

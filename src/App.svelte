@@ -8,10 +8,9 @@
     import { DBState } from './ts/stores.svelte';
     import ChatScreen from './lib/ChatScreens/ChatScreen.svelte';
     import AlertComp from './lib/Others/AlertComp.svelte';
-    import CharacterManager from './lib/CharacterManager/CharacterManager.svelte';
+    import LazyPanel from './lib/UI/LazyPanel.svelte'
+    import { panels } from './lib/UI/lazyPanel'
     import FolderSettingsDialog from './lib/CharacterManager/FolderSettingsDialog.svelte';
-    import BookmarkList from './lib/Others/BookmarkList.svelte';
-    import Settings from './lib/Setting/Settings.svelte';
     import NewApp from './lib/NewUI/NewApp.svelte';
     import RenderBoundary from './lib/UI/RenderGuard/RenderBoundary.svelte';
     import { uiMode } from './lib/NewUI/uiMode.svelte';
@@ -27,24 +26,15 @@
     import { isExternalFileDrag, type DropBlockReason } from './ts/fileDrop';
     import { currentDropBlockReason, importDroppedFiles } from './ts/fileDropImport';
     import SavePopupIconComp from './lib/Others/SavePopupIcon.svelte';
-    import Botpreset from './lib/Setting/botpreset.svelte';
-    import Modelpreset from './lib/Setting/modelpreset.svelte';
-    import ModelProfileBrowser from './lib/Setting/modelProfileBrowser.svelte';
-    import Themepreset from './lib/Setting/themepreset.svelte';
-    import ListedPersona from './lib/Setting/listedPersona.svelte';
-    import ListedMemoryPreset from './lib/Setting/listedMemoryPreset.svelte';
     import MobileHeader from './lib/Mobile/MobileHeader.svelte';
     import MobileBody from './lib/Mobile/MobileBody.svelte';
     import MobileFooter from './lib/Mobile/MobileFooter.svelte';
     import { checkCharOrder } from './ts/globalApi.svelte';
     import { ArrowUpIcon, GlobeIcon, PlusIcon } from '@lucide/svelte';
     import { hypaV3ModalOpen, hypaV3ProgressStore } from "./ts/stores.svelte";
-    import { assetViewerStore } from './ts/assetViewer.svelte';
-    import AssetViewer from './lib/Others/AssetViewer.svelte';
-    import HypaV3Modal from './lib/Others/HypaV3Modal.svelte';
+    import { assetViewerStore, closeAssetViewer } from './ts/assetViewer.svelte';
     import HypaV3Progress from './lib/Others/HypaV3Progress.svelte';
     import PluginAlertModal from './lib/Others/PluginAlertModal.svelte';
-    import PopupEditor from './lib/Others/PopupEditor.svelte';
     import UpdatePopup from './lib/Others/UpdatePopup.svelte';
     import SupportDialog from './lib/Others/SupportDialog.svelte';
     import ProtonImportDialog from './lib/Others/ProtonImportDialog.svelte';
@@ -307,7 +297,7 @@
         <!-- New RisuPost UI: independent shell, same stores and data (src/lib/NewUI) -->
         <NewApp />
     {:else if $settingsOpen}
-        <RenderBoundary where="settings" autoRetry={2} resetKey={$SettingsMenuIndex}><Settings /></RenderBoundary>
+        <LazyPanel source={panels.settings} inline resetKey={$SettingsMenuIndex} close={() => { $settingsOpen = false }} />
     {:else if $MobileGUI}
         <div class="w-full h-full flex flex-col">
             <MobileHeader />
@@ -325,7 +315,7 @@
         {/if}
         <RenderBoundary where="chat-screen" autoRetry={2} resetKey={shownChatKey}><ChatScreen /></RenderBoundary>
         {#if $openCharacterManager}
-            <CharacterManager />
+            <LazyPanel source={panels.characters} close={() => { $openCharacterManager = false }} />
         {/if}
     {/if}
     <AlertComp />
@@ -340,28 +330,30 @@
     {/if}
     <FolderSettingsDialog />
     {#if $openPresetList}
-        <Botpreset close={() => {$openPresetList = false}} />
+        <LazyPanel source={panels.presets} picker close={() => { $openPresetList = false }} />
     {/if}
     {#if $openModelPresetList}
-        <Modelpreset close={() => {$openModelPresetList = false}} />
+        <LazyPanel source={panels.models} picker close={() => { $openModelPresetList = false }} />
     {/if}
     {#if $openModelProfileBrowser}
-        <ModelProfileBrowser close={() => {$openModelProfileBrowser = false}} />
+        <LazyPanel source={panels.profiles} picker close={() => { $openModelProfileBrowser = false }} />
     {/if}
     {#if $openThemePresetList}
-        <Themepreset close={() => {$openThemePresetList = false}} />
+        <LazyPanel source={panels.themes} picker close={() => { $openThemePresetList = false }} />
     {/if}
     {#if $openPersonaList}
-        <ListedPersona close={() => {$openPersonaList = false; $personaSelectCallback = null}} onSelect={$personaSelectCallback} />
+        <LazyPanel source={panels.personas} picker inputs={{ onSelect: $personaSelectCallback }}
+            close={() => { $openPersonaList = false; $personaSelectCallback = null }} />
     {/if}
     {#if $openMemoryPresetList}
-        <ListedMemoryPreset close={() => {$openMemoryPresetList = false; $memoryPresetSelectCallback = null}} onSelect={$memoryPresetSelectCallback} />
+        <LazyPanel source={panels.memory} picker inputs={{ onSelect: $memoryPresetSelectCallback }}
+            close={() => { $openMemoryPresetList = false; $memoryPresetSelectCallback = null }} />
     {/if}
     {#if $bookmarkListOpen}
-        <BookmarkList />
+        <LazyPanel source={panels.bookmarks} close={() => { $bookmarkListOpen = false }} />
     {/if}
     {#if $hypaV3ModalOpen}
-        <HypaV3Modal />
+        <LazyPanel source={panels.summaries} close={() => { $hypaV3ModalOpen = false }} />
     {/if}
     <SavePopupIconComp />
     {#if $hypaV3ProgressStore.open}
@@ -379,10 +371,10 @@
         <PopupList />
     {/if}
     {#if popUpEditorStore.open}
-        <PopupEditor />
+        <LazyPanel source={panels.editor} close={() => { popUpEditorStore.open = false }} />
     {/if}
     {#if assetViewerStore.open}
-        <AssetViewer />
+        <LazyPanel source={panels.assets} close={closeAssetViewer} />
     {/if}
     <Toaster />
     <RequestStatusToaster />

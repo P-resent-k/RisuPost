@@ -49,6 +49,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var gaveUp = false
     private var recoveries: [Date] = []
     private var startTimer: Timer?
+    private var resumeCheck = ResumeHealthCheck()
     private(set) var pageBusy = false
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
@@ -117,6 +118,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func discardWebView() {
+        resumeCheck.cancel()
         Notifications.shared.updateProgress("", since: 0, count: 0)
         if pageBusy {
             pageBusy = false
@@ -196,31 +198,44 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     /// Waits for any queued background flush first and allows brief wake retries
     /// so quick app switches never trigger unnecessary restarts.
     func appWillEnterForeground() {
+        resumeCheck.cancel()
         guard !gaveUp, ServerHost.shared.port != nil else { return }
-        let token = ServerHost.shared.shellToken
-        verifyServerOnResume(token: token, attempt: 0)
+        let request = resumeCheck.begin(token: ServerHost.shared.shellToken)
+        verifyServerOnResume(request)
     }
 
-    private func verifyServerOnResume(token: String, attempt: Int) {
-        let probe: (@escaping (Bool) -> Void) -> Void = attempt == 0
-            ? ServerHost.shared.checkHealthAfterFlush
-            : ServerHost.shared.checkHealth
-        probe { [weak self] ok in
-            guard let self = self, !ok, !self.gaveUp,
-                  UIApplication.shared.applicationState != .background,
-                  ServerHost.shared.shellToken == token else { return }
-            let delays: [TimeInterval] = [1.0, 2.0]
-            if attempt < delays.count {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
-                    guard let self = self, UIApplication.shared.applicationState != .background,
-                          ServerHost.shared.shellToken == token else { return }
-                    self.verifyServerOnResume(token: token, attempt: attempt + 1)
+    func appDidEnterBackground() {
+        resumeCheck.cancel()
+    }
+
+    private func canProbe(_ request: ResumeHealthCheck.Request) -> Bool {
+        !gaveUp && UIApplication.shared.applicationState != .background
+            && resumeCheck.accepts(request, token: ServerHost.shared.shellToken)
+    }
+
+    private func verifyServerOnResume(_ request: ResumeHealthCheck.Request) {
+        let done: (Bool) -> Void = { [weak self] ok in
+            guard let self = self, self.canProbe(request) else { return }
+            switch self.resumeCheck.result(for: request, healthy: ok) {
+            case .stop:
+                return
+            case let .retry(next, delay):
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self = self, self.canProbe(next) else { return }
+                    self.verifyServerOnResume(next)
                 }
-            } else {
-                ServerHost.log("server failed \(delays.count + 1) resume checks; restarting")
+            case .restart:
+                ServerHost.log("server failed \(request.attempt + 1) resume checks; restarting")
                 self.loadedPort = 0
                 ServerHost.shared.restart()
             }
+        }
+        if request.attempt == 0 {
+            ServerHost.shared.checkHealthAfterFlush(ifCurrent: { [weak self] in
+                self?.canProbe(request) == true
+            }, done)
+        } else {
+            ServerHost.shared.checkHealth(done)
         }
     }
 
@@ -273,9 +288,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        ServerHost.log("iOS memory warning received; trimming UI and server caches")
+        // AppDelegate handles the native side once per system warning.
+        ServerHost.log("iOS memory warning received; trimming UI caches")
         webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('risupost-memory-trim',{detail:{level:15}}))", completionHandler: nil)
-        ServerHost.shared.releaseMemory()
     }
 
     // MARK: navigation
@@ -451,6 +466,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func setReady(_ ready: Bool) {
+        ServerHost.shared.pageReadyChanged(ready)
         readyMarker.accessibilityIdentifier = ready ? "risupost.ready" : "risupost.loading"
         readyMarker.accessibilityLabel = ready ? "ready" : "loading"
     }

@@ -3,10 +3,18 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const MAX_TRACKED_BOOTS: usize = 50;
+// A crashed page must not block an otherwise ready device indefinitely.
+const LOADING_TTL: Duration = Duration::from_secs(30);
+
+struct LoadingPage {
+    session: String,
+    page: String,
+    since: Instant,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Active {
@@ -19,6 +27,7 @@ struct Inner {
     active: Option<Active>,
     /// Insertion-ordered (id, boot ms; 0 = booted before every write).
     boots: VecDeque<(String, i64)>,
+    loading: VecDeque<LoadingPage>,
     claimed_from: VecDeque<(String, Option<Active>)>,
     running: usize,
 }
@@ -67,6 +76,38 @@ impl SessionLock {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // A reload keeps the tab's writer ID. The previous page may still have
+    // an in-flight "saved" heartbeat, so match the document as well. This
+    // only gates automatic sync, never grants or renews write authority.
+    pub(crate) fn begin_loading(&self, id: &str, page: &str) -> bool {
+        if id.is_empty() || id.len() > 256 || page.is_empty() || page.len() > 80 {
+            return false;
+        }
+        let mut s = self.lock();
+        s.loading.retain(|p| p.session != id && p.since.elapsed() < LOADING_TTL);
+        s.loading.push_back(LoadingPage { session: id.into(), page: page.into(), since: Instant::now() });
+        if s.loading.len() > MAX_TRACKED_BOOTS { s.loading.pop_front(); }
+        true
+    }
+
+    pub(crate) fn reading_view(&self, id: &str, page: &str) {
+        if page.is_empty() { return; }
+        if let Some(p) = self.lock().loading.iter_mut().find(|p| p.session == id && p.page == page) {
+            p.since = Instant::now();
+        }
+    }
+
+    pub(crate) fn finish_loading(&self, id: &str, page: &str) {
+        if page.is_empty() { return; }
+        self.lock().loading.retain(|p| p.session != id || p.page != page);
+    }
+
+    pub(crate) fn screen_loading(&self) -> bool {
+        let mut s = self.lock();
+        s.loading.retain(|p| p.since.elapsed() < LOADING_TTL);
+        !s.loading.is_empty()
     }
 
     pub fn register(&self, id: &str, missed_writes: bool) {
@@ -263,6 +304,30 @@ mod tests {
     }
     fn tick() {
         CLOCK.fetch_add(10, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn loading_gate_is_document_scoped_bounded_and_never_grants_write_access() {
+        let lock = SessionLock::new();
+        lock.register("one", false);
+        assert!(!lock.begin_loading("one", ""));
+        assert!(!lock.begin_loading("", "old"));
+        assert!(lock.begin_loading("one", "old"));
+        assert!(lock.begin_loading("one", "new"));
+        assert!(lock.begin_loading("two", "other"));
+        lock.finish_loading("two", "other");
+        lock.finish_loading("one", "old");
+        lock.finish_loading("two", "new");
+        assert!(lock.screen_loading());
+        lock.revoke_all();
+        lock.finish_loading("one", "new");
+        lock.reading_view("one", "new");
+        assert!(!lock.screen_loading());
+        assert!(!lock.check_write("one", true).ok);
+        assert!(lock.begin_loading("one", "crashed"));
+        lock.lock().loading[0].since = Instant::now() - LOADING_TTL;
+        assert!(!lock.screen_loading());
+        assert!(!lock.check_write("one", true).ok);
     }
 
     #[test]

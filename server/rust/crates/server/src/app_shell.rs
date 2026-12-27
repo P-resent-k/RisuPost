@@ -58,6 +58,19 @@ fn not_moved(n: &str) -> bool {
 // ── public hook API ─────────────────────────────────────────────────────────
 
 static SCREEN_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static NETWORK_PATH: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// A native default-route change may not emit an "online" DOM event, e.g.
+/// when switching between two Wi-Fi networks while the WebView is asleep.
+/// Signal only. No disk work or network request on an OS callback thread.
+pub fn network_available() {
+    NETWORK_PATH.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+}
+
+pub(crate) fn network_events() -> tokio::sync::watch::Receiver<u64> {
+    NETWORK_PATH.subscribe()
+}
 
 // A throttled or closed WebView cannot keep the JS lease alive. A native
 // confirmation owns its own hold, handed to the installer only on acceptance.
@@ -104,7 +117,20 @@ impl InstallPermit {
 /// self-test) waits while it is hidden, when the system is most likely to
 /// reclaim memory. Shells that never call this count as always visible.
 pub fn set_screen_visible(visible: bool) {
-    SCREEN_VISIBLE.store(visible, std::sync::atomic::Ordering::Relaxed);
+    update_visibility(&SCREEN_VISIBLE, &NETWORK_PATH, visible);
+}
+
+fn update_visibility(
+    screen: &std::sync::atomic::AtomicBool,
+    path: &tokio::sync::watch::Sender<u64>,
+    visible: bool,
+) {
+    let was_visible = screen.swap(visible, std::sync::atomic::Ordering::Relaxed);
+    if visible && !was_visible {
+        // An unchanged epoch signals a foreground transition. Only a real
+        // path change should invalidate healthy long polls or peer identity.
+        path.send_modify(|_| {});
+    }
 }
 
 pub fn screen_visible() -> bool {
@@ -1401,6 +1427,24 @@ async fn open_files_post(State(s): State<AppState>, axum::Extension(c): Ext, Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_wakes_once_and_preserves_pending_network_changes() {
+        let visible = std::sync::atomic::AtomicBool::new(true);
+        let (tx, mut rx) = tokio::sync::watch::channel(7);
+        update_visibility(&visible, &tx, true);
+        update_visibility(&visible, &tx, false);
+        assert!(!rx.has_changed().unwrap());
+        update_visibility(&visible, &tx, true);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 7);
+        update_visibility(&visible, &tx, true);
+        assert!(!rx.has_changed().unwrap());
+        update_visibility(&visible, &tx, false);
+        tx.send_replace(8);
+        update_visibility(&visible, &tx, true);
+        assert_eq!(*rx.borrow_and_update(), 8);
+    }
 
     #[test]
     fn late_native_confirmation_cannot_start_an_installer() {

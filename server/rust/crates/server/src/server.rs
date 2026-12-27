@@ -303,12 +303,17 @@ impl ServerHandle {
 /// How long shutdown waits for card imports still unpacking.
 const IMPORT_STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Runtime sized for a single-user server: 2 worker threads, headroom in the
-/// blocking pool so SQLite checkpoints, exports, and image decoding do not
-/// starve health checks or foreground API requests.
+/// Runtime sized for a single-user server: lean 2 worker threads on mobile,
+/// 2–4 worker threads on desktop for concurrent API/asset/chat handling, plus
+/// headroom in the blocking pool so SQLite checkpoints, exports, and decoding
+/// do not starve health checks or foreground API requests.
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let workers = 2;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .max_blocking_threads(16)
         .thread_name("risupost")
         .thread_stack_size(1 << 20)
@@ -388,16 +393,20 @@ where
     let (sig_tx, mut sig_rx) = watch::channel(false);
 
     // Defer non-critical cold-boot maintenance (temp backup sweep + row GC) so
-    // it never blocks initial page load or /api/read.
+    // it never competes for disk I/O with initial page load or /api/read.
     let maint_state = state.clone();
     let mut maint_stop = sig_rx.clone();
     let boot_maint_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {},
+            _ = maint_stop.wait_for(|v| *v) => return,
+        }
         if !maint_state.stopping.load(std::sync::atomic::Ordering::SeqCst) && !*maint_stop.borrow() {
             let backups = maint_state.backups_dir.lock_or_recover().clone();
             let _ = tokio::task::spawn_blocking(move || crate::routes::backup::sweep_stale_tmp(&backups)).await;
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(45)) => {},
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {},
             _ = maint_stop.wait_for(|v| *v) => return,
         }
         let _ = run_deferred_doc_gc(&maint_state).await;

@@ -50,9 +50,14 @@ bool risupost_ios_flush(uint64_t timeout_ms);
 
 // The app's screen is showing (true) or the app is in the background (false).
 void risupost_ios_set_visible(bool visible);
+void risupost_ios_network_available(void);
 
 // Memory warning: drop rebuildable caches and return freed heap.
 void risupost_ios_release_memory(void);
+
+// Optional idle cleanup after a successful background save. Returns false
+// if the screen has become visible before the deferred request runs.
+bool risupost_ios_release_if_hidden(void);
 
 // A file opened with the app. path: the shell's copy (absolute); name: the
 // original file name, which decides the type (.charx .png .risum .risup).

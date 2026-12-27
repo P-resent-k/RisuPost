@@ -29,7 +29,7 @@ export async function openNotificationTarget(target: NotificationTarget | undefi
             if (index === -1) return false
             stores.settingsOpen.set(false)
             const { changeChar } = await import('../characters')
-            if (get(stores.selectedCharID) !== index) changeChar(index)
+            if (get(stores.selectedCharID) !== index) await changeChar(index)
             // changeChar refuses while a reply is generating; only switch the
             // chat when the character really is the open one.
             if (get(stores.selectedCharID) !== index) return false

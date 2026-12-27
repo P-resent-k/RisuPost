@@ -6,21 +6,24 @@
     import SyncRoutes from "./SyncRoutes.svelte";
     import SyncProgressView from "src/lib/Others/SyncProgress.svelte";
     import { language } from "src/lang";
-    import { flushSaves, requestImmediateSave, trackCharacterForSave } from "src/ts/globalApi.svelte";
+    import { requestImmediateSave, trackCharacterForSave } from "src/ts/globalApi.svelte";
     import { alertConfirm, notifyError, notifyWarning } from "src/ts/alert";
     import { isChatIdGenerating } from "src/ts/process/generationState";
     import { changeChar } from "src/ts/characters";
     import { DBState, ReloadGUIPointer, selectedCharID, settingsOpen } from "src/ts/stores.svelte";
     import { showSyncActivity, syncActivity } from "src/ts/sync/transferActivity.svelte";
+    import { describeSkippedGroups, describeSyncFailure, describeSyncPhase, transferMeters, type SkippedGroups } from "src/ts/sync/syncDiagnostics";
     import {
         deviceSyncState,
         formatBytes,
         openQuestions,
         openSyncQuestion,
+        receivedContact,
         refreshDeviceSync,
         showTransferProgress,
         standbyReason,
         syncApi,
+        syncApiWithDeadline,
         type SyncPeer,
         type SyncProgress,
     } from "src/ts/sync/deviceSyncStatus.svelte";
@@ -31,8 +34,8 @@
         type FirstSyncMode,
         type SyncErrorDiagnosis,
     } from "src/ts/sync/syncSetupHelpers";
-    import { markSilentReload } from "src/ts/sync/screenPresence.svelte";
-    import { suppressUnloadPrompt } from "src/preload";
+    import { checkpointSyncSettings } from "src/ts/sync/screenPresence.svelte";
+    import { reportAppliedSync } from "src/ts/sync/dataEpoch";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import ShInput from "src/lib/UI/GUI/ShInput.svelte";
     import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
@@ -65,6 +68,7 @@
         offline?: boolean;
         error: string | null;
         stoppedAt?: { phase: string; percent: number } | null;
+        skippedGroups?: SkippedGroups;
         pulled: number;
         pushed: number;
         removedHere: number;
@@ -90,7 +94,7 @@
     const CONFLICT_SUFFIXES = ["(충돌 사본)", "(conflict copy)"];
 
     let lanLoaded = $state(false);
-    const loaded = $derived(lanLoaded && deviceSyncState.status !== null);
+    const loaded = $derived(deviceSyncState.status !== null);
     const deviceName = $derived(deviceSyncState.status?.name ?? "");
     const peers = $derived<Peer[]>(deviceSyncState.status?.peers ?? []);
     const undo = $derived(deviceSyncState.status?.undo ?? null);
@@ -100,7 +104,7 @@
         addresses: [],
     });
     const tailscaleAddresses = $derived(lan.addresses.filter((a) => a.kind === "tailscale"));
-    const progress = $derived<SyncProgress | null>(deviceSyncState.status?.progress ?? null);
+    const progress = $derived<SyncProgress | null>(deviceSyncState.unreachable ? null : deviceSyncState.status?.progress ?? null);
     const inboundDevices = $derived(deviceSyncState.status?.inboundDevices ?? 0);
     const isSyncingNow = $derived(Boolean(deviceSyncState.status?.syncing || deviceSyncState.status?.transferActive));
 
@@ -111,7 +115,7 @@
     let historyOpen = $state(false);
     let historyAll = $state(false);
     let history = $state<HistoryEntry[] | null>(null);
-    const shownHistory = $derived((history ?? []).filter((entry) => historyAll || entry.changed));
+    const shownHistory = $derived((history ?? []).filter((entry) => historyAll || entry.changed || entry.skippedGroups));
 
     let addingFor = $state<string | null>(null);
     let extraAddress = $state("");
@@ -156,9 +160,7 @@
     let probe = $state<ProbeState>(null);
     let message = $state<{ kind: "error" | "info"; title: string; hints?: string[] } | null>(null);
 
-    // Track an async first sync kicked off by `pair()` so we show live progress
-    // on the peer card and cleanly reload once local data actually updates.
-    let pendingAsyncPair = $state<{ peerId: string; peerName: string; mode: FirstSync; initialEpoch: number } | null>(null);
+    let pendingAsyncPair = $state<{ peerId: string; peerName: string; mode: FirstSync } | null>(null);
     let retryingFirstSyncFor = $state<string | null>(null);
     let pendingModeDrafts = $state<Record<string, FirstSync>>({});
 
@@ -184,7 +186,7 @@
     $effect(() => {
         // Estimate live throughput for file transfers.
         const p = progress;
-        if (!p || p.phase !== "files" || p.total <= 0) {
+        if (!p || p.phase !== "files" || p.total <= 0 || p.segmentState) {
             speedSample = { peerId: "", bytes: 0, at: 0 };
             transferBps = 0;
             return;
@@ -203,7 +205,8 @@
     });
 
     $effect(() => {
-        // Watch async first sync completion and reload cleanly if local data changed.
+        // Status already publishes a changed dataEpoch to the guarded
+        // save loop. A file-only pass should not reload this page.
         const tracked = pendingAsyncPair;
         const status = deviceSyncState.status;
         // The status snapshot from before pairing may still be visible until
@@ -216,9 +219,6 @@
         }
         if (status.syncing || peer.reconnecting || progress?.peerId === tracked.peerId) return;
         if (!peer.pendingFirstSync && peer.lastSyncAt && peer.state === "idle") {
-            const localChanged =
-                (typeof status.dataEpoch === "number" && status.dataEpoch > tracked.initialEpoch) ||
-                tracked.mode === "adopt-remote";
             pendingAsyncPair = null;
             message = {
                 kind: "info",
@@ -226,10 +226,8 @@
                     ? `${tracked.peerName || peer.name || peer.url}와(과) 첫 동기화를 완료했습니다.`
                     : `Finished initial sync with ${tracked.peerName || peer.name || peer.url}.`,
             };
-            if (localChanged) {
-                markSilentReload("sync");
-                suppressUnloadPrompt();
-                location.reload();
+            if (status.dataEpoch == null && (tracked.mode === "adopt-remote" || peer.lastReport?.pulled)) {
+                reportAppliedSync();
             }
         } else if (peer.state === "error" || peer.state === "offline") {
             pendingAsyncPair = null;
@@ -265,14 +263,15 @@
         const request = readLan ? ++lanRequest : lanRequest;
         const [, lanState] = await Promise.all([
             refreshDeviceSync({ maxAgeMs: periodic ? (isSyncingNow || pendingAsyncPair ? 2_000 : 8_000) : 0 }),
-            readLan ? api("/api/sync/lan").catch(() => null) : null,
+            readLan ? syncApiWithDeadline("/api/sync/lan", 8_000).catch(() => null) : null,
         ]);
         if (destroyed) return;
         if (lanState?.ok && request === lanRequest) {
             lan = lanState.data;
+            lanLoaded = true;
             nextLanRead = Date.now() + 30_000;
         }
-        lanLoaded = true;
+        if (!loaded) return;
         if (!setupTabInitialized) {
             setupTabInitialized = true;
             // If this device is already hosting with inbound clients and no outbound peers, open Host tab.
@@ -289,7 +288,7 @@
 
     async function loadHistory() {
         const request = ++historyRequest;
-        const result = await api("/api/sync/history").catch(() => null);
+        const result = await syncApiWithDeadline("/api/sync/history", 10_000).catch(() => null);
         if (!destroyed && historyOpen && request === historyRequest && result?.ok && Array.isArray(result.data.entries)) history = result.data.entries;
     }
 
@@ -325,11 +324,19 @@
     }
 
     function describeProgress(p: SyncProgress) {
-        const phase = text.phases[p.phase] ?? p.phase;
+        const phase = describeSyncPhase(p, text);
+        const meters = transferMeters(p);
+        if (meters.percent === undefined) return phase;
+        if (meters.currentBatch && p.batch) {
+            const direction = p.direction ? text.activity[p.direction] : phase;
+            const total = p.batch.total ? " / " + formatBytes(p.batch.total) : "";
+            return `${direction} · ${text.activity.batch} ${meters.percent}% (${formatBytes(p.batch.done)}${total})`;
+        }
         if (p.phase === "files" && p.total > 0) {
             const files = p.files ? ` · ${text.progressFiles(p.files.done, p.files.total)}` : "";
             const speed = transferBps > 64 * 1024 ? ` · ${formatBytes(transferBps)}/s` : "";
-            return `${phase} ${p.percent}% (${text.progressBytes(formatBytes(p.done), formatBytes(p.total))}${files}${speed})`;
+            const scope = meters.segmented ? ` · ${text.activity.cumulative}` : "";
+            return `${phase}${scope} ${meters.percent}% (${text.progressBytes(formatBytes(p.done), formatBytes(p.total))}${files}${speed})`;
         }
         if (p.total > 1) {
             return `${phase} ${p.percent}% (${Math.round(p.done)} / ${Math.round(p.total)})`;
@@ -364,10 +371,12 @@
 
     function describeHistory(entry: HistoryEntry) {
         if (!entry.ok) {
-            const stopped = entry.stoppedAt ? ` · ${text.historyStopped(text.phases[entry.stoppedAt.phase] ?? entry.stoppedAt.phase, entry.stoppedAt.percent)}` : "";
-            if (entry.offline) return text.historyOffline + stopped;
-            const diag = describeSyncSetupError(undefined, entry.error ?? undefined, ko);
-            return `${text.historyFailed}: ${diag.title}` + stopped;
+            const at = entry.stoppedAt;
+            const phase = at && (text.phases[at.phase] ?? at.phase);
+            const stopped = !at ? "" : at.percent >= 100
+                ? ` · ${text.activity.lastStep} · ${phase}` : ` · ${text.historyStopped(phase, at.percent)}`;
+            const reason = describeSyncFailure(entry.error, text);
+            return (reason || (entry.offline ? text.historyOffline : text.historyFailed)) + stopped;
         }
         const counts = text.historyCounts(
             entry.pulled,
@@ -376,7 +385,7 @@
             (entry.files?.pulled ?? 0) + (entry.files?.pushed ?? 0),
         );
         const parts = [counts || text.historyNoChange];
-        if (entry.mode === "auto") parts.unshift(text.historyAuto);
+        if (entry.mode === "auto" && !entry.skippedGroups) parts.unshift(text.historyAuto);
         if (entry.standby) parts.unshift(text.historyStandby);
         if (entry.conflictCount) parts.push(text.historyConflicts(entry.conflictCount));
         if (entry.uncertain) parts.push(text.historyUncertain(entry.uncertain));
@@ -475,11 +484,14 @@
         if (!(await alertConfirm(text.undoConfirm))) return;
         undoing = true;
         try {
+            if (!(await checkpointSyncSettings())) {
+                notifyWarning(text.handoffUnsaved);
+                return;
+            }
             const result = await api("/api/sync/undo", {});
             if (result.ok) {
-                markSilentReload("sync");
-                suppressUnloadPrompt();
-                location.reload();
+                reportAppliedSync(result.data?.dataEpoch);
+                void refreshDeviceSync();
                 return;
             }
             notifyError(`${text.undoFailed}: ${result.data.error ?? result.status}`);
@@ -554,10 +566,9 @@
         pairing = true;
         message = null;
         const chosenMode = firstSync;
-        const initialEpoch = typeof deviceSyncState.status?.dataEpoch === "number" ? deviceSyncState.status.dataEpoch : 0;
         try {
             // Flush all pending local edits to the server before initial sync so nothing is missed.
-            if (!(await flushSaves())) {
+            if (!(await checkpointSyncSettings())) {
                 message = {
                     kind: "error",
                     title: ko
@@ -580,7 +591,7 @@
                 probe = null;
                 found = null;
                 if (result.data?.started && peerId) {
-                    pendingAsyncPair = { peerId, peerName, mode: chosenMode, initialEpoch };
+                    pendingAsyncPair = { peerId, peerName, mode: chosenMode };
                     showSyncActivity();
                     message = {
                         kind: "info",
@@ -598,12 +609,8 @@
                 const rep = result.data?.report;
                 const localChanged =
                     chosenMode === "adopt-remote" ||
-                    (chosenMode !== "adopt-local" && (!rep || rep.pulled > 0 || rep.removedHere > 0 || (rep.files?.pulled ?? 0) > 0));
-                if (localChanged) {
-                    markSilentReload("sync");
-                    suppressUnloadPrompt();
-                    location.reload();
-                }
+                    (chosenMode !== "adopt-local" && (!rep || rep.pulled > 0 || rep.removedHere > 0));
+                if (localChanged && deviceSyncState.status?.dataEpoch == null) reportAppliedSync();
                 return;
             }
             if (result.data?.code === "FIRST_SYNC_FAILED") {
@@ -622,9 +629,8 @@
     async function retryFirstSync(peer: Peer) {
         const mode = pendingModeDrafts[peer.id] ?? peer.pendingFirstSync ?? recommendedFirstSync;
         retryingFirstSyncFor = peer.id;
-        const initialEpoch = typeof deviceSyncState.status?.dataEpoch === "number" ? deviceSyncState.status.dataEpoch : 0;
         try {
-            if (!(await flushSaves())) {
+            if (!(await checkpointSyncSettings())) {
                 notifyWarning(ko
                     ? "최근 변경사항 저장을 마치지 못해 첫 동기화를 시작하지 않았어요. 잠시 후 다시 시도해 주세요."
                     : "Could not finish saving recent edits before starting initial sync.");
@@ -636,7 +642,7 @@
                 notifyError(diag.title);
                 return;
             }
-            pendingAsyncPair = { peerId: peer.id, peerName: peer.name || peer.url, mode, initialEpoch };
+            pendingAsyncPair = { peerId: peer.id, peerName: peer.name || peer.url, mode };
             showSyncActivity();
             await refresh();
             scheduleNextRefresh();
@@ -650,7 +656,7 @@
     async function syncNow(rescanFiles = false) {
         syncing = true;
         try {
-            if (!(await flushSaves())) {
+            if (!(await checkpointSyncSettings())) {
                 notifyWarning(ko
                     ? "최근 변경사항 저장을 마치지 못해 동기화를 시작하지 않았어요. 잠시 후 다시 시도해 주세요."
                     : "Could not finish saving recent edits before syncing.");
@@ -689,11 +695,14 @@
         if (modeBusy) return;
         modeBusy = true;
         try {
-            const result = await api("/api/sync/settings", { mode, relay });
+            const result = await syncApiWithDeadline("/api/sync/settings", 12_000, { mode, relay });
             if (!result.ok) throw Error();
             await refresh();
         } catch {
-            notifyError(text.relayError);
+            const actual = await refreshDeviceSync({ afterChange: true });
+            if (deviceSyncState.unreachable || actual?.mode !== mode || (relay !== undefined && actual?.relay !== relay)) {
+                notifyError(text.relayError);
+            }
         } finally {
             modeBusy = false;
         }
@@ -710,28 +719,42 @@
         }
     }
 
+    function movingFor(peer: Peer) {
+        const st = deviceSyncState.status;
+        return !!st && !deviceSyncState.unreachable && (st.progress?.peerId === peer.id ||
+            st.transferActive && st.latestTransfer?.peerId === peer.id);
+    }
+
     function describePeerState(peer: Peer) {
+        if (deviceSyncState.unreachable) return text.activity.stale;
+        if (paused) return text.statePaused;
         if (progress?.peerId === peer.id) return describeProgress(progress);
-        if (peer.reconnecting) return text.stateReconnecting;
+        const current = deviceSyncState.status?.latestTransfer;
+        if (deviceSyncState.status?.transferActive && current?.peerId === peer.id) {
+            return current.direction === "send" ? text.activity.sending : text.activity.receiving;
+        }
+        const inbound = deviceSyncState.status?.inbound?.find(device => device.id === peer.id);
+        if (peer.state === "offline" && receivedContact(inbound)) return text.stateLinked + " · " + text.activity.outgoingRetry;
+        if (peer.reconnecting) return peer.retryAttempt ? text.activity.attempt(peer.retryAttempt) : text.stateReconnecting;
         if (peer.state === "offline") return text.stateOffline;
-        if (peer.state === "paused") return text.statePaused;
+        if (peer.state === "paused") return text.peerPaused;
         if (peer.state === "waiting") return text.stateAsking;
         if (peer.state === "standby") {
-            const there = peer.screens?.there ?? "busy";
-            return there !== "ready" ? text.standbyShort("there", there === "none" ? "none" : "busy") : text.standbyShort("here", "busy");
+            const reason = standbyReason(deviceSyncState.status, peer.id);
+            return reason ? text.standbyShort(reason.side, reason.why) : text.stateStandby;
         }
-        if (peer.state === "error") {
-            const diag = describeSyncSetupError(undefined, peer.lastError ?? undefined, ko);
-            return `${text.stateError}: ${diag.title}`;
-        }
+        if (peer.state === "error") return text.stateError;
         if (peer.resting) return text.activity.resting;
         if (!peer.lastSyncAt) return text.stateWaiting;
+        if (peer.lastReport?.skipped?.length || peer.lastReport?.diverged) return text.statusProblem;
         return `${text.stateSynced} ${new Date(peer.lastSyncAt).toLocaleString()}`;
     }
 
     function peerErrorHints(peer: Peer): string[] {
-        if (peer.state !== "error" || !peer.lastError) return [];
-        return describeSyncSetupError(undefined, peer.lastError, ko).hints;
+        if (paused || deviceSyncState.unreachable || (peer.state !== "error" && peer.state !== "offline")) return [];
+        if (movingFor(peer)) return [];
+        const reason = describeSyncFailure(peer.lastError, text);
+        return reason ? [reason] : [];
     }
 
     onMount(() => {
@@ -746,11 +769,17 @@
 <div class="flex flex-col gap-5">
     <p class="text-sm text-textcolor2">{text.desc}</p>
 
-    {#if !loaded}
+    {#if deviceSyncState.unreachable}
+        <div class="flex flex-wrap items-center gap-2 text-sm" role="status">
+            <span>{text.activity.stale}</span>
+            <ShButton size="sm" variant="outline" onclick={() => void refresh()}>{text.activity.statusRetry}</ShButton>
+        </div>
+    {/if}
+    {#if !loaded && !deviceSyncState.unreachable}
         <div class="flex items-center justify-center py-8 text-textcolor2">
             <LoaderCircleIcon class="animate-spin" size={28} />
         </div>
-    {:else}
+    {:else if loaded}
         {#if paused}
             <ShAlert variant="info">
                 {#snippet icon()}<InfoIcon />{/snippet}
@@ -802,7 +831,7 @@
                             <div class="flex-1 basis-48 min-w-0">
                                 <div class="flex items-center gap-2">
                                     <span
-                                        class="inline-block w-2 h-2 rounded-full shrink-0 {activeProgress || peer.reconnecting
+                                        class="inline-block w-2 h-2 rounded-full shrink-0 {movingFor(peer) || peer.reconnecting
                                             ? 'bg-primary animate-pulse'
                                             : peer.state === 'error'
                                               ? 'bg-draculared'
@@ -833,8 +862,8 @@
                                 {#if peer.lastReport?.diverged}
                                     <div class="text-sm text-draculared mt-1">{text.diverged(peer.lastReport.diverged)}</div>
                                 {/if}
-                                {#if peer.lastReport?.skipped?.length}
-                                    <div class="text-sm text-yellow-400 mt-1">{text.skippedCategories(peer.lastReport.skipped.join(", "))}</div>
+                                {#if !movingFor(peer) && peer.lastReport?.skipped?.length}
+                                    <div class="text-sm text-yellow-400 mt-1">{describeSkippedGroups(peer.lastReport.skipped, text)}</div>
                                 {/if}
                             </div>
                             <div class="flex items-center gap-1 shrink-0">
@@ -854,7 +883,7 @@
                             </div>
                         </div>
 
-                        {#if peer.pendingFirstSync && !activeProgress}
+                        {#if peer.pendingFirstSync && !movingFor(peer) && !isSyncingNow}
                             <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 flex flex-col gap-2 text-xs">
                                 <div class="font-medium text-amber-200">
                                     {ko
@@ -903,15 +932,11 @@
 
                 {#if paused && peers.length > 0}
                     <p class="text-sm text-textcolor2">{text.syncPausedNow}</p>
-                {:else if deviceSyncState.status?.offlineHalted && peers.length > 0}
-                    <p class="text-xs text-textcolor2">
-                        {ko
-                            ? "동기화할 기기를 찾지 못해 불필요한 탐색과 메모리 사용을 줄이려고 자동 탐색을 중단했습니다. 같은 네트워크에 연결된 뒤 「지금 동기화」를 누르면 바로 재개됩니다."
-                            : "No paired device was found, so background search stopped to save memory. Connect both devices to the same network and press Sync now to resume."}
-                    </p>
+                {:else if !deviceSyncState.unreachable && peers.some(p => p.state === "offline" && !movingFor(p) && !receivedContact(deviceSyncState.status?.inbound?.find(d => d.id === p.id)))}
+                    <p class="text-xs text-textcolor2">{text.retryHint}</p>
                 {/if}
 
-                {#if waiting && !paused}
+                {#if waiting && !paused && !progress && !deviceSyncState.status?.transferActive}
                     <ShAlert variant="info">
                         {#snippet icon()}<InfoIcon />{/snippet}
                         <div data-testid="sync-standby">{text.standbyReason(waiting.peerName, waiting.side, waiting.why)}</div>
@@ -974,9 +999,12 @@
                                 {new Date(entry.at).toLocaleString()} · {entry.peerName || entry.peerId}
                                 {#if entry.direction === "incoming"}<span class="text-textcolor2"> · {text.historyIncoming}</span>{/if}
                             </div>
-                            <div class="truncate" class:text-textcolor2={entry.ok} class:text-draculared={!entry.ok && !entry.offline}>
+                            <div class="break-words" class:text-textcolor2={entry.ok} class:text-draculared={!entry.ok && !entry.offline}>
                                 {describeHistory(entry)}
                             </div>
+                            {#if entry.skippedGroups}
+                                <div class="text-xs text-yellow-400">{describeSkippedGroups(entry.skippedGroups, text)}</div>
+                            {/if}
                             {#each entry.conflicts.slice(0, 5) as conflict (conflict.id)}
                                 <div class="text-xs truncate {needsAttention(conflict.kind) ? 'text-yellow-400' : 'text-textcolor2'}">
                                     {describeConflict(conflict, entry)}
@@ -1298,7 +1326,9 @@
                 <!-- Host Tab: Let other devices connect to this one -->
                 <div class="flex flex-col gap-3 pt-1">
                     <p class="text-sm text-textcolor2">{text.serveDesc(deviceName)}</p>
-                    {#if lan.enabled}
+                    {#if !lanLoaded}
+                        <span class="text-sm text-textcolor2">{text.activity.checking}</span>
+                    {:else if lan.enabled}
                         <ShAlert variant="info">
                             {#snippet icon()}<InfoIcon />{/snippet}
                             <div class="font-medium">{text.serveOn}</div>
@@ -1356,7 +1386,7 @@
                             </div>
                         </div>
                     {:else}
-                        <ShButton onclick={() => setLan(true)} disabled={lanBusy} className="self-start">
+                        <ShButton onclick={() => setLan(true)} disabled={lanBusy || !lanLoaded} className="self-start">
                             {#if lanBusy}<LoaderCircleIcon class="animate-spin" size={16} />{/if}
                             {text.serveStart}
                         </ShButton>

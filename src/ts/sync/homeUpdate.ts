@@ -5,7 +5,7 @@ import type { Database } from '../storage/database.svelte'
 import type { RisuSavePatcher } from '../storage/risuSave'
 import { forageStorage } from '../storage/forageStorage'
 import { dataEpoch } from './dataEpoch'
-import { syncApi } from './deviceSyncStatus.svelte'
+import { syncApiWithDeadline } from './deviceSyncStatus.svelte'
 
 type RoomUpdate = { chaId: string, stub: ChatStub, lastInteraction?: number }
 const fields = new Set(['id', 'name', 'lastDate', 'modules', 'folderId', '_stub'])
@@ -66,12 +66,8 @@ export async function updateHome(db: Database, patcher: RisuSavePatcher, epoch: 
     const from = forageStorage.getDbEtag()
     if (!from || !dataEpoch.canAdvance(epoch) || !safe()) return false
     const request = async (accepted?: string) => {
-        const ctrl = new AbortController()
-        const timeout = setTimeout(() => ctrl.abort(), 1500)
-        try {
-            const result = await syncApi('/api/sync/home-update', { from, epoch, accepted }, 'POST', ctrl.signal)
-            return result.ok && result.data.ok === true ? result.data : null
-        } finally { clearTimeout(timeout) }
+        const result = await syncApiWithDeadline('/api/sync/home-update', 1_500, { from, epoch, accepted })
+        return result.ok && result.data.ok === true ? result.data : null
     }
     const offered = await request()
     if (!offered || offered.epoch !== epoch || typeof offered.tag !== 'string' || !offered.tag.startsWith('rev-')

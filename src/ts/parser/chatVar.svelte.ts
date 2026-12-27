@@ -43,8 +43,9 @@ function getDefaultVarMap(raw?: string): Map<string, string> | null {
 
 /** getChatVar for a given chat instead of the open one. */
 export function getChatVarOf(chat:Chat, key:string, defaultVariables?:string): string {
-    chat.scriptstate ??= {}
-    const state = (chat.scriptstate['$' + key])
+    // Rendering a greeting or a message may evaluate this inside $derived.
+    // Create the dictionary only on an actual variable write.
+    const state = chat.scriptstate?.['$' + key]
     if(state === undefined || state === null){
         const charMap = getDefaultVarMap(defaultVariables)
         if (charMap?.has(key)) return charMap.get(key)!

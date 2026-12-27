@@ -19,8 +19,9 @@ import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } fr
 import { suppressUnloadPrompt } from "../../preload";
 import { alertClear, alertConfirmMulti, alertError, alertNormalWait, alertWait, notifyError, notifyInfo } from "../alert";
 import { listenForSyncArrivals, SYNC_DATA_ARRIVED_EVENT } from '../sync/dataEpoch'
+import { reopeningAfterSync, trackHomeArrival } from '../sync/editorEntry'
 import { isScreenResting, pendingScreenSwitch, SCREEN_REST_EVENT } from "../sync/screenRest.svelte";
-import { decodeRisuSave, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type toSaveType } from "./risuSave";
+import { canDecodeRisuSaveOffline, decodeRisuSave, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type toSaveType } from "./risuSave";
 import { isHydrating, saveChatToServer, chatToStub, stubToPlaceholder, hydrationJustApplied, classifyChat, convertStubsToPlaceholders } from "./chatStorage";
 import { registerMemoryTrimHook } from "../memoryTrim";
 import { ConflictError, type PersistWarning } from "./nodeStorage";
@@ -99,6 +100,9 @@ let hasUnsavedChangesImpl: () => boolean = () => false
 let trackCharacterForSaveImpl: (chaId: string) => void = () => {}
 let trackChatForSaveImpl: (chaId: string, chatId: string) => void = () => {}
 let patchSyncBaseline: Database | null = null
+let patchSyncBaselineBytes: Uint8Array | null = null
+let patchSyncBootIds: ReturnType<typeof bootIdBaseline> | null = null
+let patchSyncBootRoot: Record<string, any> | null = null
 // Read by the asset manifest edits in globalApi.svelte.ts (live binding).
 export let activeSavePatcher: RisuSavePatcher | null = null
 
@@ -246,16 +250,20 @@ export function requestImmediateSave(options?: {
  * server; false when saving keeps failing (the changes stay queued).
  */
 export function flushSaves(): Promise<boolean> {
-    if (!saveLoopRunning) {
-        // Nothing will ever save without saveDb (an account import holding
-        // the boot): answer as before.
-        if (!saveDbStarted || saveLoopState === 'failed') return Promise.resolve(false)
-        return Promise.race([
-            saveLoopSettled.then((running) => running ? flushSavesImpl() : false),
-            sleep(FLUSH_WAIT_FOR_SAVE_LOOP_MS).then(() => false),
-        ])
-    }
+    if (!saveLoopRunning) return flushAfterBoot(false)
     return flushSavesImpl()
+}
+
+function flushAfterBoot(full: boolean): Promise<boolean> {
+    // No loop can start during an account import or after failed initialization.
+    if (!saveDbStarted || saveLoopState === 'failed') return Promise.resolve(false)
+    return Promise.race([
+        saveLoopSettled.then(running => {
+            if (!running) return false
+            return full ? flushSavesFullImpl() : flushSavesImpl()
+        }),
+        sleep(FLUSH_WAIT_FOR_SAVE_LOOP_MS).then(() => false),
+    ])
 }
 
 /**
@@ -271,18 +279,20 @@ export function flushSaves(): Promise<boolean> {
  * covered (flushSaves cannot see it either).
  */
 export function flushSavesFull(): Promise<boolean> {
-    if (!saveLoopRunning) return flushSaves()
+    if (!saveLoopRunning) return flushAfterBoot(true)
     return flushSavesFullImpl()
 }
 
 /** True when local edits, a debounce timer, or an in-flight save have not yet landed on the server. */
 export function hasUnsavedChanges(): boolean {
     if (!saveLoopRunning) {
-        return saveLoopState !== 'failed' && (
-            callsBeforeSaveLoop.characters.length > 0
+        // The Svelte effects already track edits while the initial patch
+        // baseline is being decoded. A handoff must not interpret an empty
+        // queue of explicit API calls as a clean page during this interval.
+        return saveDbStarted || saveLoopState === 'failed'
+            || callsBeforeSaveLoop.characters.length > 0
             || callsBeforeSaveLoop.chats.length > 0
             || callsBeforeSaveLoop.immediate !== null
-        )
     }
     return hasUnsavedChangesImpl()
 }
@@ -310,7 +320,44 @@ export function trackChatForSave(chaId: string, chatId: string) {
 }
 
 export function setPatchSyncBaseline(data: Database | null) {
-    patchSyncBaseline = data ? safeStructuredClone(data) as Database : null
+    patchSyncBaselineBytes = null
+    patchSyncBootIds = null
+    patchSyncBootRoot = null
+    if (!data) {
+        patchSyncBaseline = null
+        return
+    }
+    if (!supportsPatchSync) {
+        // Without patch sync (e.g. standalone web), only boot id and root
+        // checks read the baseline; cloning characters/presets/modules would
+        // be discarded immediately.
+        patchSyncBaseline = null
+        patchSyncBootIds = bootIdBaseline(data)
+        patchSyncBootRoot = safeStructuredClone(bootRootBaseline(data))
+        return
+    }
+    patchSyncBaseline = safeStructuredClone(data) as Database
+}
+
+/**
+ * Seed the boot baseline from the raw database.bin bytes already fetched at
+ * boot, deferring the baseline decode until after first paint instead of
+ * running a synchronous full-DB structuredClone on the critical boot path.
+ */
+export function setPatchSyncBaselineBytes(bytes: Uint8Array, decoded: Database) {
+    patchSyncBaseline = null
+    patchSyncBaselineBytes = null
+    patchSyncBootIds = bootIdBaseline(decoded)
+    patchSyncBootRoot = null
+    if (!supportsPatchSync) {
+        patchSyncBootRoot = safeStructuredClone(bootRootBaseline(decoded))
+        return
+    }
+    if (canDecodeRisuSaveOffline(bytes)) {
+        patchSyncBaselineBytes = bytes
+        return
+    }
+    patchSyncBaseline = safeStructuredClone(decoded) as Database
 }
 
 export async function saveDb(painted?: Promise<void>) {
@@ -356,6 +403,8 @@ interface SaveLoopRun {
     // The root part of the boot baseline, kept only until runBootRootCheck
     // (after the loop starts).
     bootRoot: Record<string, any> | null
+    bootFlushQueued: boolean
+    wakeBeforePaint: (() => void) | null
     changed: boolean
     gotChannel: boolean
     sessionID: string
@@ -426,8 +475,10 @@ interface SaveLoopRun {
 function createSaveLoopRun(): SaveLoopRun {
     // Not bound to a local of runSaveDb's own: that function never returns,
     // and a local would keep the whole baseline copy alive for the page's life.
-    const bootIds = patchSyncBaseline ? bootIdBaseline(patchSyncBaseline) : null
-    const bootRoot: Record<string, any> | null = patchSyncBaseline ? bootRootBaseline(patchSyncBaseline) : null
+    const bootIds = patchSyncBootIds ?? (patchSyncBaseline ? bootIdBaseline(patchSyncBaseline) : null)
+    const bootRoot: Record<string, any> | null = patchSyncBootRoot ?? (patchSyncBaseline ? bootRootBaseline(patchSyncBaseline) : null)
+    patchSyncBootIds = null
+    patchSyncBootRoot = null
     const sessionID = v4()
     const knownChatIdsByCharacter = bootIds
         ? new Map([...bootIds.characters].map(([chaId, ids]) => [chaId, new Set(ids)] as [string, Set<string>]))
@@ -456,6 +507,8 @@ function createSaveLoopRun(): SaveLoopRun {
     return {
         bootIds,
         bootRoot,
+        bootFlushQueued: false,
+        wakeBeforePaint: null,
         get changed() { return changedFlag },
         set changed(v: boolean) {
             changedFlag = v
@@ -516,6 +569,24 @@ export async function downloadInactiveEdits() {
     return true
 }
 
+// Keep the raw bytes and decoded snapshot out of the never-ending save loop.
+// A retry or live edit must never become the original server baseline.
+async function seedBootPatcher(run: SaveLoopRun) {
+    let baseline = patchSyncBaseline
+    patchSyncBaseline = null
+    if (!baseline && patchSyncBaselineBytes) {
+        const decoded = decodeRisuSave(patchSyncBaselineBytes)
+        patchSyncBaselineBytes = null
+        baseline = await decoded as Database
+        if (!baseline || typeof baseline !== 'object' || Array.isArray(baseline)) {
+            throw new Error('Invalid initial save baseline')
+        }
+        run.bootRoot = bootRootBaseline(baseline)
+    }
+    await run.patcher.init(baseline ?? getDatabase(), baseline ? () => !run.bootFlushQueued : undefined)
+    activeSavePatcher = run.patcher
+}
+
 async function runSaveDb(painted?: Promise<void>) {
     const run = createSaveLoopRun()
 
@@ -529,17 +600,23 @@ async function runSaveDb(painted?: Promise<void>) {
     // Establish the live baseline before yielding to a frame or hashing
     // the server baseline, otherwise early edits become invisible.
     startChangeTracking(run)
-    if (painted && patchSyncBaseline) await painted
+    const hasDeferredBaseline = !!(patchSyncBaseline || patchSyncBaselineBytes)
+    if (painted && hasDeferredBaseline && !run.bootFlushQueued) {
+        // A departing mobile WebView can stop delivering frames and timers.
+        // Start preparing the baseline in the pagehide turn in that case.
+        const leaving = new Promise<void>(resolve => { run.wakeBeforePaint = resolve })
+        await Promise.race([painted, leaving])
+        run.wakeBeforePaint = null
+    }
     if (supportsPatchSync) {
-        await run.patcher.init(patchSyncBaseline ?? getDatabase())
-        activeSavePatcher = run.patcher
-        patchSyncBaseline = null
+        await seedBootPatcher(run)
     } else {
         activeSavePatcher = null
-        if (standaloneWeb) patchSyncBaseline = null
+        patchSyncBaseline = null
+        patchSyncBaselineBytes = null
     }
     installSaveEntryPoints(run)
-    startBootChecks(run)
+    await startBootChecks(run)
     if (!standaloneWeb) {
         registerMemoryTrimHook((level) => {
             // Only dehydrate confirmed-saved inactive characters' chats when
@@ -640,6 +717,7 @@ function watchWriterRole(run: SaveLoopRun) {
     window.addEventListener(SYNC_DATA_ARRIVED_EVENT, (event) => {
         const epoch = (event as CustomEvent<{ epoch: number }>).detail?.epoch
         arrivals = arrivals.then(() => onSyncDataArrived(run, epoch)).catch(() => { /* the 423 path still guards */ })
+        if (!run.screenResting && get(selectedCharID) < 0) trackHomeArrival(arrivals)
     })
     if (standaloneWeb) return
     listenForSyncArrivals()
@@ -712,6 +790,20 @@ function startChangeTracking(run: SaveLoopRun) {
 
         // Start a best-effort save immediately when the page is hidden/unloaded.
         function flushImmediate(isUnload: boolean) {
+            if (!saveLoopRunning) {
+                // Never consume the tracker or upload a chat before the
+                // matching patch baseline exists. Visibility and pagehide
+                // often arrive together, so request just one deferred flush.
+                if (isUnload) void flushServerDbKeepalive()
+                if (!run.bootFlushQueued) {
+                    run.bootFlushQueued = true
+                    run.wakeBeforePaint?.()
+                    void saveLoopSettled.then(ready => {
+                        if (ready && !run.gotChannel) flushImmediate(false)
+                    })
+                }
+                return
+            }
             // Leaving before the boot check ran: do it now, so what changed
             // during the start is part of this save.
             run.runBootRootCheck?.()
@@ -962,6 +1054,7 @@ function installSaveEntryPoints(run: SaveLoopRun) {
 
     hasUnsavedChangesImpl = () =>
         run.changed
+        || !!run.runBootRootCheck
         || !!run.saveInFlight
         || !!run.flushInFlight
         || run.hasPendingSaveTimeout
@@ -986,7 +1079,7 @@ function startBootChecks(run: SaveLoopRun) {
     // setDatabase and the change effects' first look - is invisible to them.
     // After that first look (the tick), mark it: calls queued while the loop
     // was starting, and what differs from the database the server sent.
-    void (async () => {
+    return (async () => {
         await tick()
         if (run.bootIds) {
             try {
@@ -1002,10 +1095,15 @@ function startBootChecks(run: SaveLoopRun) {
                 // The loop must still start; only this check is lost.
                 console.warn('[Save] Boot id check failed:', e)
             }
+            run.bootIds = null
         }
         const queued = callsBeforeSaveLoop
         for (const chaId of queued.characters) trackCharacterForSaveImpl(chaId)
         for (const [chaId, chatId] of queued.chats) trackChatForSaveImpl(chaId, chatId)
+        if (queued.characters.length || queued.chats.length) {
+            if (queued.characters.length) run.editSeq++
+            run.changed = true
+        }
         const immediate = queued.immediate
         queued.characters = []
         queued.chats = []
@@ -1100,6 +1198,9 @@ async function resolveSessionHandoff(run: SaveLoopRun, kind: 'tab' | 'return', r
     if (run.handoffDialogOpen) return
     run.handoffDialogOpen = true
     try {
+        if (!saveLoopRunning && !await saveLoopSettled) return
+        await tick()
+        run.runBootRootCheck?.()
         // A save cut off by the handoff fails and stays unsaved.
         if (run.saveInFlight) await run.saveInFlight.catch(() => {})
         if (run.editSeq <= run.savedEditSeq) {
@@ -1239,6 +1340,12 @@ return el.tagName === 'INPUT' && /^(text|search|url|email|number|password|)$/.te
 }
 
 async function onSyncDataArrived(run: SaveLoopRun, epoch?: number) {
+// An arrival may be delivered synchronously when listenForSyncArrivals()
+// attaches. Do not try to update an uninitialized patcher or reload over
+// edits still being collected by the first change-tracking tick.
+if (!saveLoopRunning && !await saveLoopSettled) return
+await tick()
+run.runBootRootCheck?.()
 if (run.gotChannel) return
 const switching = pendingScreenSwitch()
 if (switching) {
@@ -1272,6 +1379,7 @@ const resting = restingScreen()
 if (resting && !generating && !hasUnsavedChanges() && !doingAlert() && !isTyping()) {
     run.gotChannel = true
     markSilentReload(resting)
+    reopeningAfterSync()
     try { sessionStorage.setItem('risu-sync-reload', '1') } catch { /* unavailable */ }
     suppressUnloadPrompt()
     location.reload()

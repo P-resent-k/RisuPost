@@ -14,17 +14,18 @@ vi.mock('../storage/chatStorage', () => ({ fetchChatFromServer: vi.fn(), saveCha
 vi.mock('../globalApi.svelte', () => ({ requestImmediateSave: vi.fn(), trackCharacterForSave: vi.fn(), trackChatForSave: vi.fn() }))
 vi.mock('./pluginChatHydration', () => ({
     applyStubFields: (x: any) => x,
-    createPluginChatHydrator: () => ({}),
+    createPluginChatHydrator: () => ({ invalidate: vi.fn() }),
     isPlaceholderChat: () => false,
     isUntouchedPlaceholderBody: () => false,
     mergePluginChat: (incoming: any) => ({ chat: incoming, outcome: 'changed' }),
-    mergePluginChats: () => [],
+    mergePluginChats: (chats: any[]) => ({ chats, entries: [] }),
     protectGeneratedMessages: (incoming: any[]) => incoming,
 }))
 
 const gen = await import('../process/generationState')
 const pin = await import('../process/generationPin')
-const { applyChatAfterGeneration, applyPluginChatWrite } = await import('./pluginChatAccess.svelte')
+const { applyChatAfterGeneration, applyPluginChatWrite, applyPluginCharacterWrite, mergePluginCharactersArray } = await import('./pluginChatAccess.svelte')
+const { assignBootCharacterIds, notePluginCharacterAccess } = await import('../storage/bootCharacterIds')
 
 beforeEach(() => {
     gen.generationStates.set(new Map())
@@ -33,6 +34,67 @@ beforeEach(() => {
         { chaId: 'A', chatPage: 0, chats: [{ id: 'a1', message: [] }] },
         { chaId: 'B', chatPage: 0, chats: [{ id: 'b1', message: [{ role: 'user', data: 'old' }] }] },
     ]
+})
+
+describe('character IDs after startup plugins', () => {
+    it('does not traverse a clean reactive list a second time', () => {
+        const checked = assignBootCharacterIds(DBState.db.characters)
+        const guarded = new Proxy(DBState.db.characters, {
+            get(target, key) {
+                if (key !== 'length') throw new Error('Touched a reactive character on an unchanged boot')
+                return target.length
+            },
+        })
+        expect(assignBootCharacterIds(guarded, checked)).toBe(checked)
+    })
+
+    it('repairs same-length setDatabase replacements even with no matching old IDs', () => {
+        const checked = assignBootCharacterIds(DBState.db.characters)
+        const replacement: any[] = [
+            { firstMsgIndex: 3, chats: [{ message: [] }] },
+            { chaId: 'new', chats: [{ id: 'new', message: [] }] },
+        ]
+        const track = mergePluginCharactersArray(replacement)
+        DBState.db.characters = replacement
+        track()
+        assignBootCharacterIds(DBState.db.characters, checked)
+        expect(replacement[0].chats[0]).toMatchObject({ fmIndex: 3, localLore: [] })
+        const ids = replacement.flatMap(c => [c.chaId, c.chats[0].id])
+        expect(ids.every(Boolean)).toBe(true)
+        expect(new Set(ids).size).toBe(4)
+    })
+
+    it('keeps the target slot ID when a V3 chat write copies a sibling during startup', async () => {
+        const { saveChatToServer } = await import('../storage/chatStorage')
+        const rooms = DBState.db.characters[1].chats
+        rooms.push({ id: 'b2', message: [{ role: 'user', data: 'keep this room' }] })
+        const checked = assignBootCharacterIds(DBState.db.characters)
+        await applyPluginChatWrite(1, 0, { id: 'b2', message: [{ role: 'user', data: 'copy' }] })
+        expect(rooms.map((r: any) => r.id)).toEqual(['b1', 'b2'])
+        expect(rooms[1].message[0].data).toBe('keep this room')
+        expect(saveChatToServer).toHaveBeenLastCalledWith('B', 0, 'b1', expect.objectContaining({ id: 'b1' }))
+        const rechecked = assignBootCharacterIds(DBState.db.characters, checked)
+        expect(rechecked).not.toBe(checked)
+        await applyPluginChatWrite(1, 0, { id: 'a1', message: [] })
+        assignBootCharacterIds(DBState.db.characters, rechecked)
+        expect(rooms[0].id).not.toBe('a1')
+        expect(DBState.db.characters[0].chats[0].id).toBe('a1')
+    })
+
+    it('repairs a setCharacter write and a nested live V2 edit without changing existing IDs', () => {
+        const checked = assignBootCharacterIds(DBState.db.characters)
+        applyPluginCharacterWrite(1, { chaId: 'B', chats: [{ id: 'a1', message: [] }] })
+        const repaired = assignBootCharacterIds(DBState.db.characters, checked)
+        const [first, second] = DBState.db.characters
+        expect(first.chats[0].id).toBe('a1')
+        expect(second.chats[0].id).toBeTruthy()
+        expect(second.chats[0].id).not.toBe('a1')
+        notePluginCharacterAccess()
+        first.chats.push({ message: [] })
+        assignBootCharacterIds(DBState.db.characters, repaired)
+        expect(first.chats[1].id).toBeTruthy()
+        expect(first.chats[1].id).not.toBe('a1')
+    })
 })
 
 describe('plugin chat write from another send\'s hook', () => {

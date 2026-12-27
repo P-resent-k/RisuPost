@@ -5,6 +5,8 @@
 use risupost_ios::*;
 use std::ffi::{c_char, CString};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn temp_dir() -> std::path::PathBuf {
@@ -97,10 +99,28 @@ fn start_serve_flush_open_stop() {
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     assert!(page.contains("risupost ios host test"));
 
-    assert!(risupost_ios_flush(5_000));
+    let trims = Arc::new(AtomicUsize::new(0));
+    let count = trims.clone();
+    risupost_server::memory::add_releaser(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    assert!(!risupost_ios_release_if_hidden());
     risupost_ios_set_visible(false);
-    risupost_ios_release_memory();
+    assert!(risupost_ios_flush(5_000));
+    assert!(risupost_ios_release_if_hidden());
     risupost_ios_set_visible(true);
+    assert!(!risupost_ios_release_if_hidden());
+    // A second, short background visit ends before the delayed work runs.
+    risupost_ios_set_visible(false);
+    assert!(risupost_ios_flush(5_000));
+    risupost_ios_set_visible(true);
+    assert!(!risupost_ios_release_if_hidden());
+    assert_eq!(trims.load(Ordering::Relaxed), 1);
+    // Actual memory warnings must still work in the foreground.
+    risupost_ios_release_memory();
+    assert_eq!(trims.load(Ordering::Relaxed), 2);
+    assert!(get(port, "/").contains("risupost ios host test"));
 
     let (p, name) = (c(&opened.to_string_lossy()), c("Card.png"));
     assert!(unsafe { risupost_ios_open_file(p.as_ptr(), name.as_ptr()) });

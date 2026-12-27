@@ -78,7 +78,7 @@ impl ChatPatch {
         for (cha, changes) in grouped {
             let key = row_key(&RowId::Character(cha.clone()));
             let Some(expected) = src.hash(&key) else { return Ok(None) };
-            let mut row = src.read(&kv.lock(), &key, false)?;
+            let mut row = src.read_unlocked(kv, &key, false)?;
             let mut character = row.at(1).clone();
             if row.at(0).as_f64() != Some(LAYOUT) || character.get("chaId").as_str() != Some(cha.as_str()) || plain_obj(&character).is_none() {
                 return Ok(None);
@@ -129,7 +129,7 @@ impl ChatPatch {
         }
         if self.counters.is_some() || !valid(counters) { return Ok(false); }
         let Some(expected) = src.hash(ROOT_ROW) else { return Ok(false) };
-        let mut root = src.read(&kv.lock(), ROOT_ROW, false)?;
+        let mut root = src.read_unlocked(kv, ROOT_ROW, false)?;
         let old = root.at(2).get("statics");
         if root.at(0).as_f64() != Some(LAYOUT) || !valid(old)
             || old.get("imports").as_f64() != counters.get("imports").as_f64()

@@ -70,6 +70,22 @@ pub async fn login(State(s): State<AppState>, ConnectInfo(addr): ConnectInfo<Soc
     with_headers(r, &hdrs)
 }
 
+async fn register_screen(s: &AppState, id: &str, page: &str) -> bool {
+    if s.session_lock.begin_loading(id, page) {
+        // A peer may already be past its final readiness check. Let that
+        // commit (including revocation) finish before registering this view.
+        // Never hold storage_queue while waiting for other writers.
+        drop(s.storage_queue.lock().await);
+    }
+    if s.when_session_writes_idle(|| s.session_lock.register(id, false)).await {
+        true
+    } else {
+        s.session_lock.register(id, true);
+        s.session_lock.finish_loading(id, page);
+        false
+    }
+}
+
 pub async fn shell_login(State(s): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, req: Request) -> Resp {
     // express.json runs before the route limiter: a parse error is not a hit.
     let (parts, b) = req.into_parts();
@@ -95,10 +111,8 @@ pub async fn shell_login(State(s): State<AppState>, ConnectInfo(addr): ConnectIn
         // Combine native shell auth + session lock registration + boot flags
         // into a single boot round trip.
         let mut stale = false;
-        let lock = s.session_lock.clone();
-        let id2 = id.clone();
-        if !s.when_session_writes_idle(move || lock.register(&id2, false)).await {
-            s.session_lock.register(&id, true);
+        let page = header_str(&parts.headers, "x-risu-boot-id").unwrap_or("");
+        if !register_screen(&s, &id, page).await {
             stale = true;
             log::warn!("[Session] Shell login registration timed out waiting for idle writes (marked stale)");
         } else {
@@ -183,10 +197,8 @@ pub async fn session(State(s): State<AppState>, req: Request) -> Resp {
     }
     let mut stale = false;
     if let Some(id) = header_str(req.headers(), "x-session-id").map(str::to_string) {
-        let lock = s.session_lock.clone();
-        let id2 = id.clone();
-        if !s.when_session_writes_idle(move || lock.register(&id2, false)).await {
-            s.session_lock.register(&id, true);
+        let page = header_str(req.headers(), "x-risu-boot-id").unwrap_or("");
+        if !register_screen(&s, &id, page).await {
             stale = true;
             log::warn!("[Session] Session boot registration timed out waiting for idle writes (marked stale)");
         } else {

@@ -421,11 +421,26 @@ impl InlayStore {
 
     /// `(file name, bytes)` of every raw-name file (sync `listInlays`).
     pub fn list_raw(&self) -> io::Result<Vec<(String, u64)>> {
-        match self.dir_files() {
-            Ok(v) => Ok(v.into_iter().filter(|(n, _)| Self::is_raw_name(n)).map(|(n, m)| (n, m.len())).collect()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
+        // Do not cache a partial directory walk as a completed sync. Also
+        // avoid keeping a second full vector of Metadata on large phones.
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut rows = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if !Self::is_raw_name(&name) { continue; }
+            let md = match entry.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if md.is_file() { rows.push((name, md.len())); }
         }
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
     }
 
     /// Cheap summary `(count, total_bytes, max_mtime_ms)` of raw-name inlay files
@@ -469,6 +484,19 @@ impl InlayStore {
         }
     }
 
+    /// Byte length of an existing raw inlay regular file without reading it.
+    pub fn raw_file_size(&self, name: &str) -> io::Result<Option<u64>> {
+        if !Self::is_raw_name(name) {
+            return Ok(None);
+        }
+        match std::fs::symlink_metadata(self.dir.join(name)) {
+            Ok(md) if md.is_file() => Ok(Some(md.len())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Store a raw file unless a non-empty file with that name already exists
     /// (written under a unique temp name listings skip, then atomically linked
     /// or renamed). An existing 0-byte regular file is repaired when `bytes` is
@@ -482,78 +510,25 @@ impl InlayStore {
     }
 
     fn write_raw_if_missing_unchecked_dir(&self, name: &str, bytes: &[u8]) -> io::Result<bool> {
-        use std::sync::Mutex;
-        static RAW_WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-        enum TargetState {
-            Missing,
-            EmptyFile,
-            KeepExisting,
-        }
-        let inspect = |path: &Path| -> io::Result<TargetState> {
-            match std::fs::symlink_metadata(path) {
-                Ok(md) => {
-                    if md.is_file() && md.len() == 0 {
-                        Ok(TargetState::EmptyFile)
-                    } else {
-                        Ok(TargetState::KeepExisting)
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TargetState::Missing),
-                Err(e) => Err(e),
-            }
-        };
-
         let target = self.dir.join(name);
-        match inspect(&target)? {
-            TargetState::KeepExisting => return Ok(false),
-            TargetState::EmptyFile if bytes.is_empty() => return Ok(false),
-            TargetState::Missing | TargetState::EmptyFile => {}
+        match inspect_raw_target(&target)? {
+            RawTargetState::KeepExisting => return Ok(false),
+            RawTargetState::EmptyFile if bytes.is_empty() => return Ok(false),
+            RawTargetState::Missing | RawTargetState::EmptyFile => {}
         }
 
         let partial = self.dir.join(format!(".partial-{}", uuid::Uuid::new_v4()));
         let mut moved = false;
         let r = (|| -> io::Result<bool> {
             std::fs::write(&partial, bytes)?;
-            let _guard = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            match inspect(&target)? {
-                TargetState::KeepExisting => Ok(false),
-                TargetState::EmptyFile if bytes.is_empty() => Ok(false),
-                TargetState::Missing => match std::fs::hard_link(&partial, &target) {
-                    Ok(()) => {
-                        bump_inlay_gen();
-                        Ok(true)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match inspect(&target)? {
-                        TargetState::EmptyFile if !bytes.is_empty() => {
-                            std::fs::rename(&partial, &target)?;
-                            moved = true;
-                            bump_inlay_gen();
-                            Ok(true)
-                        }
-                        _ => Ok(false),
-                    },
-                    Err(_) => match inspect(&target)? {
-                        TargetState::Missing => {
-                            std::fs::rename(&partial, &target)?;
-                            moved = true;
-                            bump_inlay_gen();
-                            Ok(true)
-                        }
-                        TargetState::EmptyFile if !bytes.is_empty() => {
-                            std::fs::rename(&partial, &target)?;
-                            moved = true;
-                            bump_inlay_gen();
-                            Ok(true)
-                        }
-                        _ => Ok(false),
-                    },
-                },
-                TargetState::EmptyFile => {
-                    std::fs::rename(&partial, &target)?;
-                    moved = true;
-                    bump_inlay_gen();
+            match commit_raw_path_locked(&target, &partial, bytes.len() as u64)? {
+                RawCommitAttempt::Committed { src_moved } => {
+                    moved = src_moved;
                     Ok(true)
+                }
+                RawCommitAttempt::AlreadyPresent => Ok(false),
+                RawCommitAttempt::CrossDevice => {
+                    Err(io::Error::new(io::ErrorKind::CrossesDevices, "inlay partial cross-device"))
                 }
             }
         })();
@@ -561,6 +536,77 @@ impl InlayStore {
             let _ = std::fs::remove_file(&partial);
         }
         r
+    }
+
+    /// Commit an already-staged file on disk into `save/inlays/<name>` using the
+    /// exact same no-clobber / empty-repair rules as [`write_raw_if_missing`],
+    /// without loading the file into memory. On `Ok(true)`, the file is published
+    /// atomically and `staged_path` is consumed/removed. On `Ok(false)` (a
+    /// non-empty target already exists, or invalid name), target is untouched.
+    pub fn commit_staged_raw_if_missing(&self, name: &str, staged_path: &Path) -> io::Result<bool> {
+        if !Self::is_raw_name(name) {
+            return Ok(false);
+        }
+        let md = std::fs::metadata(staged_path)?;
+        if !md.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "staged inlay is not a regular file"));
+        }
+        let staged_len = md.len();
+        self.ensure_dir()?;
+        let target = self.dir.join(name);
+        match inspect_raw_target(&target)? {
+            RawTargetState::KeepExisting => return Ok(false),
+            RawTargetState::EmptyFile if staged_len == 0 => return Ok(false),
+            RawTargetState::Missing | RawTargetState::EmptyFile => {}
+        }
+        match commit_raw_path_locked(&target, staged_path, staged_len)? {
+            RawCommitAttempt::Committed { src_moved } => {
+                if !src_moved {
+                    let _ = std::fs::remove_file(staged_path);
+                }
+                Ok(true)
+            }
+            RawCommitAttempt::AlreadyPresent => Ok(false),
+            RawCommitAttempt::CrossDevice => {
+                // Stream-copy into the inlay directory outside RAW_WRITE_LOCK, then
+                // publish atomically under RAW_WRITE_LOCK.
+                let partial = self.dir.join(format!(".partial-{}", uuid::Uuid::new_v4()));
+                let copy_res = (|| -> io::Result<u64> {
+                    let mut src = std::fs::File::open(staged_path)?;
+                    let mut dst = std::fs::File::create(&partial)?;
+                    let copied = io::copy(&mut src, &mut dst)?;
+                    dst.sync_all()?;
+                    Ok(copied)
+                })();
+                let copied = match copy_res {
+                    Ok(n) if n == staged_len => n,
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&partial);
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "staged inlay size changed during copy"));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&partial);
+                        return Err(e);
+                    }
+                };
+                let mut moved = false;
+                let res = match commit_raw_path_locked(&target, &partial, copied)? {
+                    RawCommitAttempt::Committed { src_moved } => {
+                        moved = src_moved;
+                        let _ = std::fs::remove_file(staged_path);
+                        Ok(true)
+                    }
+                    RawCommitAttempt::AlreadyPresent => Ok(false),
+                    RawCommitAttempt::CrossDevice => {
+                        Err(io::Error::new(io::ErrorKind::CrossesDevices, "inlay partial cross-device"))
+                    }
+                };
+                if !moved {
+                    let _ = std::fs::remove_file(&partial);
+                }
+                res
+            }
+        }
     }
 
     /// Batch version of [`write_raw_if_missing`] that ensures the directory once.
@@ -672,6 +718,77 @@ impl InlayStore {
         }
         std::fs::write(&marker, crate::kv::httpdate_iso(std::time::SystemTime::now()))?;
         Ok(moved)
+    }
+}
+
+// ── raw no-clobber commit primitives ──
+
+static RAW_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+enum RawTargetState {
+    Missing,
+    EmptyFile,
+    KeepExisting,
+}
+
+fn inspect_raw_target(path: &Path) -> io::Result<RawTargetState> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.is_file() && md.len() == 0 {
+                Ok(RawTargetState::EmptyFile)
+            } else {
+                Ok(RawTargetState::KeepExisting)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RawTargetState::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_cross_device(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::CrossesDevices
+        || matches!(e.raw_os_error(), Some(17) if cfg!(windows))
+        || matches!(e.raw_os_error(), Some(18) if cfg!(unix))
+}
+
+enum RawCommitAttempt {
+    Committed { src_moved: bool },
+    AlreadyPresent,
+    CrossDevice,
+}
+
+fn commit_raw_path_locked(target: &Path, src: &Path, src_len: u64) -> io::Result<RawCommitAttempt> {
+    let _guard = RAW_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let rename_commit = || -> io::Result<RawCommitAttempt> {
+        match std::fs::rename(src, target) {
+            Ok(()) => {
+                bump_inlay_gen();
+                Ok(RawCommitAttempt::Committed { src_moved: true })
+            }
+            Err(e) if is_cross_device(&e) => Ok(RawCommitAttempt::CrossDevice),
+            Err(e) => Err(e),
+        }
+    };
+    match inspect_raw_target(target)? {
+        RawTargetState::KeepExisting => Ok(RawCommitAttempt::AlreadyPresent),
+        RawTargetState::EmptyFile if src_len == 0 => Ok(RawCommitAttempt::AlreadyPresent),
+        RawTargetState::Missing => match std::fs::hard_link(src, target) {
+            Ok(()) => {
+                bump_inlay_gen();
+                Ok(RawCommitAttempt::Committed { src_moved: false })
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match inspect_raw_target(target)? {
+                RawTargetState::EmptyFile if src_len > 0 => rename_commit(),
+                _ => Ok(RawCommitAttempt::AlreadyPresent),
+            },
+            Err(e) if is_cross_device(&e) => Ok(RawCommitAttempt::CrossDevice),
+            Err(_) => match inspect_raw_target(target)? {
+                RawTargetState::Missing => rename_commit(),
+                RawTargetState::EmptyFile if src_len > 0 => rename_commit(),
+                _ => Ok(RawCommitAttempt::AlreadyPresent),
+            },
+        },
+        RawTargetState::EmptyFile => rename_commit(),
     }
 }
 
@@ -834,6 +951,67 @@ mod tests {
         assert_eq!(got2.len(), 4096);
         assert!(got2.iter().all(|&b| b == got2[0]));
 
+        assert!(std::fs::read_dir(st.dir()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".partial-")));
+        let _ = std::fs::remove_dir_all(&save);
+    }
+
+    #[test]
+    fn commit_staged_raw_if_missing_preserves_nonempty_repairs_empty_and_handles_races() {
+        let save = tmp("staged-commit");
+        let st = InlayStore::new(&save);
+        let stage_dir = save.join(".stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        // Publish missing file
+        let p1 = stage_dir.join("s1.part");
+        std::fs::write(&p1, b"large-inlay-bytes").unwrap();
+        let gen0 = InlayStore::generation();
+        assert!(st.commit_staged_raw_if_missing("big.webp", &p1).unwrap());
+        assert!(InlayStore::generation() > gen0);
+        assert!(!p1.exists());
+        assert_eq!(st.read_raw("big.webp").unwrap().as_deref(), Some(&b"large-inlay-bytes"[..]));
+        assert_eq!(st.raw_file_size("big.webp").unwrap(), Some(17));
+
+        // Non-empty target must never be overwritten
+        let p2 = stage_dir.join("s2.part");
+        std::fs::write(&p2, b"clobber-attempt").unwrap();
+        assert!(!st.commit_staged_raw_if_missing("big.webp", &p2).unwrap());
+        assert_eq!(st.read_raw("big.webp").unwrap().as_deref(), Some(&b"large-inlay-bytes"[..]));
+        let _ = std::fs::remove_file(&p2);
+
+        // 0-byte target is repaired
+        std::fs::write(st.dir().join("empty.webp"), b"").unwrap();
+        let p3 = stage_dir.join("s3.part");
+        std::fs::write(&p3, b"repaired-body").unwrap();
+        assert!(st.commit_staged_raw_if_missing("empty.webp", &p3).unwrap());
+        assert!(!p3.exists());
+        assert_eq!(st.read_raw("empty.webp").unwrap().as_deref(), Some(&b"repaired-body"[..]));
+
+        // Invalid name refused without touching anything
+        let p4 = stage_dir.join("s4.part");
+        std::fs::write(&p4, b"evil").unwrap();
+        assert!(!st.commit_staged_raw_if_missing("../escape.webp", &p4).unwrap());
+        assert!(!st.commit_staged_raw_if_missing(".hidden.webp", &p4).unwrap());
+        let _ = std::fs::remove_file(&p4);
+
+        // Concurrent staged commit race: exactly one winner
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6usize {
+            let st_c = st.clone();
+            let b_c = barrier.clone();
+            let p = stage_dir.join(format!("race-{i}.part"));
+            std::fs::write(&p, vec![b'0' + i as u8; 8192]).unwrap();
+            handles.push(std::thread::spawn(move || {
+                b_c.wait();
+                st_c.commit_staged_raw_if_missing("raced.webp", &p).unwrap()
+            }));
+        }
+        let winners: usize = handles.into_iter().map(|h| h.join().unwrap()).filter(|&ok| ok).count();
+        assert_eq!(winners, 1);
+        let got = st.read_raw("raced.webp").unwrap().unwrap();
+        assert_eq!(got.len(), 8192);
+        assert!(got.iter().all(|&b| b == got[0]));
         assert!(std::fs::read_dir(st.dir()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".partial-")));
         let _ = std::fs::remove_dir_all(&save);
     }

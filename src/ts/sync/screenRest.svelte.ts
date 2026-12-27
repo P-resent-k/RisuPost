@@ -29,7 +29,7 @@ function readOnlySnapshot() {
 
 type Ticket = NonNullable<SyncStatus['activeDevice']>
 type Destination = { deviceId: string, chaId: string, chatId: string }
-type SwitchIssue = 'handoffOffline' | 'handoffWaiting' | 'handoffNewer' | 'handoffError' | 'handoffQuestion'
+type SwitchIssue = 'handoffOffline' | 'handoffWaiting' | 'handoffNewer' | 'handoffError' | 'handoffQuestion' | 'peerPaused'
 export const screenRest = $state({
     resting: typeof window !== 'undefined' && isScreenResting(),
     readOnly: readOnlySnapshot(),
@@ -197,7 +197,7 @@ async function openHere(status: SyncStatus | null, signal: AbortSignal) {
 
 async function keepLoadedHome(status: SyncStatus, ticket: Ticket, target: Destination, signal: AbortSignal) {
     if (!dataEpoch.isLoaded(status.dataEpoch) || status.incomingDraft) return false
-    const [{ syncApi, deviceSyncState }, { openDestination }, { currentScreen }, { hasUnsavedChanges }] = await Promise.all([
+    const [{ syncApiWithDeadline, deviceSyncState }, { openDestination }, { currentScreen }, { hasUnsavedChanges }] = await Promise.all([
         import('./deviceSyncStatus.svelte'), import('./continueElsewhere.svelte'), import('./screenPresence.svelte'), import('../globalApi.svelte'),
     ])
     const stillReady = () => {
@@ -207,9 +207,9 @@ async function keepLoadedHome(status: SyncStatus, ticket: Ticket, target: Destin
             && switchResult(latest, ticket, screenId) === 'ready'
     }
     if (!stillReady()) return false
-    const result = await syncApi('/api/sync/continue', {
+    const result = await syncApiWithDeadline('/api/sync/continue', 8_000, {
         screen: screenId, counter: ticket.counter, dataEpoch: status.dataEpoch,
-    }, 'POST', signal).catch(() => null)
+    }, signal).catch(() => null)
     return result?.ok && result.data.ok === true ? openDestination(target, stillReady) : false
 }
 
@@ -218,26 +218,50 @@ async function keepLoadedHome(status: SyncStatus, ticket: Ticket, target: Destin
  * time, controls the fallback. An unrelated, noisy peer cannot extend it. */
 export function handoffWait(start: number) {
     let deadline = start + 12_000
-    let lastWork = ''
-    let lastTransfer = ''
-    let busy = false
+    let lastApplied = -1
+    let startedTransfer = false
+    let extendedForRetry = false
+    let awaitingReceipt = false
+    // The same phase may return after every connection attempt. Only a new
+    // high-water mark or an actual write counts as transfer progress.
+    const progress = new Map<string, { done: number, bytes: number }>()
     return (status: SyncStatus, source: string | undefined, now: number) => {
         const peers = status.peers.filter(p => !source || p.id === source)
-        const p = status.progress
-        const batch = status.latestTransfer
-        const related = (id?: string) => !source || id === source
-        const transfer = batch && related(batch.peerId) ? [batch.id, batch.state, batch.at].join('/') : ''
-        const retry = peers.find(p => p.reconnecting)
-        const active = Boolean(p && related(p.peerId) || retry || status.transferActive && (!batch || related(batch.peerId)))
-        const work = active ? [p?.phase, p?.done, p?.total, p?.batch?.done, retry?.retryAttempt, transfer].join('/') : ''
-        if (active && lastWork !== work) deadline = now + (retry ? 30_000 : 120_000)
-        else if (!active && (busy || transfer && lastTransfer && transfer !== lastTransfer)) deadline = now + 12_000
-        // Phase gaps and status reads without an advertised total are normal.
-        // A read that never advances must still time out.
-        if (status.syncing && !p && !busy && now - start < 12_000) deadline = Math.max(deadline, start + 24_000)
-        lastWork = work
-        lastTransfer = transfer
-        busy = active
+        const p = !source || status.progress?.peerId === source ? status.progress : null
+        const batch = !source || status.latestTransfer?.peerId === source ? status.latestTransfer : null
+        const retry = peers.some(p => p.reconnecting)
+        const active = !!p || status.transferActive && (!!batch || !status.latestTransfer)
+        let advanced = false
+        if (p) {
+            const key = p.phase + '/' + (p.direction ?? '')
+            const previous = progress.get(key)
+            const bytes = p.batch?.done ?? 0
+            if (!previous || p.done > previous.done || (p.done === previous.done && bytes > previous.bytes)) {
+                progress.set(key, { done: p.done, bytes })
+                advanced = true
+            }
+        }
+        if (batch && (batch.state === 'applied' || (batch.written ?? 0) > 0) && batch.id > lastApplied) {
+            // The first snapshot may contain a batch from an earlier switch.
+            if (startedTransfer || lastApplied >= 0) advanced = true
+            lastApplied = batch.id
+        }
+        if (active && (!startedTransfer || advanced)) {
+            startedTransfer = true
+            extendedForRetry = false
+            awaitingReceipt = true
+            deadline = now + 120_000
+        } else if (!active && retry && !extendedForRetry) {
+            extendedForRetry = true
+            awaitingReceipt = false
+            deadline = now + 30_000
+        } else if (!active && !retry && (awaitingReceipt || advanced)) {
+            awaitingReceipt = false
+            deadline = now + 12_000
+        }
+        if (status.syncing && !status.progress && !startedTransfer && now - start < 12_000) {
+            deadline = Math.max(deadline, start + 24_000)
+        }
         return now >= deadline
     }
 }
@@ -276,7 +300,7 @@ export async function activateDevice(target?: Destination, localOnly = false) {
     let opening = false
     let liveHome = false
     try {
-        const { syncApi, refreshDeviceSync, deviceSyncState, waitForSyncStatusUpdate } = await import('./deviceSyncStatus.svelte')
+        const { syncApiWithDeadline, refreshDeviceSync, deviceSyncState, waitForSyncStatusUpdate } = await import('./deviceSyncStatus.svelte')
         if (target && !localOnly && !screenRest.resting && !releasing && !screenRest.ticket
             && dataEpoch.isLoaded(deviceSyncState.status?.dataEpoch) && currentRole(deviceSyncState.status) !== 'inactive') {
             const { currentScreen, checkpointScreen } = await import('./screenPresence.svelte')
@@ -286,14 +310,14 @@ export async function activateDevice(target?: Destination, localOnly = false) {
         if (ctrl.signal.aborted) return
         let ticket = screenRest.ticket
         if (!ticket || target || localOnly) {
-            const result = await syncApi('/api/sync/pause', {
+            const result = await syncApiWithDeadline('/api/sync/pause', 12_000, {
                 paused: false, activate: screenId, awaitSync: !localOnly, from: screenRest.target?.deviceId,
                 serial: lastActivation = Math.max(lastActivation + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000)),
                 localOpen: localOnly,
                 // Changing tabs on the very same server must not implicitly
                 // restart an intentionally paused second database.
                 keepPaused: !screenRest.target,
-            }, 'POST', ctrl.signal)
+            }, ctrl.signal)
             if (ctrl.signal.aborted) return
             if (!result.ok) throw Error('Activation failed')
             ticket = result.data.activeDevice
@@ -343,7 +367,8 @@ export async function activateDevice(target?: Destination, localOnly = false) {
             }
             if (timedOut(status, ticket.from, performance.now())) {
                 const peer = status.peers.find(p => p.id === ticket.from)
-                screenRest.issue = peer?.state === 'offline' || peer?.state === 'paused' ? 'handoffOffline' : 'handoffWaiting'
+                screenRest.issue = peer?.state === 'paused' || status.inbound?.some(p => p.id === ticket.from && p.paused)
+                    ? 'peerPaused' : peer?.state === 'offline' ? 'handoffOffline' : 'handoffWaiting'
                 // A retry should also reprobe a previously unreachable peer.
                 screenRest.ticket = null
                 screenRest.target = null

@@ -32,7 +32,10 @@
         const failed = status.peers.some((p) => p.state === 'error');
         return { tone: 'error', label: failed ? text.syncError : language.deviceSync.homeAttention };
       }
-      if (state === 'offline') return { tone: 'offline', label: text.syncOffline };
+      if (state === 'offline') return { tone: 'offline', label: deviceSyncState.unreachable ? language.deviceSync.activity.stale : text.syncOffline };
+      if (state === 'peerPaused') return { tone: 'offline', label: language.deviceSync.peerPaused };
+      if (state === 'linked') return { tone: 'ok', label: language.deviceSync.stateLinked };
+      if (state === 'listening') return { tone: 'offline', label: language.deviceSync.stateListening };
       if (state === 'standby') {
         // Automatic sync waits for both devices to be on home or sync.
         const reason = standbyReason(status);
@@ -59,7 +62,7 @@
     <span class="flex-1 min-w-0">
       {#if phoneWindow && summary.tone === 'none'}
         <span class="block text-sm font-semibold truncate">{language.newUi.phoneServer}</span>
-        <span class="block text-xs text-textcolor2 truncate">{deviceSyncState.unreachable ? text.syncOffline : location.host}</span>
+        <span class="block text-xs text-textcolor2 truncate">{deviceSyncState.unreachable ? language.deviceSync.activity.stale : location.host}</span>
       {:else if summary.tone === 'none'}
         <span class="block text-sm font-semibold text-textcolor truncate">{text.syncNone}</span>
         <span class="block text-xs text-textcolor2 truncate">{text.syncNoneDesc}</span>
