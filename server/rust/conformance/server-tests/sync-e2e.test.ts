@@ -401,12 +401,12 @@ it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))('transfers on
     }
 }, 120_000)
 
-type InterceptAction = (() => Promise<void>) | 'lose-response'
+type InterceptAction = (() => Promise<void>) | 'disconnect'
 type InterceptNext = (url: string, action: InterceptAction) => void
 
 // Delay one peer response during a competing edit, or lose it after the
 // server has already handled the request and may have committed the write.
-async function withSyncInterception(test: (home: Device, phone: Device, intercept: InterceptNext, policyChecks: () => number) => Promise<void>) {
+async function withSyncInterception(test: (home: Device, phone: Device, intercept: InterceptNext, policyChecks: () => number, reconnect: () => void) => Promise<void>) {
     const root = mkdtempSync(path.join(tmpdir(), 'risupost-policy-'))
     const discovery = await freePort()
     const home = new Device('home', mkdtempSync(path.join(root, 'home-')), await freePort(), discovery)
@@ -415,18 +415,29 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
     let pending: { url: string, action: InterceptAction } | undefined
     let policyChecks = 0
     let failed: unknown
+    let disconnected = false
     const proxy = createServer((req, res) => {
+        const unavailable = () => {
+            res.writeHead(502, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'Lost response' }))
+        }
+        // A watch can start a pass before the manual request. Keep the link
+        // down across both passes until the caller observes the interruption.
+        if (disconnected) {
+            req.resume()
+            return unavailable()
+        }
         if (req.url === '/api/sync/version?automatic=1') policyChecks++
         const target = request({ hostname: '127.0.0.1', port: home.port, path: req.url, method: req.method, headers: req.headers }, reply => {
             const forward = () => { res.writeHead(reply.statusCode!, reply.headers); reply.pipe(res) }
             if (pending && req.url === pending.url) {
                 const { action } = pending
                 pending = undefined
-                if (action === 'lose-response') {
+                if (action === 'disconnect') {
+                    if (reply.statusCode !== 200) failed = new Error(`${req.url} returned ${reply.statusCode} before disconnect`)
+                    disconnected = true
                     reply.resume()
-                    res.writeHead(502, { 'content-type': 'application/json' })
-                    res.end(JSON.stringify({ error: 'Lost response' }))
-                    return
+                    return unavailable()
                 }
                 void action().catch(e => { failed = e }).then(forward)
             } else forward()
@@ -445,7 +456,10 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
         expect(pair.status).toBe(200)
         await phone.run()
         expect(policyChecks).toBe(0)
-        await test(home, phone, (url, action) => { pending = { url, action } }, () => policyChecks)
+        await test(home, phone, (url, action) => { pending = { url, action } }, () => policyChecks, () => {
+            expect(disconnected, `Expected to intercept ${pending?.url}`).toBe(true)
+            disconnected = false
+        })
         if (failed) throw failed
         expect(pending).toBeUndefined()
     } finally {
@@ -459,7 +473,7 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
 describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2'))('edits during automatic sync', () => {
     it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
         'converges without duplicate messages or conflict copies after losing fetch, apply or base replies', () =>
-            withSyncInterception(async (home, phone, intercept) => {
+            withSyncInterception(async (home, phone, intercept, _policyChecks, reconnect) => {
                 const expected = (await home.readChat('alice', 'a1')).message.slice()
                 for (const [sender, route] of [[phone, 'apply'], [home, 'entities'], [phone, 'base/confirm']] as const) {
                     const room = await sender.readChat('alice', 'a1')
@@ -467,10 +481,11 @@ describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2'))('
                     expected.push(message)
                     room.message.push(message)
                     await sender.writeChat('alice', 'a1', room)
-                    intercept('/api/sync/' + route, 'lose-response')
+                    intercept('/api/sync/' + route, 'disconnect')
                     const interrupted = await phone.json('/api/sync/run', {})
-                    expect(interrupted.body.ok).toBe(false)
+                    expect(interrupted.body.ok, route).toBe(false)
                     expect(Object.values(interrupted.body.failures)).toHaveLength(1)
+                    reconnect()
                     expect(await phone.run()).toMatchObject({ conflictCount: 0, uncertain: 0 })
                     expectUnchangedPass(await phone.run())
                     for (const device of [home, phone]) {
