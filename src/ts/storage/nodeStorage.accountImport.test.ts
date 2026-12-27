@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { get } from 'svelte/store'
+import { shellLoginWait } from './shellLoginWait'
 
 vi.mock('../alert', () => ({
     alertInput: vi.fn(),
@@ -184,6 +186,50 @@ describe('NodeStorage authentication with no answer', () => {
         expect(requests.calls('/api/session')).toHaveLength(1)
         expect(requests.calls('/api/token/refresh')).toHaveLength(0)
     })
+
+    test('a limited native boot waits once, shares the retry and never prompts for a password', async () => {
+        vi.stubGlobal('__RISUPOST_SHELL__', { token: 'startup' })
+        vi.stubGlobal('navigator', { language: 'ko-KR' })
+        const login = '/api/shell-login'
+        let attempts = 0
+        const requests = stubAuthFetch({
+            [login]: () => ++attempts === 1
+                ? new Response('', { status: 429, headers: { 'Retry-After': '3' } })
+                : Response.json({ token: 'retry', sessionRegistered: true }),
+        })
+        const storage = freshStorage()
+        const result = Promise.all([storage.createAuth(), storage.createAuth(), storage.getRisuAccountImportStatus()])
+        await vi.advanceTimersByTimeAsync(0)
+        expect(get(shellLoginWait)).toContain('3초')
+        await vi.advanceTimersByTimeAsync(2999)
+        expect(get(shellLoginWait)).toContain('1초')
+        expect(requests.calls(login)).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(await result).toEqual(['retry', 'retry', expect.objectContaining({ state: 'idle' })])
+        expect(requests.calls(login)).toHaveLength(2)
+        expect(requests.calls('/api/test_auth')).toHaveLength(0)
+        expect(get(shellLoginWait)).toBe('')
+        expect(vi.getTimerCount()).toBe(0)
+    })
+
+    test.each([['0', 1000], ['3', 3000], [null, 30000], ['31', 0], ['bogus', 0]] as const)(
+        'persistent native rate limit is bounded and never switches to password setup (%s)', async (value, wait) => {
+            vi.stubGlobal('__RISUPOST_SHELL__', { token: 'startup' })
+            vi.stubGlobal('navigator', { language: 'en' })
+            const login = '/api/shell-login'
+            const requests = stubAuthFetch({
+                [login]: () => new Response('', { status: 429, headers: value === null ? {} : { 'Retry-After': value } }),
+            })
+            const storage = freshStorage()
+            const result = expect(storage.createAuth()).rejects.toThrow('Too many sign-in requests')
+            await vi.advanceTimersByTimeAsync(wait)
+            await result
+            expect(requests.calls(login)).toHaveLength(wait ? 2 : 1)
+            expect(requests.calls('/api/test_auth')).toHaveLength(0)
+            expect(get(shellLoginWait)).toBe('')
+            expect(vi.getTimerCount()).toBe(0)
+        },
+    )
 
     test.each([true, false])('shell re-authentication cannot refresh a writer boot time (stale=%s)', async stale => {
         vi.stubGlobal('__RISUPOST_SHELL__', { token: 'startup' })

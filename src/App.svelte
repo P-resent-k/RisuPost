@@ -1,5 +1,6 @@
 <script lang="ts">
     import { webBootProblem } from "src/ts/web/offline"
+    import { shellLoginWait } from './ts/storage/shellLoginWait'
     import { standaloneWeb } from "src/ts/web/standalone"
 
     import { postPanel, closePostPanel } from './ts/postTools/panel'
@@ -291,7 +292,7 @@
                 <span>Loading...</span>
             </div>
 
-            <span class="text-sm mt-2 text-textcolor2">{LoadingStatusState.text}</span>
+            <span class="text-sm mt-2 text-center text-textcolor2" role="status">{$shellLoginWait || LoadingStatusState.text}</span>
         </div>
     {:else if uiMode.current === 'new'}
         <!-- New RisuPost UI: independent shell, same stores and data (src/lib/NewUI) -->

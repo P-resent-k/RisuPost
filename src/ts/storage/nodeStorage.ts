@@ -8,6 +8,7 @@
 import { dataEpoch } from '../sync/dataEpoch'
 import { webHostInfo, webSession } from '../web/personal.svelte'
 import { readBootView, saveBootView } from './bootView'
+import { waitForShellLogin } from './shellLoginWait'
 import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
@@ -773,17 +774,28 @@ export class NodeStorage{
 
     // The native app shell injects a per-launch token into its own window; it
     // stands in for the server password there. Plain browsers never have it.
-    private async loginWithShellToken(): Promise<boolean> {
+    private async loginWithShellToken(retried = false): Promise<boolean> {
         const token = (globalThis as { __RISUPOST_SHELL__?: { token?: unknown } }).__RISUPOST_SHELL__?.token
         if (typeof token !== 'string' || token === '') return false
         // Token renewal does not reload this tab's DB. Never update the
         // writer-lock boot time after another device has taken over.
         const boot = !NodeStorage.sessionInitialized
-        const data = await authRequest('/api/shell-login', {
+        const result = await authRequest('/api/shell-login', {
             method: 'POST',
             body: JSON.stringify(boot ? { token, sessionId: NodeStorage.sessionId } : { token }),
             headers: { 'content-type': 'application/json', ...(boot ? { 'x-risu-boot-id': NodeStorage.bootPageId } : {}) },
-        }, async (res) => res.ok ? await res.json() : null)
+        }, async (res) => {
+            if (res.status === 429) {
+                void res.body?.cancel().catch(() => {})
+                return { limited: res.headers }
+            }
+            return { data: res.ok ? await res.json() : null }
+        })
+        if (result.limited) {
+            await waitForShellLogin(result.limited, retried)
+            return this.loginWithShellToken(true)
+        }
+        const data = result.data
         if (!data?.token) return false
         this.cachedJwt = { token: data.token, expiresAt: Date.now() + 5 * 60 * 1000 }
         this.authChecked = true
