@@ -4,6 +4,7 @@
     import { onDestroy, onMount } from 'svelte'
     import { GlobeIcon, HomeIcon, PanelLeftIcon, SearchIcon, SettingsIcon, UsersIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
+    import { uiLayoutWidth } from 'src/ts/gui/uiScale.svelte'
     import { DBState, selectedCharID, settingsOpen, openCharacterManager, SettingsMenuIndex } from 'src/ts/stores.svelte'
     import { toast } from 'svelte-sonner'
     import { deselectCharacter } from 'src/ts/characters'
@@ -35,7 +36,8 @@
     const globalSearchModules = import.meta.glob('../Search/GlobalSearch.svelte')
     const loadGlobalSearch = globalSearchModules['../Search/GlobalSearch.svelte'] as (() => Promise<{ default: any }>) | undefined
 
-    let width = $state(typeof window !== 'undefined' ? window.innerWidth : 1280)
+    let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280)
+    const width = $derived(uiLayoutWidth(viewportWidth))
     const layout = $derived<'wide' | 'narrow' | 'phone'>(width < 720 ? 'phone' : width < 1024 ? 'narrow' : 'wide')
     const dockInspector = $derived(width >= 1280)
 
@@ -149,7 +151,7 @@
     }
 </script>
 
-<svelte:window bind:innerWidth={width} onkeydowncapture={onKeydown} />
+<svelte:window bind:innerWidth={viewportWidth} onkeydowncapture={onKeydown} />
 
 <div class="nu-root" data-layout={layout}>
     <div class="nu-shell">

@@ -1,7 +1,7 @@
 // "Rest this screen": when another screen uses the same server (a phone
 // connected to this PC, say), this one stops saving, hands back the write
-// lock and never reloads or takes the lock back on its own. It shows
-// DeviceSyncPrompts' "resting" screen until the user picks "use again".
+// lock and never reloads or takes the lock back on its own. Automatic
+// handoffs leave the conversation visible as a read-only snapshot.
 // Kept for this tab (sessionStorage), so a reload stays resting; a newly
 // opened tab is in use as usual.
 //
@@ -9,10 +9,12 @@
 
 import { writable } from 'svelte/store'
 import { deviceRole } from './connectionMode'
+import { dataEpoch } from './dataEpoch'
 import type { SyncStatus } from './deviceSyncStatus.svelte'
 import type { DraftOffer } from './handoffDraft'
 
 const KEY = 'risu-screen-resting'
+const READ_ONLY = 'risu-screen-read-only'
 export const SCREEN_REST_EVENT = 'risu-screen-rest'
 export const editingTurns = writable(0)
 export const pendingAttachments = writable(0)
@@ -21,11 +23,17 @@ export function isScreenResting(): boolean {
     try { return sessionStorage.getItem(KEY) === '1' } catch { return false }
 }
 
+function readOnlySnapshot() {
+    try { return isScreenResting() && sessionStorage.getItem(READ_ONLY) === '1' } catch { return false }
+}
+
 type Ticket = NonNullable<SyncStatus['activeDevice']>
 type Destination = { deviceId: string, chaId: string, chatId: string }
 type SwitchIssue = 'handoffOffline' | 'handoffWaiting' | 'handoffNewer' | 'handoffError' | 'handoffQuestion'
 export const screenRest = $state({
     resting: typeof window !== 'undefined' && isScreenResting(),
+    readOnly: readOnlySnapshot(),
+    optionsOpen: false,
     // Browsing an inactive copy never hands it a writer lock.
     browsing: false,
     draft: '' as '' | 'sending' | 'offered' | 'failed',
@@ -35,6 +43,11 @@ export const screenRest = $state({
 
 let releasing: Promise<boolean> | undefined
 let activationAbort: AbortController | null = null
+let switchBarrier: Promise<void> | null = null
+
+// A database arrival during a switch belongs to the ticket. On cancellation
+// the save loop rechecks the arrival so the change cannot disappear.
+export function pendingScreenSwitch() { return switchBarrier }
 
 export function cancelActivation() {
     if (!screenRest.switching) return
@@ -47,16 +60,30 @@ export function cancelActivation() {
     screenRest.issue = null
 }
 
-async function release(offer?: () => DraftOffer | undefined) {
-    const [{ checkpointScreen }, { forageStorage }, { NodeStorage }] = await Promise.all([
-        import('./screenPresence.svelte'), import('../globalApi.svelte'), import('../storage/nodeStorage'),
+async function release(offer?: () => DraftOffer | undefined, automatic?: SyncStatus) {
+    const [{ checkpointScreen }, { forageStorage }, { NodeStorage }, { deviceSyncState }] = await Promise.all([
+        import('./screenPresence.svelte'), import('../globalApi.svelte'), import('../storage/nodeStorage'), import('./deviceSyncStatus.svelte'),
     ])
     if (!await checkpointScreen()) return false
+    if (automatic) {
+        // A slow checkpoint may have outlived its activation. A newer
+        // selection of this tab must not put it straight back to sleep.
+        const latest = deviceSyncState.status
+        if (screenRest.switching || deviceSyncState.unreachable || currentRole(latest) !== 'inactive'
+            || latest?.activeDevice?.counter !== automatic.activeDevice?.counter
+            || latest?.activeDevice?.id !== automatic.activeDevice?.id) return false
+    }
     // Recheck the selected chat, recipient and exact text after the last write.
     const draft = offer?.()
     if (offer && !draft) return false
     screenRest.draft = draft ? 'sending' : ''
-    try { sessionStorage.setItem(KEY, '1') } catch { /* only until a reload */ }
+    screenRest.readOnly = !!automatic
+    screenRest.optionsOpen = false
+    try {
+        sessionStorage.setItem(KEY, '1')
+        if (automatic) sessionStorage.setItem(READ_ONLY, '1')
+        else sessionStorage.removeItem(READ_ONLY)
+    } catch { /* only until a reload */ }
     screenRest.resting = true
     // Announce readiness after the optional offer has reached this server.
     if (!draft) window.dispatchEvent(new Event(SCREEN_REST_EVENT))
@@ -84,10 +111,10 @@ async function release(offer?: () => DraftOffer | undefined) {
     return true
 }
 
-export async function restThisScreen(quiet = false, offer?: () => DraftOffer | undefined) {
+export async function restThisScreen(quiet = false, offer?: () => DraftOffer | undefined, automatic?: SyncStatus) {
     if (screenRest.resting) return true
     if (offer && releasing) return false
-    releasing ??= release(offer).catch(() => false).finally(() => { releasing = undefined })
+    releasing ??= release(offer, automatic).catch(() => false).finally(() => { releasing = undefined })
     const ok = await releasing
     if (!ok && !quiet) {
         const [{ notifyWarning }, { language }] = await Promise.all([import('../alert'), import('../../lang')])
@@ -118,6 +145,8 @@ export function currentRole(status: SyncStatus | null, unreachable = false) {
 export function browseInactive() {
     if (!screenRest.resting || screenRest.switching) return
     screenRest.browsing = true
+    screenRest.readOnly = false
+    screenRest.optionsOpen = false
     screenRest.issue = null
     screenRest.ticket = null
     screenRest.target = null
@@ -127,7 +156,7 @@ export async function followActivation(status: SyncStatus) {
     if (!status.activeDevice || screenRest.switching || screenRest.resting) return
     if (currentRole(status) !== 'inactive') return
     // The next status wake retries after a generation, open editor or failed save.
-    await restThisScreen(true)
+    await restThisScreen(true, undefined, status)
 }
 
 export function switchResult(status: SyncStatus, ticket: Ticket, owner: string): SwitchIssue | 'ready' | 'pending' {
@@ -153,10 +182,29 @@ async function openHere(status: SyncStatus, useLocal = false) {
     else if (!useLocal && last?.chaId && last.chatId) rememberDestination({ chaId: last.chaId, chatId: last.chatId })
     try {
         sessionStorage.removeItem(KEY)
+        sessionStorage.removeItem(READ_ONLY)
         sessionStorage.setItem('risu-sync-reload', '1')
     } catch { /* unavailable */ }
     suppressUnloadPrompt()
     location.reload()
+}
+
+async function keepLoadedHome(status: SyncStatus, ticket: Ticket, target: Destination, signal: AbortSignal) {
+    if (!dataEpoch.isLoaded(status.dataEpoch) || status.incomingDraft) return false
+    const [{ syncApi, deviceSyncState }, { openDestination }, { currentScreen }, { hasUnsavedChanges }] = await Promise.all([
+        import('./deviceSyncStatus.svelte'), import('./continueElsewhere.svelte'), import('./screenPresence.svelte'), import('../globalApi.svelte'),
+    ])
+    const stillReady = () => {
+        const latest = deviceSyncState.status
+        return !signal.aborted && !screenRest.resting && !hasUnsavedChanges() && currentScreen() === 'home'
+            && !!latest && !latest.incomingDraft && !deviceSyncState.unreachable && dataEpoch.isLoaded(latest.dataEpoch)
+            && switchResult(latest, ticket, screenId) === 'ready'
+    }
+    if (!stillReady()) return false
+    const result = await syncApi('/api/sync/continue', {
+        screen: screenId, counter: ticket.counter, dataEpoch: status.dataEpoch,
+    }, 'POST', signal).catch(() => null)
+    return result?.ok && result.data.ok === true ? openDestination(target, stillReady) : false
 }
 
 /** Do not take the write lock or load a stale copy on an unanswered switch.
@@ -177,17 +225,26 @@ export async function activateDevice(target?: Destination, localOnly = false) {
         screenRest.browsing = false
     }
     screenRest.switching = true
+    screenRest.optionsOpen = false
     screenRest.canOpenLocal = false
     screenRest.issue = null
     screenRest.target = target ?? null
     const ctrl = activationAbort = new AbortController()
+    let finishSwitch: () => void
+    const barrier = switchBarrier = new Promise<void>(resolve => { finishSwitch = resolve })
     const localOfferTimer = setTimeout(() => {
         if (activationAbort === ctrl && screenRest.switching) screenRest.canOpenLocal = true
     }, 3_000)
     let opening = false
+    let liveHome = false
     try {
         const { syncApi, refreshDeviceSync, deviceSyncState, waitForSyncStatusUpdate } = await import('./deviceSyncStatus.svelte')
-        if (!await restThisScreen()) return
+        if (target && !localOnly && !screenRest.resting && !releasing && !screenRest.ticket
+            && dataEpoch.isLoaded(deviceSyncState.status?.dataEpoch) && currentRole(deviceSyncState.status) !== 'inactive') {
+            const { currentScreen, checkpointScreen } = await import('./screenPresence.svelte')
+            liveHome = currentScreen() === 'home' && await checkpointScreen() && currentScreen() === 'home'
+        }
+        if (ctrl.signal.aborted || (!liveHome && !await restThisScreen())) return
         if (ctrl.signal.aborted) return
         let ticket = screenRest.ticket
         if (!ticket || target || localOnly) {
@@ -219,6 +276,12 @@ export async function activateDevice(target?: Destination, localOnly = false) {
             if (!status || deviceSyncState.unreachable) throw Error('Device server unavailable')
             const outcome = switchResult(status, ticket, screenId)
             if (outcome === 'ready') {
+                if (liveHome && target && await keepLoadedHome(status, ticket, target, ctrl.signal)) {
+                    screenRest.ticket = null
+                    screenRest.target = null
+                    return
+                }
+                if (ctrl.signal.aborted || (liveHome && !await restThisScreen()) || ctrl.signal.aborted) return
                 await openHere(status, localOnly)
                 opening = true
                 return
@@ -250,6 +313,9 @@ export async function activateDevice(target?: Destination, localOnly = false) {
         }
     } finally {
         clearTimeout(localOfferTimer)
+        if (liveHome && screenRest.issue && activationAbort === ctrl) await restThisScreen(true)
+        if (switchBarrier === barrier) switchBarrier = null
+        finishSwitch!()
         if (activationAbort === ctrl) {
             activationAbort = null
             if (!opening) {

@@ -41,7 +41,7 @@ impl Screens {
             }
             let age = now - *at;
             match kind.as_str() {
-                "home" | "sync" | "other" => age <= 12_000.0,
+                "home" | "sync" | "other" | "source" => age <= 12_000.0,
                 "saving" => age <= 4_000.0,
                 _ => false,
             }
@@ -61,6 +61,27 @@ impl Screens {
         // A user-approved unattended server can relay after a restart.
         // Once a page has opened, a lost heartbeat never implies a save.
         if visible { ("ready", true) } else { ("none", self.clean_background || (self.relay && !self.screen_seen)) }
+    }
+
+    // A saved, open chat can supply a snapshot, never accept a write. A
+    // second screen that is still saving or editing vetoes even that.
+    fn source_only(&self) -> bool {
+        let mut source = false;
+        for (kind, _, _) in self.reports.values() {
+            match kind.as_str() {
+                "source" => source = true,
+                "home" | "sync" | "saved" => {}
+                _ => return false,
+            }
+        }
+        source
+    }
+
+    // A hidden or second tab must not acknowledge a different screen's view.
+    pub(super) fn sole_reader(&self) -> Option<&str> {
+        let mut readers = self.reports.iter().filter(|(_, (kind, _, _))| kind != "saved");
+        let (id, (kind, _, serial)) = readers.next()?;
+        (readers.next().is_none() && *serial > 0.0 && matches!(kind.as_str(), "home" | "sync")).then_some(id.as_str())
     }
 }
 
@@ -91,6 +112,13 @@ impl Sync {
 
     pub(super) fn can_exchange(&self) -> bool {
         self.availability().1
+    }
+
+    pub(super) fn source_only(&self) -> bool {
+        let ttl = env_num(&self.state, "POCKETRISU_SYNC_PRESENCE_TTL_MS").filter(|n| *n > 0.0).unwrap_or(DEFAULT_PRESENCE_TTL_MS);
+        let mut vol = self.vol.lock_or_recover();
+        vol.presence.state(now_ms(), ttl);
+        vol.presence.source_only()
     }
 
     pub(super) fn is_active_handoff(&self) -> bool {
@@ -181,8 +209,9 @@ impl Sync {
                 let key = pid.clone();
                 let current = s.blocking(move |s| s.get_peers().get(&key).clone()).await;
                 if current.get("token").as_str() != Some(&other.token) || current.get("url").as_str() != Some(&other.url) { break; }
-                // Skip redundant identify() right after the initial Probe (connect() just verified it).
-                if !was_probe && !other.url.starts_with("https://") {
+                // The watch and the pass share the same bounded identity
+                // lease. A wake after each save need not repeat /hello.
+                if !was_probe && !other.url.starts_with("https://") && !s.warm_path(&pid, &other.url) {
                     if other.identify(&pid).await.is_err() {
                         break;
                     }
@@ -315,6 +344,25 @@ impl Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_chat_is_send_only_and_every_other_visible_editor_can_veto_it() {
+        let mut v = Screens::default();
+        v.report("chat".into(), "source", 0., 1., true);
+        assert!(v.source_only());
+        assert_eq!(v.state(1., 25.), ("busy", false));
+        assert!(v.has_other_live_screen("other", 1.));
+        v.report("tab".into(), "other", 2., 2., false);
+        assert!(!v.source_only());
+        v.report("tab".into(), "hidden", 3., 3., false);
+        assert!(!v.source_only());
+        v.report("tab".into(), "hidden", 4., 4., true);
+        assert!(v.source_only());
+        assert!(!v.report("chat".into(), "home", 5., 1., true));
+        assert_eq!(v.state(6., 25.), ("busy", false));
+        assert_eq!(v.state(100., 25.), ("none", false));
+        assert!(!v.source_only());
+    }
 
     #[test]
     fn only_a_confirmed_background_save_opens_the_gate() {

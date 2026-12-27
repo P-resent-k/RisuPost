@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { TriangleAlertIcon, DownloadIcon } from '@lucide/svelte'
+    import { TriangleAlertIcon, DownloadIcon, BookOpenIcon, EllipsisIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
     import { DBState } from 'src/ts/stores.svelte'
     import { alertConfirm, notifyError } from 'src/ts/alert'
@@ -18,12 +18,20 @@
     }
 </script>
 
-<div class="inactive" data-testid="inactive-banner">
-    <TriangleAlertIcon size={18} aria-hidden="true"/>
-    <span role="alert">{ko ? '비활성 기기 · 편집과 초안이 저장·동기화되지 않을 수 있어요.' : 'Inactive device · Edits and drafts may not be saved or synced.'}</span>
-    <button type="button" aria-label={text.downloadInactive} title={text.downloadInactive} onclick={saveLocal}>
-        <DownloadIcon size={16}/><span>{text.downloadInactive}</span>
-    </button>
+<div class="inactive" class:reading={screenRest.readOnly} data-testid={screenRest.readOnly ? 'read-only-banner' : 'inactive-banner'}>
+    {#if screenRest.readOnly}
+        <BookOpenIcon size={18} aria-hidden="true"/>
+        <span role="status">{text.readOnlySnapshot}</span>
+        <button type="button" aria-label={ko ? '기기 전환 옵션' : 'Device options'} onclick={() => { screenRest.optionsOpen = true }}>
+            <EllipsisIcon size={17}/>
+        </button>
+    {:else}
+        <TriangleAlertIcon size={18} aria-hidden="true"/>
+        <span role="alert">{ko ? '비활성 기기 · 편집과 초안이 저장·동기화되지 않을 수 있어요.' : 'Inactive device · Edits and drafts may not be saved or synced.'}</span>
+        <button type="button" aria-label={text.downloadInactive} title={text.downloadInactive} onclick={saveLocal}>
+            <DownloadIcon size={16}/><span>{text.downloadInactive}</span>
+        </button>
+    {/if}
     <button type="button" disabled={screenRest.switching} onclick={() => activateDevice()} title={text.pause}>
         {ko ? '여기서 활성화' : 'Activate here'}
     </button>
@@ -34,6 +42,9 @@
     .inactive > span { flex: 1; min-width: 0; word-break: keep-all; overflow-wrap: anywhere; }
     button { color: inherit; background: #fff8e6; border-radius: 8px; border: 1px solid #80520d45; padding: 6px 10px; display: inline-flex; gap: 5px; align-items: center; min-height: 34px; font-weight: 650; }
     button:last-child { background: #674819; color: #fff; }
+    .reading { background: var(--risu-theme-darkbg); color: var(--risu-theme-textcolor); border-bottom: 1px solid var(--risu-theme-borderc); }
+    .reading button { background: transparent; border-color: currentColor; flex: none; }
+    .reading button:last-child { background: var(--risu-theme-primary); color: white; border-color: transparent; }
     button:hover { text-decoration: underline; }
     @media (max-width: 680px) {
         .inactive { font-size: 12px; padding: 5px 8px; gap: 6px; }

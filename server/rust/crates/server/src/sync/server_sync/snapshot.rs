@@ -177,11 +177,28 @@ impl ServerHost<'_> {
 
     pub(super) fn index_snapshot(&mut self) -> Result<IndexResult, String> {
         let mut result = store::index(self)?;
+        self.stamp_index(&mut result)?;
+        Ok(result)
+    }
+
+    fn stamp_index(&self, result: &mut IndexResult) -> Result<(), String> {
         let r = self.sync.revisions()?;
         if self.at != Some(Stamp::new(self.ctx, r)) {
             return Err("data changed while reading the index".into());
         }
         result.snapshot = Some(self.sync.version_at(r));
+        Ok(())
+    }
+
+    pub(super) fn apply_snapshot(&mut self, change: Change) -> Result<ApplyResult, String> {
+        let mut result = store::apply(self, change)?;
+        if let Some(index) = result.after.as_mut() {
+            // A concurrent change is a reason to fetch a fresh index, never
+            // to retry a POST which has already committed.
+            if self.stamp_index(index).is_err() {
+                result.after = None;
+            }
+        }
         Ok(result)
     }
 }

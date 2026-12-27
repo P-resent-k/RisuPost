@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest'
 import { writable } from 'svelte/store'
 
 const stores = {
+    generating: writable(false),
     alertStore: writable({ type: 'none' }),
     chatEditorOverlay: { count: 0 },
     hypaV3ModalOpen: writable(false),
@@ -28,7 +29,7 @@ const stores = {
 vi.mock('../stores.svelte', () => stores)
 vi.mock('../routing', () => ({ openSettings: () => {}, SettingsRoute: { DeviceSync: 99 } }))
 vi.mock('../process/generationState', () => ({
-    isAnyGenerating: writable(false),
+    isAnyGenerating: stores.generating,
     preparingGenerations: writable(new Set<string>()),
 }))
 vi.mock('../postTools/activity', () => ({ toolsBusy: writable(false) }))
@@ -40,9 +41,27 @@ vi.mock('./screenRest.svelte', () => ({
     pendingAttachments: writable(0),
 }))
 
-const { canYieldScreen, currentScreen } = await import('./screenPresence.svelte')
+const { canYieldScreen, currentScreen, canSendSavedChat } = await import('./screenPresence.svelte')
 
 describe('screenPresence loading overlay guard', () => {
+    test('a saved open chat offers data only, never during edits, generation or a pending save', async () => {
+        const { editingTurns, pendingAttachments } = await import('./screenRest.svelte')
+        expect(canSendSavedChat(false)).toBe(false)
+        stores.selectedCharID.set(0)
+        expect(currentScreen()).toBe('other')
+        expect(canSendSavedChat(false)).toBe(true)
+        expect(canSendSavedChat(true)).toBe(false)
+        for (const flag of [editingTurns, pendingAttachments]) {
+            flag.set(1)
+            expect(canSendSavedChat(false)).toBe(false)
+            flag.set(0)
+        }
+        stores.generating.set(true)
+        expect(canSendSavedChat(false)).toBe(false)
+        stores.generating.set(false)
+        expect(canSendSavedChat(false)).toBe(true)
+        stores.selectedCharID.set(-1)
+    })
     test('does not yield the home screen while the blocking loading overlay is active', () => {
         stores.loadingOverlayStore.set({ active: false, text: '', onCancel: null })
         expect(canYieldScreen()).toBe(true)

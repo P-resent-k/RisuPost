@@ -104,10 +104,23 @@ impl Host for ServerHost<'_> {
     }
     fn replace_existing_rooms(&mut self, change: &Change) -> Result<bool, String> {
         let Some(projected) = &self.projected else { return Ok(false) };
-        let Some(patch) = projected.chat_patch(self.ctx, change)? else { return Ok(false) };
+        let Some(patch) = projected.chat_patch(self.ctx, change, &self.sync.device_id)? else { return Ok(false) };
+        let previous = home_delta::Previous::capture(self.sync, self.st);
+        for (key, value) in &change.upserts {
+            if let Some(id) = key.strip_prefix("device:") {
+                let devices = self.pending.devices.get_or_insert_with(|| self.sync.other_rows());
+                devices.set(id, value.v.clone());
+            }
+        }
         let generation = self.ctx.doc.generation();
         self.commit(true, |c| self.ctx.doc.write_chat_patch_in(c, &patch))?;
-        if !self.ctx.accept_peer_rooms(self.st, generation, &patch) {
+        if self.ctx.accept_peer_rooms(self.st, generation, &patch, |cha, chat| {
+            change.upserts.get(&format!("chat:{cha}:{chat}")).map(|u| u.v.clone())
+        }) {
+            if let Some(previous) = previous {
+                previous.publish(self.sync, self.ctx, self.st, &patch);
+            }
+        } else {
             self.ctx.invalidate(self.st);
             if should_prewarm_view_cache(&self.sync.state.cfg.shell_platform, crate::app_shell::screen_visible()) {
                 let _ = self.ctx.load_cache_if_missing(self.st, false);
@@ -402,7 +415,7 @@ impl ServerLocal {
 }
 
 impl SyncSide for ServerLocal {
-    async fn check_automatic(&self) -> Result<(), SyncError> {
+    async fn check_automatic(&self, _sending_only: bool) -> Result<(), SyncError> {
         if self.0.blocking(|s| s.ask_every_time()).await {
             return Err(SyncError::coded("Sync now requires confirmation.", "SYNC_MODE_CHANGED"));
         }
@@ -420,7 +433,7 @@ impl SyncSide for ServerLocal {
             return Err(SyncError::coded("Sync paused for update", "SYNC_PAUSED"));
         }
         let ticket = self.0.track(self.1.as_deref().unwrap_or(""), activity::Flow::Receive, activity::Batch::change(&change), false);
-        let result = self.run(move |h| store::apply(h, change)).await?;
+        let result = self.run(move |h| h.apply_snapshot(change)).await?;
         ticket.applied(result.ok);
         Ok(result)
     }

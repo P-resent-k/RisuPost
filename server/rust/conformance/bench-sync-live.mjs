@@ -3,6 +3,10 @@
 // --peer can point to a different build; --rtt adds a delay per peer request.
 // --lan routes loopback traffic through a temporary password-protected LAN listener.
 // --restart checks every changed room on both disks after restarting the pair.
+// --quick exercises the normal UI action. --source leaves the sender in its
+// saved chat and waits for automatic delivery without a manual sync request.
+// --legacy-standby checks that an old peer waits until both return home.
+// --idle N also measures N unchanged passes after the initial union.
 // Measure the HTTP body on the peer link after compression, excluding watches.
 // A sample only counts if the receiving server returns the exact appended message.
 import assert from 'node:assert/strict'
@@ -25,6 +29,10 @@ const rounds = Number(opts('rounds', 10))
 const delay = Number(opts('rtt', 0))
 const trace = process.argv.includes('--trace')
 const lan = process.argv.includes('--lan')
+const quick = process.argv.includes('--quick')
+const source = process.argv.includes('--source')
+const legacyStandby = process.argv.includes('--legacy-standby')
+const syncPath = quick ? 'run?quick=1' : 'run'
 const bin = path.resolve(opts('bin', ''))
 const peer = path.resolve(opts('peer', bin))
 for (const exe of [bin, peer]) assert.ok(fs.statSync(exe).isFile(), 'specify --bin')
@@ -47,12 +55,16 @@ const proxy = http.createServer(async (req, res) => {
     if (metrics) metrics.requests++
     if (delay && metrics) await sleep(delay)
     if (res.destroyed) return
-    // A real LAN listener advertises all its other addresses. Keep this
+    // A real LAN listener advertises its other addresses. Keep this
     // synthetic pair on loopback so reconnects cannot bypass the monitor.
+    // Mark the hop as forwarded to exercise the normal non-loopback
+    // compression, including gzip for index and chat responses.
     const pin = lan && (key === 'pair' || key === 'version')
-    const headers = pin ? { ...req.headers, 'accept-encoding': 'identity' } : req.headers
+    const headers = lan ? { ...req.headers, forwarded: 'for=127.0.0.1' } : req.headers
+    if (pin) headers['accept-encoding'] = 'identity'
     const forward = http.request({ host: loopback, port: destination, method: req.method, path: req.url, headers }, reply => {
         if (metrics && reply.statusCode >= 400) (metrics.errors ??= []).push(reply.statusCode)
+        if (metrics && reply.headers['content-encoding']) metrics.encoding = reply.headers['content-encoding']
         reply.on('error', () => res.destroy())
         if (pin && reply.statusCode === 200) {
             const chunks = []
@@ -104,7 +116,8 @@ async function start(exe, p, name, restart = false) {
     token = (await (await request('login', { password })).json()).token
     assert.ok(token)
     const post = async (url, data) => (await request('sync/' + url, data)).json()
-    const presence = async (screen = 'home') => (await request('sync/presence', { screen }, { 'x-session-id': 'bench' })).text()
+    let serial = 0
+    const presence = async (screen = 'home', extra = {}) => (await request('sync/presence', { screen, serial: ++serial, ...extra }, { 'x-session-id': 'bench' })).json()
     const chat = async (n, value) => {
         const r = await request('chat-content/cha-' + n + '/0', value && encodeRisuSaveLegacy(value), { 'x-chat-id': 'chat-' + n + '-0' })
         return value ? r.text() : decodeRisuSave(Buffer.from(await r.arrayBuffer()))
@@ -140,6 +153,15 @@ async function run() {
     console.log(JSON.stringify({ lan, seedBytes: bytes.length, firstMs, firstBytes: total('bytes'), traffic }))
     await Promise.all([home.read(), phone.read()])
     await sleep(1500)
+    const unchanged = []
+    for (let i = 0; i < Number(opts('idle', 0)); i++) {
+        traffic = {}
+        const start = time()
+        await phone.post(syncPath, {})
+        unchanged.push({ ms: time() - start, requests: total('requests'), bodyBytes: total('bytes') })
+    }
+    if (unchanged.length) console.log(JSON.stringify({ idle: unchanged.length,
+        medianMs: ms(median(unchanged.map(s => s.ms))), requests: median(unchanged.map(s => s.requests)), traffic }))
     const samples = []
     for (let i = 0; i < rounds; i++) {
         const [sender, receiver] = i % 2 ? [phone, home] : [home, phone]
@@ -168,8 +190,27 @@ async function run() {
         const probing = probe()
         let report
         try {
-            await Promise.all([home.presence(), phone.presence()])
-            report = await phone.post('run', {})
+            if (source) {
+                await receiver.presence()
+                const before = await sender.post('status')
+                const offered = await sender.presence('other', { flushed: true, saved: true, sendOnly: true })
+                assert.equal(offered.canSync, false, 'sender must not be writable')
+                if (legacyStandby) {
+                    await sleep(1200)
+                    assert.notEqual((await receiver.chat(n)).message.at(-1).data, data)
+                    await sender.presence()
+                }
+                while (time() - t < 12000) {
+                    if ((await receiver.chat(n)).message.at(-1).data === data) break
+                    await sleep(15)
+                }
+                const after = await sender.post('status')
+                assert.equal(after.dataEpoch, before.dataEpoch, 'open chat must not be replaced')
+                if (!legacyStandby) assert.equal(after.canSync, false)
+            } else {
+                await Promise.all([home.presence(), phone.presence()])
+                report = await phone.post(syncPath, {})
+            }
         } finally {
             done = true
         }
@@ -179,7 +220,7 @@ async function run() {
         if (actual !== data) {
             const source = (await sender.chat(n)).message.at(-1).data
             const status = await phone.post('status')
-            console.error(JSON.stringify({ failedRound: i, ok: report.ok, traffic, senderHasEdit: source === data, passMs,
+            console.error(JSON.stringify({ failedRound: i, ok: report?.ok, traffic, senderHasEdit: source === data, passMs,
                 peers: status.peers.map(({ state, lastError }) => ({ state, lastError })) }))
             throw new Error('missed edit during pass ' + i)
         }
@@ -188,6 +229,7 @@ async function run() {
             .filter(line => /\[(Sync|Read|Persist|Load)\]/.test(line)).map(line => line.replace(/^\[DEBUG\] /, '')))
         console.log(JSON.stringify(sample))
         samples.push(sample)
+        if (source) await sleep(200) // let agreement/receipt finish before the reverse edit
     }
     if (process.argv.includes('--restart')) {
         if (lan) await home.post('lan', { enabled: false })

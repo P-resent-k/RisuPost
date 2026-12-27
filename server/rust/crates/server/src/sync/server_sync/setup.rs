@@ -80,6 +80,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/api/sync/presence", post(presence))
         .route("/api/sync/update-hold", post(update_hold))
         .route("/api/sync/pause", post(pause))
+        .route("/api/sync/continue", post(continue_home))
+        .route("/api/sync/home-update", post(home_delta::update))
         .route("/api/sync/lan", get(lan_get).post(lan_post))
         .route("/api/sync/undo", post(undo))
         .route("/api/sync/discover", post(discover))
@@ -156,6 +158,9 @@ pub(super) fn start(sync: &Arc<Sync>) {
             if s.is_offline_halted() { continue; }
             let current = s.running.lock_or_recover().clone();
             if let Some(pass) = current { pass.await; }
+            // This pass starts after the queued signals. A new wake during
+            // the pass still gets its own follow-up.
+            let _ = wake.notified().now_or_never();
             s.sync_all().await;
         }
     });

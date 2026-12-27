@@ -397,9 +397,16 @@ body {
 
 /* Drags on non-scrolling areas (header, composer, short chats) chain to the
    root and trigger mobile pull-to-refresh, reloading the app mid-chat. */
-html,
-body {
+html {
   height: var(--risu-height-size);
+  overscroll-behavior-y: none;
+}
+
+/* Resolve dvh on html before zoom. Scaling the root makes Chromium multiply
+   the viewport height again, pushing the composer past the bottom edge. */
+body {
+  zoom: var(--rp-ui-scale, 1);
+  height: 100%;
   overscroll-behavior-y: none;
 }
 
@@ -412,13 +419,13 @@ html.risu-ios-rest {
 }
 
 html.risu-ios-rest body {
-  height: calc(var(--risu-height-size) + 1px);
+  height: calc(100% + 1px / var(--rp-ui-scale, 1));
   overflow-y: visible;
   overscroll-behavior-y: none;
 }
 
 /* The app stands fixed, so the document's 1px of travel never moves what is on screen */
-html.risu-ios-rest #app {
+html.risu-ios-rest #app:not([data-rp-keyboard]) {
   position: fixed;
   inset: 0;
   width: auto;
@@ -555,11 +562,21 @@ html.risu-ios-rest #app {
   height: 100%;
 }
 
+main[data-rp-read-only] :is(button, input, textarea, select, a, [contenteditable], [role=button], iframe) {
+  pointer-events: none;
+  interactivity: inert;
+}
+
+main[data-rp-read-only] [data-composer] {
+  opacity: .55;
+}
+
 #app[data-rp-keyboard] {
   position: absolute;
-  top: var(--rp-keyboard-top);
+  /* VisualViewport reports unscaled CSS pixels. */
+  top: calc(var(--rp-keyboard-top) / var(--rp-ui-scale, 1));
   left: 0;
-  height: var(--rp-keyboard-height);
+  height: calc(var(--rp-keyboard-height) / var(--rp-ui-scale, 1));
 }
 
 .bgc {

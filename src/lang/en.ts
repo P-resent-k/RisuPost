@@ -2493,6 +2493,8 @@ export const languageEnglish = {
         inactiveHere: "Inactive device",
         inactiveWarning: "This screen is inactive. You can keep using it, but edits and drafts may not be saved or appear on other devices.",
         browseInactive: "Keep using without saving",
+        readOnlySnapshot: "Active elsewhere · Read-only snapshot from when you switched.",
+        backToReading: "Return to reading",
         downloadInactive: "Download temporary edits",
         discardPreview: "Activating reloads the latest data. Temporary edits and drafts on this screen will be lost. Copy or download anything you need first. Continue?",
         activationUnknown: "Checking active device",
@@ -2585,10 +2587,10 @@ export const languageEnglish = {
         questionRecentClose: "the two were used too close together to tell which was more recent",
         questionRecentMissing: "when one of the devices was last used is not known",
         questionRecentChanged: "It is not certain, or no longer the same, which device was used more recently. Check again.",
-        // Automatic sync (0.6.0): while both devices are on the home or sync screen
+        // A saved, open chat can send. Merges require both devices to be ready.
         mode: "How devices sync",
         modeAuto: "Automatically after saving",
-        modeAutoDesc: "Sync when every screen is on Home or Device sync, or confirms a successful save in the background. The most recent edit wins. Conflicting chats keep a copy of the other version.",
+        modeAutoDesc: "Send saved changes even with a chat open. Leave the receiving device on Home or Device sync. If both devices have edits, wait for both to finish saving before merging. Conflicting chats keep a copy of the other version.",
         modeAsk: "Ask every time",
         modeAskDesc: "When the two devices' data differ, ask how to combine it first (as in earlier versions).",
         relayMode: "Sync when only the server is running",
@@ -2608,12 +2610,12 @@ export const languageEnglish = {
         statusStandby: "Device sync: waiting for the other device",
         standbyShort: (side: 'here' | 'there', why: 'busy' | 'none') => side === 'there'
             ? (why === 'none' ? "Waiting for a confirmed save" : "Waiting (the other device is busy)")
-            : "Waiting (another screen of this device is busy)",
+            : "Waiting for this device to finish editing and saving",
         standbyReason: (peer: string, side: 'here' | 'there', why: 'busy' | 'none') => side === 'there'
             ? (why === 'none'
                 ? `No save was confirmed on ${peer}. Open the app there and return to home to resume sync.`
-                : `Finish editing on ${peer}, then return to home or put the app in the background to save and sync.`)
-            : `Finish editing on the other screens using this device and return to home.`,
+                : `Waiting for ${peer} to finish generating and saving. If both devices have edits, return to Home on both.`)
+            : `Waiting for generation and editing to finish. Return all screens on this device to Home to receive changes.`,
         historyAuto: "Brought up to date automatically",
         historyStandby: "Waited for the screens; only files were exchanged",
         historyUncertain: (count: number) => `${count} item(s) were changed on both devices too close together to tell which came later; combined by the default rule`,

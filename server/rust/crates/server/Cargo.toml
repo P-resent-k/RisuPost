@@ -34,6 +34,8 @@ log = { version = "0.4", features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 socket2 = { version = "0.6", features = ["all"] }
 flate2 = "1"
+# The sync HTTP client already includes the zstd decoder through reqwest.
+zstd = { version = "0.14", default-features = false }
 brotli = { version = "8", default-features = false, features = ["std"] }
 # 묶음 G/H (proxy·model-jobs·logs): fetch-like client (rustls+ring, Mozilla roots), WHATWG URL, log masking, local day, RS256
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "gzip", "brotli", "deflate", "zstd"] }

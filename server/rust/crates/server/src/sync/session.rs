@@ -57,7 +57,7 @@ pub trait SyncSide: Sync {
     fn index(&self) -> impl Future<Output = Result<IndexResult, SyncError>> + Send;
     /// Recheck an automatic exchange after reading the entities. An earlier
     /// version probe can predate a switch to asking before each sync.
-    fn check_automatic(&self) -> impl Future<Output = Result<(), SyncError>> + Send {
+    fn check_automatic(&self, _sending_only: bool) -> impl Future<Output = Result<(), SyncError>> + Send {
         std::future::ready(Ok(()))
     }
     fn entities(&self, ids: Vec<String>) -> impl Future<Output = Result<IndexMap<String, Value>, SyncError>> + Send;
@@ -82,6 +82,9 @@ pub struct SyncOpts<'a> {
     /// Automatic sync (0.6.0): Some(margin) — where both changed, the side
     /// that changed it later wins (decide::change_order).
     pub auto: Option<f64>,
+    /// An open chat offered a saved snapshot. Never write back to that side,
+    /// even if a retry computes a different plan.
+    pub send_only: Option<Side>,
     /// Asked right before each side writes (this side directly, the other
     /// through apply's requireReady); false aborts with SYNC_NOT_READY.
     pub ready: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -102,6 +105,7 @@ impl<'a> Default for SyncOpts<'a> {
             decision: None,
             stopped: Arc::new(|| false),
             auto: None,
+            send_only: None,
             ready: None,
             clock: None,
         }
@@ -195,6 +199,11 @@ async fn ask<L: LocalSide, R: SyncSide>(diff: &decide::Diff, li: &IndexResult, r
     Ok(Some(Outcome::Question { peer: ri.device_id.clone(), question, stale, attempts: 0 }))
 }
 
+async fn after_write(side: &impl SyncSide, wrote: bool, index: Option<IndexResult>) -> Result<Option<IndexResult>, SyncError> {
+    if wrote && index.is_none() { return side.index().await.map(Some); }
+    Ok(index)
+}
+
 async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &SyncOpts<'_>) -> Result<Option<Outcome>, SyncError> {
     let progress = &opts.on_progress;
     progress("compare", 0.0, 1.0);
@@ -214,6 +223,20 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
         plan::Action::Quiet => return Ok(Some(Outcome::Quiet { peer: ri.device_id.clone(), attempts: 0 })),
         plan::Action::Transfer(transfer) => *transfer,
     };
+    let not_ready = |side: &str| {
+        let mut e = SyncError::coded("Waiting for a screen to finish editing.", "SYNC_NOT_READY");
+        e.side = Some(side.to_string());
+        e
+    };
+    if let Some(source) = opts.send_only {
+        let reverse = if source == Side::Local { &plan.to_local } else { &plan.to_remote };
+        // A copy or list merge writes on both devices. Even a conflict with a
+        // clear winner must wait until both devices can participate normally.
+        if !reverse.upsert.is_empty() || !reverse.remove.is_empty() || !plan.conflicts.is_empty()
+            || !plan.copies.is_empty() || !plan.merges.is_empty() || !plan.skipped.is_empty() {
+            return Err(not_ready(source.name()));
+        }
+    }
     progress("compare", 1.0, 1.0);
     let wanted = (need_local.len() + need_remote.len()) as f64;
     progress("transfer", 0.0, wanted);
@@ -345,11 +368,6 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
             last_interaction.insert(cha.clone(), at);
         }
     }
-    let not_ready = |side: &str| {
-        let mut e = SyncError::coded("Both devices must be on the home or sync screen.", "SYNC_NOT_READY");
-        e.side = Some(side.to_string());
-        e
-    };
     stop_if_resting()?;
     let remove_remote: Vec<String> = plan.to_remote.remove.iter().cloned().collect();
     let remove_local: Vec<String> = plan.to_local.remove.iter().cloned().collect();
@@ -358,14 +376,21 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     let rows_pulled = to_local.keys().filter(|id| id.starts_with("device:")).count();
     let remote_wrote = !to_remote.is_empty() || !remove_remote.is_empty();
     let local_wrote = !to_local.is_empty() || !remove_local.is_empty();
+    if let Some(source) = opts.send_only {
+        if (source == Side::Local && local_wrote) || (source == Side::Remote && remote_wrote) {
+            return Err(not_ready(source.name()));
+        }
+    }
     if opts.auto.is_some() && (local_wrote || remote_wrote) {
-        remote.check_automatic().await?;
-        local.check_automatic().await?;
+        remote.check_automatic(opts.send_only == Some(Side::Remote)).await?;
+        local.check_automatic(opts.send_only == Some(Side::Local)).await?;
         stop_if_resting()?;
     }
     if opts.ready.as_ref().is_some_and(|ready| !ready()) {
         return Err(not_ready("local"));
     }
+    let mut remote_after_write = None;
+    let mut local_after_write = None;
     if remote_wrote {
         let remote_change = Change {
             expect: expectation(&ri.entries, &to_remote, &remove_remote),
@@ -382,6 +407,7 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
         if !remote_result.ok {
             return Ok(None);
         }
+        remote_after_write = remote_result.after.filter(|i| i.snapshot.is_some());
     }
     progress("apply", 1.0, 2.0);
     stop_if_resting()?;
@@ -403,18 +429,15 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
         if !local_result.ok {
             return Ok(None);
         }
+        local_after_write = local_result.after.filter(|i| i.snapshot.is_some());
     }
     progress("apply", 2.0, 2.0);
 
-    let (updated_local, updated_remote) = match (local_wrote, remote_wrote) {
-        (true, true) => {
-            let (l, r) = tokio::join!(local.index(), remote.index());
-            (Some(l?), Some(r?))
-        }
-        (true, false) => (Some(local.index().await?), None),
-        (false, true) => (None, Some(remote.index().await?)),
-        (false, false) => (None, None),
-    };
+    let (updated_local, updated_remote) = tokio::join!(
+        after_write(local, local_wrote, local_after_write),
+        after_write(remote, remote_wrote, remote_after_write)
+    );
+    let (updated_local, updated_remote) = (updated_local?, updated_remote?);
     let after = updated_local.as_ref().unwrap_or(&li);
     let remote_after = updated_remote.as_ref().unwrap_or(&ri);
     let (agreed, diverged, base_unchanged) = {

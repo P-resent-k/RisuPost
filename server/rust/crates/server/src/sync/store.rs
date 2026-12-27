@@ -94,7 +94,7 @@ pub fn is_other_devices_rows<'a>(ids: impl IntoIterator<Item = &'a String>, own_
     any
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IndexResult {
     /// Opaque version sampled with this index under the same storage lock.
     /// Absent on older peers and on the in-memory protocol test store.
@@ -145,6 +145,9 @@ pub struct ApplyResult {
     pub rev: String,
     pub changed: Option<Vec<String>>,
     pub refused: Option<String>,
+    /// The index already refreshed by this write. Only a stamped snapshot
+    /// may replace a subsequent read on the wire.
+    pub after: Option<IndexResult>,
 }
 
 impl ApplyResult {
@@ -226,16 +229,16 @@ pub fn apply(host: &mut dyn Host, mut change: Change) -> Result<ApplyResult, Str
         .map(|(id, _)| id.clone())
         .collect();
     if !changed.is_empty() {
-        return Ok(ApplyResult { ok: false, rev, changed: Some(changed), refused: None });
+        return Ok(ApplyResult { ok: false, rev, changed: Some(changed), refused: None, after: None });
     }
     // What this device already holds needs no write.
     change.upserts.retain(|id, u| before.get(id.as_str()).and_then(|e| e.h.as_deref()) != Some(entity_hash(id, &u.v).as_str()));
     if change.upserts.is_empty() && change.removes.is_empty() {
-        return Ok(ApplyResult { ok: true, rev, changed: None, refused: None });
+        return Ok(ApplyResult { ok: true, rev, changed: None, refused: None, after: None });
     }
     if let Some(guard) = &change.guard {
         if !guard() {
-            return Ok(ApplyResult { ok: false, rev, changed: None, refused: Some("screen".into()) });
+            return Ok(ApplyResult { ok: false, rev, changed: None, refused: Some("screen".into()), after: None });
         }
     }
     host.bind_guard(change.guard.take());
@@ -282,7 +285,7 @@ pub fn apply(host: &mut dyn Host, mut change: Change) -> Result<ApplyResult, Str
     let synced: SyncedTimes = change.upserts.iter().map(|(id, u)| (id.clone(), (u.t, u.m))).collect();
     let after = indexed(host, ReadPurpose::Index, Some(&synced))?;
     lap("refresh after");
-    Ok(ApplyResult { ok: true, rev: after.index.rev, changed: None, refused: None })
+    Ok(ApplyResult { ok: true, rev: after.index.rev.clone(), changed: None, refused: None, after: Some(after.index) })
 }
 
 pub fn get_base(host: &mut dyn Host, peer: &str) -> Option<Base> {

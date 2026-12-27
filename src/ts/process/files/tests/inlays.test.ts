@@ -1,5 +1,6 @@
 import fc from 'fast-check'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { forageStorage } from '../../../storage/forageStorage'
 import type { InlayAsset } from '../inlays'
 import {
     getInlayAsset,
@@ -144,6 +145,20 @@ beforeEach(() => {
 })
 
 describe('setInlayAsset', () => {
+    test('reuses the authenticated page storage for the body, preview and metadata', async () => {
+        const meta = await vi.importActual<typeof import('../inlayMeta')>('../inlayMeta')
+        const write = vi.spyOn(forageStorage, 'setItem')
+        try {
+            await setInlayAsset('draft', {
+                type: 'image', data: 'data:image/png;base64,AA==', ext: 'png', name: 'draft.png', height: 1, width: 1,
+            })
+            await meta.setInlayMeta('draft', { createdAt: 1, updatedAt: 1 })
+            expect(write.mock.calls.map(([key]) => key)).toEqual(['inlay/draft', 'inlay_info/draft', 'inlay_meta/draft'])
+        } finally {
+            write.mockRestore()
+        }
+    })
+
     test('stores an asset in the storage', async () => {
         const asset: InlayAsset = {
             data: new Blob(['hello'], { type: 'text/plain' }),

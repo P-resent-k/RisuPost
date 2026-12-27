@@ -3,6 +3,7 @@
 
 use super::*;
 use super::connect::Connection;
+use super::super::reconcile::Side;
 use futures_util::stream::{self, StreamExt};
 
 // ── passes ─────────────────────────────────────────────────────────────────
@@ -402,12 +403,19 @@ impl Sync {
         };
         let versions = verified.all();
         log::debug!("[Sync] files {} ms", t_files.elapsed().as_millis());
-        // Automatic: data changes only while both devices' screens are all on
-        // the home or sync screen; until then only files go across.
+        // A saved, open chat may send to a fully ready peer. Handoffs still
+        // need two checkpoints and a receipt. Old peers retain the old gate.
         let auto = !first_sync.truthy() && !asking;
+        let send_only = if auto && blocked && !waiting_for_save {
+            match (available, answer.can_sync, answer.send_only) {
+                (false, true, Some(_)) if self.source_only() => Some(Side::Local),
+                (true, false, Some(true)) => Some(Side::Remote),
+                _ => None,
+            }
+        } else { None };
         let here = if available { "ready" } else { screen };
         let there = if answer.can_sync { "ready" } else { answer.screen };
-        if standby || (auto && blocked) {
+        if standby || (auto && blocked && send_only.is_none()) {
             let screens = jsobj! {"here" => here, "there" => there};
             if files.pulled > 0 || files.pushed > 0 {
                 let entry = jsobj! {
@@ -443,9 +451,12 @@ impl Sync {
                 !me3.writes_allowed() || me3.get_peers().get(&paired_id).get("token").as_str() != Some(&paired_token)
             }),
             auto: if auto { Some(self.change_margin()) } else { None },
+            send_only,
             ready: if auto {
                 let me4 = self.me();
-                Some(Arc::new(move || me4.can_exchange() && !me4.ask_every_time()))
+                Some(Arc::new(move || {
+                    (me4.can_exchange() || (send_only == Some(Side::Local) && me4.source_only())) && !me4.ask_every_time()
+                }))
             } else {
                 None
             },

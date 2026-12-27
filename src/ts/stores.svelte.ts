@@ -11,6 +11,7 @@ import { chunkedTouch } from "./gui/deepTouch.svelte";
 import { runModuleUpdate, runScriptCacheReset } from "./storeHooks";
 import type { PluginSafetyErrors } from "./plugins/pluginSafety";
 import { isWideShell, sidebarStateAfterResize } from "./gui/shellBreakpoint";
+import { uiLayoutWidth } from './gui/uiScale.svelte'
 
 let lastShellWidth: number | undefined
 
@@ -19,11 +20,12 @@ function updateSize(){
         w: window.innerWidth,
         h: window.innerHeight
     })
-    DynamicGUI.set(!isWideShell(window.innerWidth))
+    const width = uiLayoutWidth(window.innerWidth)
+    DynamicGUI.set(!isWideShell(width))
     // Crossing the docked/overlay breakpoint resets the sidebar to what a
     // boot at the new width would pick; anything else is left alone (#79).
-    const sidebar = sidebarStateAfterResize(lastShellWidth, window.innerWidth)
-    lastShellWidth = window.innerWidth
+    const sidebar = sidebarStateAfterResize(lastShellWidth, width)
+    lastShellWidth = width
     if (sidebar !== undefined) sideBarStore.set(sidebar)
 }
 
@@ -40,7 +42,7 @@ export const newStorageFormatBlocking = writable(false)
 export const isTouchDevice = writable(typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches)
 export const DynamicGUI = writable(false)
 export const sideBarClosing = writable(false)
-export const sideBarStore = writable(isWideShell(window.innerWidth))
+export const sideBarStore = writable(isWideShell(uiLayoutWidth(window.innerWidth)))
 export const leftBarCollapsed = writable(false)
 export const selectedCharID = writable(-1)
 export const chatDeselected = writable(false)
@@ -175,6 +177,7 @@ export function createSimpleCharacter(char:character){
 
 updateSize()
 window.addEventListener("resize", updateSize);
+window.addEventListener('risupost-ui-scale', updateSize)
 // A foldable or split-screen change can land while the page is hidden and
 // leave no resize behind; re-sample when it comes back into view.
 window.addEventListener("orientationchange", updateSize);

@@ -1,6 +1,7 @@
 //! Shared by a deferred local chat save and a peer apply. Only edits to
 //! already split, uniquely identified rooms qualify. There is no deletion,
-//! reordering or root write here; structural edits use the full split path.
+//! reordering or structural change here. A message counter, when present,
+//! is committed in the very same transaction as the reply.
 use super::*;
 
 pub(crate) struct RoomEdit {
@@ -23,6 +24,7 @@ pub(crate) struct RoomDelta {
     pub generation: u64,
     pub rooms: Vec<(String, String)>,
     pub interactions: HashMap<String, f64>,
+    pub counters: Option<Value>,
     changes: Vec<(String, String, String, usize)>,
 }
 
@@ -50,6 +52,7 @@ pub struct ChatPatch {
     rows: Vec<Replacement>,
     pub(crate) outlines: Vec<(String, String, Value)>,
     pub(crate) interactions: HashMap<String, f64>,
+    pub(crate) counters: Option<Value>,
 }
 
 impl ChatPatch {
@@ -115,6 +118,31 @@ impl ChatPatch {
         Ok(Some(patch))
     }
 
+    /// A completed reply also increments statics.messages. Only accept the
+    /// two known numeric fields on an existing, unsplit root key. Never
+    /// compose the root from a client view (it omits private server data).
+    pub(crate) fn include_counters(&mut self, kv: &Kv, src: &RowSource, counters: &Value) -> KvResult<bool> {
+        fn valid(v: &Value) -> bool {
+            plain_obj(v).is_some_and(|o| o.len() == 2)
+                && ["messages", "imports"].iter().all(|k| v.get(k).as_f64()
+                    .is_some_and(|n| (0.0..=9007199254740991.0).contains(&n) && n.fract() == 0.0))
+        }
+        if self.counters.is_some() || !valid(counters) { return Ok(false); }
+        let Some(expected) = src.hash(ROOT_ROW) else { return Ok(false) };
+        let mut root = src.read(&kv.lock(), ROOT_ROW, false)?;
+        let old = root.at(2).get("statics");
+        if root.at(0).as_f64() != Some(LAYOUT) || !valid(old)
+            || old.get("imports").as_f64() != counters.get("imports").as_f64()
+            || !root.at(1).as_arr().is_some_and(|keys| keys.iter().filter(|k| k.as_str() == Some("statics")).count() == 1)
+            || !root.at(4).as_arr().is_some_and(|keys| keys.iter().all(|k| k.as_str() != Some("statics"))) {
+            return Ok(false);
+        }
+        root.arr_mut().expect("checked root layout")[2].set("statics", counters.clone());
+        self.add(ROOT_ROW.to_owned(), expected, &root);
+        self.counters = Some(counters.clone());
+        Ok(true)
+    }
+
     /// All replacements, including the character's outline and document
     /// fingerprint, share one transaction. An optimistic miss rolls it back.
     pub(super) fn write_in(&self, c: &Connection, threshold: usize) -> KvResult<()> {
@@ -157,6 +185,7 @@ impl ChatPatch {
             generation,
             rooms: self.outlines.iter().map(|(cha, chat, _)| (cha.clone(), chat.clone())).collect(),
             interactions: self.interactions.clone(),
+            counters: self.counters.clone(),
             changes: self.rows.iter().map(|r| (r.key.clone(), r.expected.clone(), r.hash.clone(), r.data.len())).collect(),
         })
     }

@@ -52,6 +52,9 @@
     import FirstRunDialog from './lib/Others/FirstRunDialog.svelte';
     import InactiveBanner from './lib/UI/InactiveBanner.svelte'
     import { screenRest } from './ts/sync/screenRest.svelte'
+    import { readOnlyScreen } from './ts/sync/readOnlyScreen'
+    const reading = $derived(screenRest.resting && screenRest.readOnly && !screenRest.optionsOpen && !screenRest.issue && !screenRest.switching)
+    const inactiveBanner = $derived(screenRest.browsing || reading)
     import { exitSafeMode, isSafeModeBoot } from './ts/plugins/safeMode'
     import { openSettings, SettingsRoute } from './ts/routing'
     const safeModeBoot = isSafeModeBoot()
@@ -167,13 +170,15 @@
         </div>
     </div>
 {/if}
-{#if $loadedStore && screenRest.browsing}
+{#if $loadedStore && inactiveBanner}
     <div bind:offsetHeight={bannerHeight}><InactiveBanner /></div>
 {/if}
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<main style:height={(screenRest.browsing || safeModeBoot) ? 'calc(100% - ' + ((screenRest.browsing ? bannerHeight : 0) + (safeModeBoot ? safeBannerHeight : 0)) + 'px)' : undefined} class="flex bg-bg w-full h-full max-w-100vw text-textcolor" ondragover={onAppDragOver} ondragstart={markAppInternalDrag} ondrop={onAppDrop} onclick={() => {
+<main use:readOnlyScreen={reading}
+    style:height={(inactiveBanner || safeModeBoot) ? 'calc(100% - ' + ((inactiveBanner ? bannerHeight : 0) + (safeModeBoot ? safeBannerHeight : 0)) + 'px)' : undefined}
+    class="flex bg-bg w-full h-full max-w-full text-textcolor" ondragover={onAppDragOver} ondragstart={markAppInternalDrag} ondrop={onAppDrop} onclick={() => {
     if(keepingSessionAlive){
         return
     }

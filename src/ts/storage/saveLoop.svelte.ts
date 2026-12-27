@@ -19,7 +19,7 @@ import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } fr
 import { suppressUnloadPrompt } from "../../preload";
 import { alertClear, alertConfirmMulti, alertError, alertNormalWait, alertWait, notifyError, notifyInfo } from "../alert";
 import { listenForSyncArrivals, SYNC_DATA_ARRIVED_EVENT } from '../sync/dataEpoch'
-import { isScreenResting, SCREEN_REST_EVENT } from "../sync/screenRest.svelte";
+import { isScreenResting, pendingScreenSwitch, SCREEN_REST_EVENT } from "../sync/screenRest.svelte";
 import { decodeRisuSave, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type toSaveType } from "./risuSave";
 import { isHydrating, saveChatToServer, chatToStub, stubToPlaceholder, hydrationJustApplied, classifyChat, convertStubsToPlaceholders } from "./chatStorage";
 import { registerMemoryTrimHook } from "../memoryTrim";
@@ -636,8 +636,10 @@ function watchWriterRole(run: SaveLoopRun) {
         }, { capture: true, passive: true })
     }
 
-    window.addEventListener(SYNC_DATA_ARRIVED_EVENT, () => {
-        onSyncDataArrived(run).catch(() => { /* the 423 path still guards */ })
+    let arrivals = Promise.resolve()
+    window.addEventListener(SYNC_DATA_ARRIVED_EVENT, (event) => {
+        const epoch = (event as CustomEvent<{ epoch: number }>).detail?.epoch
+        arrivals = arrivals.then(() => onSyncDataArrived(run, epoch)).catch(() => { /* the 423 path still guards */ })
     })
     if (standaloneWeb) return
     listenForSyncArrivals()
@@ -1236,19 +1238,38 @@ if (el.tagName === 'TEXTAREA') return !!el.value
 return el.tagName === 'INPUT' && /^(text|search|url|email|number|password|)$/.test(el.type) && !!el.value
 }
 
-async function onSyncDataArrived(run: SaveLoopRun) {
+async function onSyncDataArrived(run: SaveLoopRun, epoch?: number) {
 if (run.gotChannel) return
+const switching = pendingScreenSwitch()
+if (switching) {
+    await switching
+    if (run.gotChannel) return
+}
 const { doingChat } = await import("../process/index.svelte")
 const { isAnyGenerating } = await import("../process/generationState")
 const { doingAlert } = await import("../alert")
+const { restingScreen, markSilentReload } = await import("../sync/screenPresence.svelte")
+if (run.gotChannel) return
+if (Number.isSafeInteger(epoch) && supportsPatchSync && run.patcher && restingScreen() && get(selectedCharID) < 0) {
+    const db = getDatabase()
+    const patcher = run.patcher
+    const safe = () => !run.gotChannel && !pendingScreenSwitch() && !isScreenResting() && !!restingScreen()
+        && get(selectedCharID) < 0 && getDatabase() === db && run.patcher === patcher && !hasUnsavedChanges()
+        && !get(doingChat) && !get(isAnyGenerating) && !doingAlert() && !isTyping()
+    try {
+        const { updateHome } = await import('../sync/homeUpdate')
+        if (await updateHome(db, patcher, epoch, safe)) return
+    } catch { /* older server, a concurrent edit or lost receipt: recheck below */ }
+    if (run.gotChannel) return
+    if (pendingScreenSwitch()) return onSyncDataArrived(run)
+}
 // Never reload over a reply generating, wherever the screen is.
 const generating = get(doingChat) || get(isAnyGenerating)
 // On the home screen or the sync page (automatic sync runs only while
 // there), show the arrived data at once and quietly: nothing is open
 // to lose. Still never with unsaved edits or while typing.
-const { restingScreen, markSilentReload } = await import("../sync/screenPresence.svelte")
 const resting = restingScreen()
-if (resting && !generating && !run.saveInFlight && run.editSeq <= run.savedEditSeq && !doingAlert() && !isTyping()) {
+if (resting && !generating && !hasUnsavedChanges() && !doingAlert() && !isTyping()) {
     run.gotChannel = true
     markSilentReload(resting)
     try { sessionStorage.setItem('risu-sync-reload', '1') } catch { /* unavailable */ }
@@ -2071,6 +2092,9 @@ async function triggerSave(run: SaveLoopRun, options?: {
             if (result === 'saved') {
                 run.lastSavedSeq = seq
                 run.savedEditSeq = Math.max(run.savedEditSeq, editSeqAtStart)
+                // Presence coalesces completed saves outside this write. A
+                // rebase, retry or failed write must never advertise a save.
+                window.dispatchEvent(new Event('risu-db-saved'))
                 run.savetrys = 0
                 run.consecutiveRetries = 0
                 // Holding the lock ends a run of stale returns, as in the

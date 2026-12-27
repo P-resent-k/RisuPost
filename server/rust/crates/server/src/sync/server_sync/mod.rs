@@ -119,6 +119,28 @@ fn packed(v: &Value) -> Resp {
     express::bytes(200, "application/octet-stream", crate::risusave::pack(v))
 }
 
+// This exact offer opts in to fast compression of structured data. A
+// gzip-only server can select the second encoding. Never touch media blobs.
+const STRUCTURED_ENCODINGS: &str = "zstd, gzip";
+
+fn packed_sync(v: &Value, fast: bool) -> Resp {
+    use axum::http::{header, HeaderValue};
+    let raw = crate::risusave::pack(v);
+    // Avoid a second large scratch allocation for exceptionally large rooms.
+    // The normal HTTP layer can still stream those with gzip.
+    if fast && (4096..=8 * 1024 * 1024).contains(&raw.len()) {
+        if let Ok(data) = zstd::bulk::compress(&raw, 1) {
+            if data.len() < raw.len() - raw.len() / 8 {
+                let mut response = express::bytes(200, "application/octet-stream", data);
+                response.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                response.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                return response;
+            }
+        }
+    }
+    express::bytes(200, "application/octet-stream", raw)
+}
+
 fn err_resp(e: impl std::fmt::Display) -> Resp {
     express::error(500, e.to_string())
 }
@@ -189,12 +211,14 @@ struct Vol {
     /// retries, LAN UDP discovery, and cached DB projections until resumed
     /// (manual sync, network recovery, new peer/URL, or inbound peer contact).
     offline_halted: bool,
+    last_foreground_retry: Option<Instant>,
     /// Consecutive all-offline passes since the last reachable peer or resume.
     offline_strikes: u8,
     /// Bumped whenever offline search is resumed or an inbound peer contacts us,
     /// preventing an older in-flight `sync_all()` from latching `offline_halted`.
     resume_epoch: u64,
     blob_summary_cache: Option<(revisions::Revision, u64, Instant, String)>,
+    home_delta: Option<home_delta::Receipt>,
     /// Throttle `notify_ui()` during fast blob/entity progress updates.
     last_progress_notify: Option<Instant>,
     last_progress_phase: Option<String>,
@@ -730,6 +754,7 @@ mod projected;
 mod remote;
 mod connect;
 mod handoff;
+mod home_delta;
 mod draft;
 mod report;
 mod passes;

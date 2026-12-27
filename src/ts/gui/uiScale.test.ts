@@ -7,6 +7,7 @@ import {
     parseUiScale,
     setUiScale,
     uiScale,
+    uiLayoutWidth,
 } from './uiScale.svelte'
 
 describe('uiScale', () => {
@@ -30,11 +31,14 @@ describe('uiScale', () => {
         setUiScale(120)
         expect(uiScale.current).toBe(120)
         expect(localStorage.getItem(UI_SCALE_KEY)).toBe('120')
-        expect((document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom).toBe('120%')
+        expect(document.documentElement.style.getPropertyValue('--rp-ui-scale')).toBe('1.2')
+        expect(uiLayoutWidth(1200)).toBe(1000)
+        expect(document.documentElement.style.getPropertyValue('zoom')).toBe('')
 
         setUiScale(100)
         expect(uiScale.current).toBe(100)
         expect(localStorage.getItem(UI_SCALE_KEY)).toBeNull()
-        expect((document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom).toBe('')
+        expect(document.documentElement.style.getPropertyValue('--rp-ui-scale')).toBe('')
+        expect(uiLayoutWidth(1200)).toBe(1200)
     })
 })

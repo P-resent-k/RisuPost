@@ -183,6 +183,11 @@ impl Projection {
         *self.recent.lock_or_recover() = None;
         if self.generation != delta.generation || !delta.advance(&mut self.source) { return None; }
         let mut hashes = Vec::with_capacity(delta.rooms.len());
+        if let Some(counters) = &delta.counters {
+            *values.get_mut("root:statics")? = counters.clone();
+            self.view.set("statics", counters.clone());
+            hashes.push(("root:statics".to_owned(), entity_hash("root:statics", counters)));
+        }
         let chars = self.view.obj_mut()?.get_mut("characters")?.arr_mut()?;
         for (cha, chat) in &delta.rooms {
             let id = format!("chat:{cha}:{chat}");
@@ -259,13 +264,17 @@ impl Projection {
         Ok(())
     }
 
-    pub(super) fn chat_patch(&self, ctx: &DbCtx, change: &Change) -> Result<Option<doc_rows::ChatPatch>, String> {
+    pub(super) fn chat_patch(&self, ctx: &DbCtx, change: &Change, own: &str) -> Result<Option<doc_rows::ChatPatch>, String> {
         if self.generation != ctx.doc.generation() || !change.removes.is_empty() || change.upserts.len() > 64 {
             return Ok(None);
         }
         let mut edits = Vec::with_capacity(change.upserts.len());
         let mut touched = HashSet::new();
         for (id, upsert) in &change.upserts {
+            // Other devices' resume pointers live in a separate metadata row.
+            // The host publishes these in the same transaction as the rooms.
+            if id.strip_prefix("device:").is_some_and(|peer| !peer.is_empty() && peer != own) { continue; }
+            if id == "root:statics" { continue; }
             let Some((cha, chat)) = id.strip_prefix("chat:").and_then(|s| s.split_once(':')) else { return Ok(None) };
             if !self.rows.contains_key(id) || cha.is_empty() || chat.contains(':') { return Ok(None); }
             touched.insert(cha);
@@ -273,8 +282,14 @@ impl Projection {
                 cha: cha.to_owned(), chat: chat.to_owned(), body: upsert.v.clone(), last_interaction: change.last_interaction.get(cha).copied(),
             });
         }
-        if change.last_interaction.keys().any(|id| !touched.contains(id.as_str())) { return Ok(None); }
-        doc_rows::ChatPatch::prepare(&ctx.kv, &self.source, edits).map_err(|e| e.to_string())
+        if edits.is_empty() || change.last_interaction.keys().any(|id| !touched.contains(id.as_str())) { return Ok(None); }
+        let Some(mut patch) = doc_rows::ChatPatch::prepare(&ctx.kv, &self.source, edits).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if let Some(stats) = change.upserts.get("root:statics") {
+            if !patch.include_counters(&ctx.kv, &self.source, &stats.v).map_err(|e| e.to_string())? { return Ok(None); }
+        }
+        Ok(Some(patch))
     }
 
     pub(super) fn prepare(&self, gen: u64, db: &Value, edits: &RoomEdits) -> Result<PreparedDoc, String> {

@@ -189,6 +189,7 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
         let (paused, ask) = s.blocking(|s| (s.updating() || s.paused_since().is_some(), s.ask_every_time())).await;
         let mut response = json_resp(200, jsobj! {
             "protocol" => PROTOCOL as f64, "paused" => paused, "ask" => ask, "canSync" => s.can_exchange(),
+            "sendOnly" => s.source_only(),
         });
         response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
         return response;
@@ -223,6 +224,7 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
         jsobj! {
             "version" => dv.as_str(), "protocol" => PROTOCOL as f64, "addresses" => addresses, "ask" => ask,
             "mode" => mode, "screen" => screen, "canSync" => can_sync, "watchRevision" => revision as f64,
+            "sendOnly" => if header_str(req.headers(), "x-risu-send-only") == Some("1") { Value::Bool(s.source_only()) } else { Value::Undefined },
             "activeDevice" => active, "handoffReady" => received,
             "draftTransfer" => if drafts { Value::Num(1.0) } else { Value::Undefined },
             "draftOffered" => if offered { Value::Bool(true) } else { Value::Undefined },
@@ -318,12 +320,13 @@ async fn index_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     };
     let peer = device.get("deviceId").as_str().unwrap_or("").to_owned();
     let since = header_str(req.headers(), wire::HEADER).map(str::to_owned);
+    let fast = header_str(req.headers(), "accept-encoding") == Some(STRUCTURED_ENCODINGS);
     let (index, projection) = match with_store(&s, |h| Ok((h.index_snapshot()?, h.projected.clone()))).await {
         Ok(v) => v,
         Err(e) => return e,
     };
     let frames = since.map(|cursor| s.cache.lock_or_reset().exchange.issue(&peer, &cursor, &index));
-    let mut response = s.blocking(move |_| packed(&wire::encode(&index, frames, projection.as_deref()))).await;
+    let mut response = s.blocking(move |_| packed_sync(&wire::encode(&index, frames, projection.as_deref()), fast)).await;
     response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     response
 }
@@ -331,6 +334,7 @@ async fn index_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
 async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
     let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
+    let fast = header_str(req.headers(), "accept-encoding") == Some(STRUCTURED_ENCODINGS);
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
@@ -368,11 +372,10 @@ async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp 
         }
         let mut reply = jsobj! {"values" => Value::from(full)};
         if !deltas.is_empty() { reply.set("chatBlocks", Value::from(deltas)); }
-        reply
+        packed_sync(&reply, fast)
     }).await;
-    let reply = packed(&response);
     ticket.finish("provided");
-    reply
+    response
 }
 
 /// `{expect, upserts, removes}` as sent; anything malformed is refused whole.
@@ -472,6 +475,7 @@ async fn apply_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Err(e) => return json_resp(400, jsobj! {"error" => e}),
     };
     let deltas = body.get("chatBlocks").clone();
+    let since = body.get("indexSince").as_str().filter(|c| uuid::Uuid::parse_str(c).is_ok()).map(str::to_owned);
     if !partial && !deltas.is_undefined() { return err_resp("chat blocks on legacy endpoint"); }
     drop(body);
     if partial {
@@ -487,7 +491,7 @@ async fn apply_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         // Reassemble and verify long histories off the storage queue. Apply
         // still checks the expected hashes, device and screen at commit.
         let Some(decoded) = s.blocking(move |_| chat_blocks::unpack(&bases, &deltas)).await else {
-            return json_resp(200, ApplyResult { ok: false, rev: String::new(), changed: Some(ids), refused: None }.to_value());
+            return json_resp(200, ApplyResult { ok: false, rev: String::new(), changed: Some(ids), refused: None, after: None }.to_value());
         };
         for (id, room) in decoded {
             let Some(upsert) = change.upserts.get_mut(&id) else { return err_resp("unbound chat block") };
@@ -507,7 +511,10 @@ async fn apply_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let ticket = s.track(device.get("deviceId").as_str().unwrap_or(""), activity::Flow::Receive, activity::Batch::change(&change), false);
     // Only other devices' open-chat rows: nothing on screen changed here.
     let rows_only = n_rm == 0 && is_other_devices_rows(change.upserts.keys(), &s.device_id);
-    let result = match with_store(&s, move |h| store::apply(h, change)).await {
+    let (result, projection) = match with_store(&s, move |h| {
+        let applied = h.apply_snapshot(change)?;
+        Ok((applied, h.projected.clone()))
+    }).await {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -522,7 +529,21 @@ async fn apply_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         };
         s.blocking(move |s| s.record_history(entry)).await;
     }
-    json_resp(200, result.to_value())
+    let mut reply = result.to_value();
+    if let (Some(since), Some(index)) = (since, result.after) {
+        let peer = device.get("deviceId").as_str().unwrap_or("");
+        let frames = s.cache.lock_or_reset().exchange.issue(peer, &since, &index);
+        if frames.0.is_some() {
+            // Reuse the normal, validated cursor format. Large first transfers
+            // and old clients keep the separate, compressed index request.
+            return s.blocking(move |_| {
+                let delta = wire::encode(&index, Some(frames), projection.as_deref());
+                if delta.has("from") { reply.set("index", delta); }
+                packed(&reply)
+            }).await;
+        }
+    }
+    json_resp(200, reply)
 }
 
 pub(super) fn local_blobs(s: &Sync) -> LocalBlobs {

@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">웹에서 바로 시작</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">내려받기</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.1">1.6.1 변경점</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.2">1.6.2 변경점</a> ·
   <a href="docs/ko/post-tools.md">사용법</a> ·
   <a href="docs/ko/risuregion.md">RisuRegion</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">문제 신고</a><br />
@@ -29,11 +29,11 @@
 
 [설치](#설치와-첫-대화) · [기기 연결](#폰과-pc에서-이어-쓰기) · [긴 대화](#긴-대화와-무거운-봇) · [백업](#업데이트와-백업) · [빌드](#소스에서-빌드)
 
-## 1.6.1에서 달라진 점
+## 1.6.2에서 달라진 점
 
-- **종 아이콘 → 톱니바퀴**에서 알림 종류마다 목록에 남길지, 숫자 배지와 팝업을 표시할지 정할 수 있습니다. 생성 완료 알림만 5분 뒤에 지우고 오류는 남겨 보세요.
-- **[개인용 웹 서버](docs/ko/web.md)**의 홈이나 알림창에서 **RisuPost Web**을 누르면 서버와 웹 화면의 버전을 따로 확인할 수 있습니다. 새 정식 버전이 나오면 알림을 받습니다.
-- **Linux ARM64**용 개인 웹 서버도 제공합니다. 압축을 풀고 `risupost-web`과 `dist.zip`을 같은 폴더에 두세요.
+- **대화방을 열어 둬도 저장이 끝나면 전송합니다.** 두 기기를 모두 업데이트하고 [자동 동기화](docs/ko/mobile-handoff.md)를 켜세요. 받는 기기가 홈에 있으면 새 답변을 받을 수 있습니다. 양쪽에서 편집한 경우에는 저장을 확인한 뒤 합칩니다.
+- **기기를 바꿔도 읽던 내용이 남습니다.** 상대 기기에서 활성화하면 이전 화면에서 전환 당시 내용을 읽거나 복사할 수 있습니다. 다시 편집하려면 **여기서 활성화**를 누르세요.
+- **UI 배율을 올려도 메시지 입력창과 전송 버튼이 보입니다.** New UI와 기존 UI에서 창 크기, 키보드 높이와 배율을 함께 반영합니다.
 
 ## 이어 쓰기
 
@@ -93,7 +93,7 @@ Mac 앱은 임시 서명(ad hoc)으로 빌드하며 Apple의 개발자 ID 서명
 3. **캐릭터를 엽니다.** 직접 만들거나 카드 PNG·`.charx`를 창에 끌어 놓습니다. `.risum` 모듈과 `.risup` 프리셋도 가져올 수 있습니다. Windows에서는 연결된 파일을 두 번 눌러도 됩니다.
 4. **첫 메시지를 보냅니다.** 답변 생성 중 홈이나 다른 채팅으로 이동해도 진행 카드에서 상태와 단어 수를 확인하고 멈출 수 있습니다. 카드를 끌어 옮기거나 접어 두세요.
 
-새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.6.1_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
+새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.6.2_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
 
 <details>
 <summary>PC와 폰에서 홈·채팅 화면 보기</summary>

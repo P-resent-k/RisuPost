@@ -52,13 +52,18 @@ async function restoreDestination() {
         dest = JSON.parse(raw)
         if (!dest?.chaId || !dest.chatId || !(Date.now() - dest.at < 120_000)) return
     } catch { return }
+    await openDestination(dest)
+}
+
+export async function openDestination(dest: Target, ready: () => boolean = () => true) {
     const { changeChar } = await import('../characters')
     const index = DBState.db.characters.findIndex(c => c?.chaId === dest.chaId && !c.trashTime)
     const character = DBState.db.characters[index]
     const chat = character?.chats.findIndex(c => c?.id === dest.chatId) ?? -1
-    if (chat < 0 || screenRest.resting) return
+    if (chat < 0 || screenRest.resting || !get(loadedStore) || !ready()) return false
     character.chatPage = chat
     changeChar(index, { reseter() { settingsOpen.set(false); CharEmotion.set({}) } })
+    return true
 }
 
 export function startContinueTracking() {

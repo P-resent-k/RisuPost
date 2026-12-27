@@ -763,6 +763,34 @@ async fn dates_only_real_changes_made_here() {
 }
 
 #[tokio::test]
+async fn saved_open_chat_is_one_way_on_either_side_and_never_resolves_conflicts() {
+    use super::super::reconcile::Side;
+    for source in [Side::Local, Side::Remote] {
+        let clock: Clock = Arc::new(AtomicI64::new(1000));
+        let (a, b) = paired(&clock).await;
+        let (sender, receiver) = if source == Side::Local { (&a, &b) } else { (&b, &a) };
+        let opts = SyncOpts {
+            auto: Some(5000.), send_only: Some(source), ready: Some(Arc::new(|| true)), ..Default::default()
+        };
+        sender.edit(&["temperature"], |t| *t = Value::Num(17.));
+        let original = s(&sender.db());
+        sync_once(&a, &b, &opts).await.unwrap();
+        assert_eq!(receiver.db().get("temperature").as_f64(), Some(17.));
+        assert_eq!(s(&sender.db()), original);
+
+        receiver.edit(&["temperature"], |t| *t = Value::Num(28.));
+        for both_changed in [false, true] {
+            if both_changed { sender.edit(&["temperature"], |t| *t = Value::Num(30.)); }
+            let before = (s(&a.db()), s(&b.db()));
+            let err = sync_once(&a, &b, &opts).await.err().expect("must wait");
+            assert_eq!(err.code.as_deref(), Some("SYNC_NOT_READY"));
+            assert_eq!(err.side.as_deref(), Some(source.name()));
+            assert_eq!((s(&a.db()), s(&b.db())), before);
+        }
+    }
+}
+
+#[tokio::test]
 async fn refuses_to_write_when_the_screens_say_no() {
     let clock: Clock = Arc::new(AtomicI64::new(1000));
     let (a, b) = paired(&clock).await;

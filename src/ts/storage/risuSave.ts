@@ -1036,6 +1036,32 @@ export class RisuSavePatcher {
         return this.lastSyncedDb ?? null
     }
 
+    /** A peer changed only existing chat stubs. Rehash just their owners,
+     * keeping old baseline objects immutable for rebase and diagnostics. */
+    acceptRoomOutlines(previous: any, changed: Map<number, any>, counters?: Database['statics']) {
+        if (!previous || previous !== this.lastSyncedDb || !changed.size) return false
+        const characters = previous.characters.slice()
+        const prepared: { id: string, hash: number, json: string }[] = []
+        for (const [index, owner] of changed) {
+            const id = owner.chaId
+            if (!id || characters[index]?.chaId !== id || !Object.hasOwn(this.hashBlocks, id)
+                || Object.hasOwn(previous, id)) return false
+            characters[index] = owner
+            prepared.push({ id, hash: calculateHash(owner), json: JSON.stringify(owner) })
+        }
+        this.lastSyncedDb = { ...previous, characters }
+        if (counters) {
+            this.lastSyncedDb.statics = { ...counters }
+            this.hashBlocks.statics = calculateHash(counters)
+            this.lastRootKeyJsons.set('statics', JSON.stringify(counters))
+        }
+        for (const { id, hash, json } of prepared) {
+            this.hashBlocks[id] = hash
+            this.lastCharJsons.set(id, json)
+        }
+        return true
+    }
+
     /** chaIds whose body changed against the baseline in the last set(). */
     changedCharacterIdsOfLastSet(): string[] {
         return [...this.lastChangedCharacterIds]

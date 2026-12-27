@@ -89,6 +89,7 @@ impl ServerHost<'_> {
         .map_err(|e| format!("Cannot commit sync: {e}"))?;
         if document {
             self.sync.state.session_lock.revoke_all();
+            self.sync.vol.lock_or_recover().home_delta = None;
         }
         self.sync.notify_ui();
         self.sync.notify_peers();

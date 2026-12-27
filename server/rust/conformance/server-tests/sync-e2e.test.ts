@@ -1240,13 +1240,21 @@ describe('two servers', () => {
     }, 120_000)
 
     it('keeps a chat written on one device while the other deactivated its character', async () => {
+        // Keep the phone in the chat until its save is complete. Otherwise a
+        // /watch wake can legitimately apply the archive to an idle home screen
+        // between readChat and writeChat and the fixture never makes the edit.
+        await phone.present('other')
         await home.deactivate('bob')
+        await phone.run()
+        expect((await phone.readDb()).characters.map((c: any) => c.chaId)).toContain('bob')
         const chat = await phone.readChat('bob', 'b1')
         chat.message.push({ role: 'user', data: 'written on the phone meanwhile' })
         await phone.writeChat('bob', 'b1', chat)
 
+        await phone.present('home')
         const report = await phone.run()
-        expect(report.diverged).toBe(0)
+        if (report) expect(report.diverged).toBe(0)
+        expect((await phone.json('/api/sync/status')).body.peers[0].lastError).toBeNull()
         for (const device of [home, phone]) {
             const db = await device.readDb()
             expect(db.characters.map((c: any) => c.chaId)).not.toContain('bob')

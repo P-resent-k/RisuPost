@@ -2,6 +2,34 @@ import { describe, expect, it, vi } from 'vitest'
 import { DataEpoch } from './dataEpoch'
 
 describe('sync during the first load', () => {
+    it('only advances an installed view by a single confirmed update', () => {
+        const e = new DataEpoch()
+        e.database('3')
+        expect(e.acceptUpdate(4)).toBe(false)
+        e.observe(4)
+        expect(e.acceptUpdate(4)).toBe(true)
+        expect(e.isLoaded(4)).toBe(true)
+        e.observe(5)
+        e.observe(6)
+        expect(e.acceptUpdate(5)).toBe(false)
+        expect(e.acceptUpdate(6)).toBe(false)
+    })
+    it('does not reuse a stale screen, a later rebase read, or a guessed baseline', () => {
+        const e = new DataEpoch(5)
+        e.observe(5)
+        expect(e.isLoaded(5)).toBe(false)
+        e.database('5')
+        expect(e.isLoaded(5)).toBe(true)
+        e.listen(() => {})
+        e.observe(6)
+        e.database('6')
+        expect(e.isLoaded(5)).toBe(false)
+        expect(e.isLoaded(6)).toBe(false)
+        const old = new DataEpoch()
+        old.database(null)
+        old.observe(0)
+        expect(old.isLoaded(0)).toBe(false)
+    })
     it('reports a change before the first status instead of treating it as the boot version', () => {
         const e = new DataEpoch()
         const show = vi.fn()

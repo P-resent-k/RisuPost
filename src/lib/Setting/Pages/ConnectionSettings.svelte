@@ -62,7 +62,7 @@
         if (busy || !status) return
         busy = true
         try {
-            await syncApi('/api/sync/run', {})
+            await syncApi('/api/sync/run?quick=1', {})
             await refreshDeviceSync()
         } catch { notifyError(ko ? '연결 상태를 확인한 뒤 다시 시도하세요.' : 'Check your connection and try again.') }
         finally { busy = false }

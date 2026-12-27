@@ -203,6 +203,36 @@ impl SessionLock {
         self.lock().active.as_ref().and_then(|a| a.id.clone())
     }
 
+    /// Keep a loaded home screen only if it has missed no writes and does
+    /// not displace another holder. A new database read is required otherwise.
+    pub fn keep_current(&self, id: &str) -> bool {
+        let mut s = self.lock();
+        if id.is_empty() || s.running != 0 { return false; }
+        let Some(boot) = s.boot(id).filter(|b| *b > 0) else { return false; };
+        let Some(active) = s.active.as_mut() else { return false; };
+        if let Some(holder) = active.id.as_deref() {
+            return holder == id;
+        }
+        if boot <= active.last_write_at { return false; }
+        *active = Active { id: Some(id.to_owned()), last_write_at: (self.now)() };
+        true
+    }
+
+    /// Equivalent to a fresh read after a peer write. Called only after the
+    /// screen has acknowledged the exact replacement view under storage_queue.
+    /// Never displace a writer, or create a registration for an unknown tab.
+    pub(crate) fn acknowledge_view(&self, id: &str) -> bool {
+        let mut s = self.lock();
+        let now = (self.now)();
+        if id.is_empty() || s.running != 0 || !s.active.as_ref().is_some_and(|a| a.id.is_none() && a.last_write_at < now) {
+            return false;
+        }
+        let Some((_, boot)) = s.boots.iter_mut().find(|(k, _)| k == id) else { return false; };
+        if *boot == 0 { return false; }
+        *boot = now;
+        true
+    }
+
     /// 'active' | 'stale' | 'free' | 'unknown' | 'fresh'
     pub fn peek(&self, id: &str) -> &'static str {
         if id.is_empty() {
@@ -233,6 +263,46 @@ mod tests {
     }
     fn tick() {
         CLOCK.fetch_add(10, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn acknowledging_view_only_refreshes_a_registered_reader() {
+        let lock = SessionLock::new();
+        lock.register("home", false);
+        assert!(!lock.acknowledge_view("home"));
+        lock.revoke_all();
+        lock.lock().active.as_mut().unwrap().last_write_at = 1;
+        assert!(!lock.acknowledge_view("unknown"));
+        lock.write_started();
+        assert!(!lock.acknowledge_view("home"));
+        lock.write_ended();
+        assert!(lock.acknowledge_view("home"));
+        assert_eq!(lock.active_id(), None);
+        assert_eq!(lock.peek("home"), "fresh");
+        assert!(lock.claim("another"));
+        assert!(!lock.acknowledge_view("home"));
+    }
+
+    #[test]
+    fn keep_current_never_displaces_a_writer_or_revives_a_stale_screen() {
+        let l = SessionLock::new();
+        assert!(!l.keep_current("unknown"));
+        l.register("A", false);
+        assert!(l.keep_current("A"));
+        l.register("B", false);
+        assert!(!l.keep_current("B"));
+        l.write_started();
+        assert!(!l.keep_current("A"));
+        l.write_ended();
+        l.revoke_all();
+        assert!(!l.keep_current("A"));
+        l.register("late", true);
+        assert!(!l.keep_current("late"));
+        let mut state = l.lock();
+        state.active.as_mut().unwrap().last_write_at = 1;
+        drop(state);
+        assert!(l.keep_current("B"));
+        assert_eq!(l.active_id().as_deref(), Some("B"));
     }
 
     #[test]

@@ -42,7 +42,9 @@
         return open.find(q => !q.snoozed) ?? null;
     });
 
-    const showPrompt = $derived(!!question || (screenRest.resting && !screenRest.browsing) || screenRest.switching);
+    const showRest = $derived(screenRest.switching ||
+        (screenRest.resting && !screenRest.browsing && (!screenRest.readOnly || screenRest.optionsOpen || !!screenRest.issue)));
+    const showPrompt = $derived(!!question || showRest);
     $effect(() => {
         if (showPrompt && syncActivity.open) syncActivity.open = false;
     });
@@ -228,7 +230,7 @@
     </ShDialog>
 {/if}
 
-{#if ((screenRest.resting && !screenRest.browsing) || screenRest.switching) && !question}
+{#if showRest && !question}
     <ShDialog open tier="top" size="sm" closable={false} closeOnEscape={false} closeOnOutsideClick={false}
         overlayClass="bg-bgcolor/90 backdrop-blur-sm" ariaLabel={text.current.screenRestTitle}>
         <div class="flex flex-col items-center gap-4 px-2 py-3 text-center" data-testid="screen-resting">
@@ -282,6 +284,9 @@
                         {:else}
                             <ShButton variant="ghost" onclick={() => {confirmLocal = true}}>{text.current.handoffLocal}</ShButton>
                         {/if}
+                    {/if}
+                    {#if screenRest.readOnly && !screenRest.issue}
+                        <ShButton variant="outline" onclick={() => { screenRest.optionsOpen = false }}>{text.current.backToReading}</ShButton>
                     {/if}
                     <ShButton variant="outline" onclick={() => { confirmLocal = false; browseInactive() }}>{text.current.browseInactive}</ShButton>
                 </div>

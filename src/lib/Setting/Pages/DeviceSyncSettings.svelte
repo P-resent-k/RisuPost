@@ -645,7 +645,7 @@
         }
     }
 
-    async function syncNow() {
+    async function syncNow(rescanFiles = false) {
         syncing = true;
         try {
             if (!(await flushSaves())) {
@@ -656,7 +656,7 @@
             }
             syncActivity.manual = true;
             showSyncActivity();
-            const result = await api("/api/sync/run", {});
+            const result = await api(rescanFiles ? "/api/sync/run" : "/api/sync/run?quick=1", {});
             await refresh();
             if (result.data?.code === "SYNC_PAUSED") notifyError(text.syncPausedNow);
             else if (!result.ok || result.data?.ok === false) {
@@ -768,7 +768,10 @@
                             <ShButton size="sm" variant="outline" onclick={showSyncActivity}>{text.activity.button}</ShButton>
                         {/if}
                         {#if peers.length > 0}
-                            <ShButton size="sm" onclick={syncNow} disabled={syncing || isSyncingNow || !!paused}>
+                            <ShButton size="sm" variant="outline" onclick={() => syncNow(true)} disabled={syncing || isSyncingNow || !!paused}>
+                                {ko ? "파일까지 다시 확인" : "Recheck all files"}
+                            </ShButton>
+                            <ShButton size="sm" onclick={() => syncNow()} disabled={syncing || isSyncingNow || !!paused}>
                                 <RefreshCwIcon size={15} class={syncing || isSyncingNow ? "animate-spin" : ""} />
                                 {isSyncingNow ? (ko ? "동기화 중…" : "Syncing…") : text.syncNow}
                             </ShButton>

@@ -2661,6 +2661,8 @@ export const languageKorean = {
     inactiveHere: "비활성 기기",
     inactiveWarning: "이 화면은 비활성 상태입니다. 대화를 계속 볼 수 있지만 편집 내용과 초안은 저장되거나 다른 기기에 반영되지 않을 수 있습니다.",
     browseInactive: "비활성 상태로 계속 사용",
+    readOnlySnapshot: "다른 기기에서 사용 중 · 전환 당시 내용을 읽는 중입니다.",
+    backToReading: "읽기 화면으로 돌아가기",
     downloadInactive: "임시 편집 다운로드",
     discardPreview: "활성화하면 최신 데이터로 다시 엽니다. 이 화면의 임시 편집과 입력 중인 글은 사라집니다. 필요한 내용은 먼저 복사하거나 임시 편집을 다운로드하세요. 계속할까요?",
     activationUnknown: "활성 상태 확인 중",
@@ -2753,10 +2755,10 @@ export const languageKorean = {
     questionRecentClose: "두 기기를 쓴 시각이 너무 가까워 어느 쪽이 최근인지 확실하지 않습니다",
     questionRecentMissing: "한쪽 기기를 마지막으로 쓴 시각을 알 수 없습니다",
     questionRecentChanged: "어느 기기가 더 최근인지 확실하지 않거나 바뀌었습니다. 다시 확인하세요.",
-    // 자동 동기화 (0.6.0): 두 기기가 모두 홈·동기화 화면에 있을 때
+    // 열려 있는 대화는 전송만 가능하며 양쪽 변경은 저장 확인 후 합칩니다.
     mode: "동기화 방식",
     modeAuto: "저장이 끝나면 자동으로 동기화",
-    modeAutoDesc: "모든 화면이 홈이나 기기 동기화에 있거나 앱을 내릴 때 저장이 끝나면 자동으로 맞춥니다. 두 기기에서 같은 항목을 바꾸면 최근 수정본을 쓰고 대화는 다른 버전도 사본으로 보관합니다.",
+    modeAutoDesc: "대화방을 열어 둬도 저장이 끝나면 보냅니다. 받을 기기는 홈이나 기기 동기화 화면에 두세요. 양쪽을 모두 편집했다면 두 기기에서 저장을 마친 뒤 합칩니다. 대화가 충돌하면 다른 버전도 사본으로 남깁니다.",
     modeAsk: "매번 묻기",
     modeAskDesc: "두 기기의 데이터가 다르면 먼저 어떻게 합칠지 물어봅니다(이전 버전의 방식).",
     relayMode: "서버만 켜져 있어도 동기화",
@@ -2775,13 +2777,13 @@ export const languageKorean = {
     stateStandby: "저장 확인을 기다리는 중",
     statusStandby: "기기 동기화: 상대 기기를 기다리는 중",
     standbyShort: (side: 'here' | 'there', why: 'busy' | 'none') => side === 'there'
-      ? (why === 'none' ? "대기 중(상대 기기 저장 확인 필요)" : "대기 중(상대가 대화 중)")
-      : "대기 중(이 기기의 다른 화면이 사용 중)",
+      ? (why === 'none' ? "상대 기기의 저장 확인 대기 중" : "상대 기기의 편집·저장 완료 대기 중")
+      : "이 기기의 편집·저장 완료 대기 중",
     standbyReason: (peer: string, side: 'here' | 'there', why: 'busy' | 'none') => side === 'there'
       ? (why === 'none'
         ? `${peer}의 저장 여부를 확인할 수 없습니다. 기기에서 앱을 열고 홈으로 돌아가 주세요.`
-        : `${peer}에서 대화나 편집을 마치고 홈으로 돌아가거나 앱을 내리면 저장 후 동기화합니다.`)
-      : `이 기기의 다른 화면에서 대화나 편집을 마치고 홈으로 돌아가 주세요.`,
+        : `${peer}에서 답변 생성과 저장이 끝나면 다시 확인합니다. 양쪽을 편집했다면 두 기기 모두 홈으로 돌아가 주세요.`)
+      : `이 기기에서 답변 생성과 편집이 끝날 때까지 기다립니다. 다른 기기의 변경을 받으려면 이 기기의 모든 화면을 홈으로 돌려주세요.`,
     historyAuto: "자동으로 맞춤",
     historyStandby: "화면을 기다리는 동안 파일만 주고받음",
     historyUncertain: (count: number) => `양쪽에서 너무 가까운 때에 바뀌어 순서를 확정하지 못한 ${count}개는 기본 규칙으로 합쳤습니다`,

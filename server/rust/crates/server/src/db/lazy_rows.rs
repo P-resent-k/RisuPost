@@ -6,6 +6,37 @@ use super::*;
 use crate::doc_rows::{self, row_key, RowSource};
 use crate::doc_store::PreparedDoc;
 
+// An ordinary send also changes the message count and the open time of
+// its owner. Require identical key order and shared subtrees everywhere
+// else. A moved room, new field, preset change etc. uses the full splitter.
+fn same_except(a: &Value, b: &Value, except: &[&str]) -> bool {
+    let (Some(a), Some(b)) = (a.as_obj(), b.as_obj()) else { return false };
+    !a.has_duplicate_keys() && !b.has_duplicate_keys() && a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|((key, x), (other, y))| {
+            key == other && (except.contains(&key.as_str()) || same_value(x, y))
+        })
+}
+
+fn changed_interactions(old: &Value, view: &Value, writes: &ChatStore) -> Option<HashMap<String, f64>> {
+    let mut changed = HashMap::new();
+    if old.ptr_eq(view) { return Some(changed); }
+    if !same_except(old, view, &["characters", "statics"]) { return None; }
+    let (before, after) = (old.get("characters"), view.get("characters"));
+    if before.ptr_eq(after) { return Some(changed); }
+    let (before, after) = (before.as_arr()?, after.as_arr()?);
+    if before.len() != after.len() { return None; }
+    for (a, b) in before.iter().zip(after.iter()) {
+        if a.ptr_eq(b) { continue; }
+        let id = b.get("chaId").as_str()?;
+        if !writes.contains_key(id) || !same_except(a, b, &["lastInteraction"]) { return None; }
+        let at = b.get("lastInteraction").as_f64()?;
+        if !at.is_finite() || at <= a.get("lastInteraction").as_f64()? || changed.insert(id.to_owned(), at).is_some() {
+            return None;
+        }
+    }
+    Some(changed)
+}
+
 pub(super) struct LazyRows {
     source: RowSource,
     outlines: ChatStore,
@@ -87,17 +118,17 @@ impl DbCtx {
         true
     }
 
-    /// A chat-content POST alone does not change the client view. Bind it
-    /// to the same on-disk row generation and merge stub fields exactly as
-    /// reassemble() does. Structural edits retain the existing full path.
+    /// Bind a chat-content POST and its optional send counters to the same
+    /// on-disk row generation and merge stub fields as reassemble() does.
     fn persist_room_edits(&self, st: &mut DbState, view: &Value) -> DbResult<bool> {
         let Some(lazy) = st.lazy_rows.as_mut() else { return Ok(false) };
         let Some(base) = st.rows_base.as_mut() else { return Ok(false) };
-        if !view.ptr_eq(&base.view) || base.gen != self.doc.generation() || lazy.writes.is_empty()
+        if base.gen != self.doc.generation() || lazy.writes.is_empty()
             || self.doc.kind() != DocKind::Rows(doc_rows::FORMAT) || self.doc.verifies_writes() {
             return Ok(false);
         }
         let Some(chars) = view.get("characters").as_arr() else { return Ok(false) };
+        let Some(times) = changed_interactions(&base.view, view, &lazy.writes) else { return Ok(false) };
         let mut edits = Vec::new();
         for (cha, rooms) in &lazy.writes {
             let Some(c) = chars.iter().find(|c| c.get("chaId").as_str() == Some(cha)) else { return Ok(false) };
@@ -107,11 +138,16 @@ impl DbCtx {
                     return Ok(false);
                 }
                 edits.push(doc_rows::RoomEdit {
-                    cha: cha.clone(), chat: chat.clone(), body: merge_chat_stub(stub, Some(body)), last_interaction: None,
+                    cha: cha.clone(), chat: chat.clone(), body: merge_chat_stub(stub, Some(body)), last_interaction: times.get(cha).copied(),
                 });
             }
         }
-        let Some(patch) = doc_rows::ChatPatch::prepare(&self.kv, &lazy.source, edits)? else { return Ok(false) };
+        let Some(mut patch) = doc_rows::ChatPatch::prepare(&self.kv, &lazy.source, edits)? else { return Ok(false) };
+        if patch.interactions != times { return Ok(false); }
+        if !same_value(base.view.get("statics"), view.get("statics"))
+            && !patch.include_counters(&self.kv, &lazy.source, view.get("statics"))? {
+            return Ok(false);
+        }
         self.kv.tx(|c| self.doc.write_chat_patch_in(c, &patch))?;
         // This patch was created from this very source under storage_queue.
         if !patch.advance(&mut lazy.source) { return Err("inconsistent local chat row source".into()); }
@@ -121,28 +157,55 @@ impl DbCtx {
         }
         lazy.writes.clear();
         base.gen = self.doc.generation();
+        base.view = view.clone();
         st.deferred_blob = None;
         Ok(true)
     }
 
     /// Advance a clean screen to a committed peer edit. Never rebind a
     /// screen with pending changes, an old generation or a different layout.
-    pub(crate) fn accept_peer_rooms(&self, st: &mut DbState, generation: u64, patch: &doc_rows::ChatPatch) -> bool {
-        if st.chat_store.is_some() || st.has_uncommitted_chats() { return false; }
-        let (Some(lazy), Some(base), Some(cache)) = (&mut st.lazy_rows, &mut st.rows_base, &st.cache) else { return false };
+    pub(crate) fn accept_peer_rooms(
+        &self, st: &mut DbState, generation: u64, patch: &doc_rows::ChatPatch,
+        body: impl Fn(&str, &str) -> Option<Value>,
+    ) -> bool {
+        if st.has_uncommitted_chats() || !st.retained_chats.is_empty() { return false; }
+        let (Some(base), Some(cache)) = (&mut st.rows_base, &st.cache) else { return false };
         if base.gen != generation || !cache.ptr_eq(&base.view) { return false; }
+        if st.lazy_rows.is_none() && st.chat_store.is_none() { return false; }
         let mut next = cache.clone();
+        if let Some(counters) = &patch.counters {
+            if !next.has("statics") { return false; }
+            next.set("statics", counters.clone());
+        }
         let Some(chars) = next.obj_mut().and_then(|o| o.get_mut("characters")).and_then(Value::arr_mut) else { return false };
         for (cha, chat, outline) in &patch.outlines {
             let Some(character) = chars.iter_mut().find(|c| c.get("chaId").as_str() == Some(cha)) else { return false };
             if let Some(at) = patch.interactions.get(cha) { character.set("lastInteraction", Value::Num(*at)); }
             let Some(rooms) = character.obj_mut().and_then(|o| o.get_mut("chats")).and_then(Value::arr_mut) else { return false };
             let Some(stub) = rooms.iter_mut().find(|ch| ch.get("id").as_str() == Some(chat)) else { return false };
-            let Some(slot) = lazy.outlines.get_mut(cha).and_then(|rooms| rooms.get_mut(chat)) else { return false };
-            *slot = outline.normalized();
-            *stub = chat_to_stub(slot);
+            let outline = outline.normalized();
+            *stub = chat_to_stub(&outline);
+            if let Some(lazy) = &mut st.lazy_rows {
+                let Some(slot) = lazy.outlines.get_mut(cha).and_then(|rooms| rooms.get_mut(chat)) else { return false };
+                *slot = outline;
+            }
+            // Small databases and previously opened rooms may already be
+            // decoded. Advance the disk baseline and the body together so
+            // the next local patch cannot reintroduce the old messages.
+            if let Some(store) = &mut st.chat_store {
+                let Some(slot) = store.get_mut(cha).and_then(|rooms| rooms.get_mut(chat)) else { return false };
+                let Some(original) = base.chats.get_mut(cha).and_then(|rooms| rooms.get_mut(chat)) else { return false };
+                let Some(replacement) = body(cha, chat) else { return false };
+                if !slot.ptr_eq(original) || replacement.get("id").as_str() != Some(chat) || !replacement.get("message").is_arr() {
+                    return false;
+                }
+                *original = replacement.clone();
+                *slot = replacement;
+            }
         }
-        if !patch.advance(&mut lazy.source) { return false; }
+        if let Some(lazy) = &mut st.lazy_rows {
+            if !patch.advance(&mut lazy.source) { return false; }
+        }
         base.gen = self.doc.generation();
         base.view = next.clone();
         st.deferred_blob = None;

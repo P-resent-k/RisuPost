@@ -25,18 +25,26 @@ function readUiScale(): number {
 
 export const uiScale = $state<{ current: number }>({ current: readUiScale() })
 
+export function uiLayoutWidth(viewportWidth: number) {
+    return viewportWidth * 100 / uiScale.current
+}
+
 export function applyUiScale(scale: number = uiScale.current) {
     if (typeof document === 'undefined') return
     const pct = parseUiScale(scale)
     const root = document.documentElement
     if (!root) return
-    ;(root.style as CSSStyleDeclaration & { zoom?: string }).zoom = pct === UI_SCALE_DEFAULT ? '' : `${pct}%`
+    // Keep viewport lengths on the unscaled root. CSS scales its contents only.
+    if (pct === UI_SCALE_DEFAULT) root.style.removeProperty('--rp-ui-scale')
+    else root.style.setProperty('--rp-ui-scale', String(pct / 100))
 }
 
 export function setUiScale(scale: number) {
     const next = parseUiScale(scale)
+    const changed = next !== uiScale.current
     uiScale.current = next
     applyUiScale(next)
+    if (changed && typeof window !== 'undefined') window.dispatchEvent(new Event('risupost-ui-scale'))
     try {
         if (next === UI_SCALE_DEFAULT) {
             localStorage.removeItem(UI_SCALE_KEY)

@@ -67,8 +67,18 @@ fn prioritize_lan_urls(known: &[String]) -> Vec<String> {
     ranked.into_iter().map(|(_, _, u)| u).collect()
 }
 
+fn prefer_verified_lan(paths: &mut [String], verified: &str) {
+    // A working 172.16/12 Wi-Fi address should not wait behind a dead
+    // 192.168/16 or Docker interface on every pass.
+    if lan_url_rank(verified) < 2 {
+        if let Some(i) = paths.iter().position(|url| url == verified) {
+            paths[..=i].rotate_right(1);
+        }
+    }
+}
+
 impl Sync {
-    fn warm_path(&self, id: &str, url: &str) -> bool {
+    pub(super) fn warm_path(&self, id: &str, url: &str) -> bool {
         let ttl = if url.starts_with("https://") { Duration::from_secs(60) } else { Duration::from_secs(45) };
         self.vol.lock_or_recover().verified.get(id)
             .is_some_and(|(u, at)| u == url && at.elapsed() < ttl)
@@ -76,8 +86,11 @@ impl Sync {
 
     pub(super) async fn connect(&self, peer: &Value) -> Result<Connection, SyncError> {
         let known = urls_of(peer);
-        let ordered = prioritize_lan_urls(&known);
+        let mut ordered = prioritize_lan_urls(&known);
         let id = peer.get("id").as_str().unwrap_or("");
+        if let Some(warm) = ordered.iter().find(|url| self.warm_path(id, url)).cloned() {
+            prefer_verified_lan(&mut ordered, &warm);
+        }
         let checks = ordered.iter().map(|url| {
             let remote = self.remote_for(peer, url);
             // Reuse verified identity on warm LAN paths (45s) and HTTPS (60s);
@@ -86,10 +99,10 @@ impl Sync {
             async move {
                 if !verified { remote.identify(id).await?; }
                 let answer = remote.version(PROBE_TIMEOUT).await?;
-                Ok((remote, answer))
+                Ok((remote, answer, verified))
             }
         }).collect();
-        let (remote, answer) = match race(checks).await {
+        let (remote, answer, reused) = match race(checks).await {
             Ok(value) => value,
             Err(e) => {
                 self.vol.lock_or_recover().verified.remove(id);
@@ -97,9 +110,11 @@ impl Sync {
             }
         };
         let url = &remote.url;
-        // Refresh verified timestamp on every successful probe so warm LAN paths
-        // stay warm across 30s intervals without extra /hello RTTs.
-        self.vol.lock_or_recover().verified.insert(id.to_string(), (url.clone(), Instant::now()));
+        // Only a real identity check renews the lease. Repeated data traffic
+        // must not keep an old LAN address verified forever.
+        if !reused {
+            self.vol.lock_or_recover().verified.insert(id.to_string(), (url.clone(), Instant::now()));
+        }
         let mut all = vec![Value::from(url.as_str())];
         all.extend(str_vals(&known));
         all.extend(str_vals(&answer.addresses));
@@ -180,6 +195,15 @@ mod tests {
             else { Err(SyncError::offline("offline")) }
         }).collect();
         assert_eq!(race(paths).await.unwrap_err().code.as_deref(), Some("PROTOCOL_MISMATCH"));
+    }
+
+    #[test]
+    fn a_verified_private_route_beats_a_dead_bridge_but_an_overlay_does_not() {
+        let mut paths = vec!["http://192.168.1.1".to_owned(), "http://172.17.1.5".to_owned(), "https://100.70.1.4".to_owned()];
+        prefer_verified_lan(&mut paths, "http://172.17.1.5");
+        assert_eq!(paths[0], "http://172.17.1.5");
+        prefer_verified_lan(&mut paths, "https://100.70.1.4");
+        assert_eq!(paths[0], "http://172.17.1.5");
     }
 
     #[test]

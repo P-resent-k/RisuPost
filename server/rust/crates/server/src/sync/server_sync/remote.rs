@@ -51,6 +51,7 @@ pub(super) struct VersionAnswer {
     pub(super) offers_draft: bool,
     pub(super) version: Value,
     pub(super) can_sync: bool,
+    pub(super) send_only: Option<bool>,
     pub(super) revision: Option<u64>,
     pub(super) active: Value,
     pub(super) received: bool,
@@ -103,12 +104,16 @@ impl Remote {
         if path != "/api/sync/hello" {
             req = req.header(TOKEN_HEADER, self.token.as_str());
         }
-        if path == "/api/sync/version" { req = req.header("x-risu-chat-blocks", "1").header("x-risu-handoff-draft", "1"); }
-        // Avoid wasting pure-Rust Brotli CPU on already-compressed media blobs,
-        // and prefer fast gzip over Brotli q4 on structured sync responses.
+        if path == "/api/sync/version" {
+            req = req.header("x-risu-chat-blocks", "1").header("x-risu-handoff-draft", "1").header("x-risu-send-only", "1");
+        }
+        // Don't compress media. Prefer fast zstd for chat batches and
+        // indexes, with gzip available from older devices.
         if path == "/api/sync/blobs/read" {
             req = req.header("accept-encoding", "identity");
-        } else if matches!(path, "/api/sync/index" | "/api/sync/entities" | "/api/sync/blobs") {
+        } else if matches!(path, "/api/sync/index" | "/api/sync/entities") {
+            req = req.header("accept-encoding", STRUCTURED_ENCODINGS);
+        } else if path == "/api/sync/blobs" {
             req = req.header("accept-encoding", "gzip");
         }
         let mut sent = 0usize;
@@ -237,6 +242,7 @@ impl Remote {
             drafts: a.get("draftTransfer").as_f64() == Some(1.0),
             offers_draft: a.get("draftOffered").as_bool() == Some(true),
             can_sync: a.get("canSync").as_bool().unwrap_or_else(|| a.get("screen").as_str() == Some("ready")),
+            send_only: a.get("sendOnly").as_bool(),
             active: a.get("activeDevice").clone(),
             received: a.get("handoffReady").as_bool() == Some(true),
             revision: a.get("watchRevision").as_f64().map(|n| n as u64),
@@ -304,19 +310,48 @@ impl Remote {
     }
 
     async fn entities_with_timeout(&self, ids: Vec<String>, timeout: Duration, retry_delays_ms: &[u64]) -> Result<IndexMap<String, Value>, SyncError> {
+        let sizes = self.previous_frame().map(|f| f.sizes);
+        self.fetch_batches(ids, timeout, retry_delays_ms, sizes.as_deref()).await
+    }
+
+    async fn fetch_batches(
+        &self, ids: Vec<String>, timeout: Duration, retry_delays_ms: &[u64], sizes: Option<&HashMap<String, usize>>,
+    ) -> Result<IndexMap<String, Value>, SyncError> {
         if ids.is_empty() {
             return Ok(IndexMap::new());
         }
         let total = ids.len() as f64;
-        let mut queue: std::collections::VecDeque<Vec<String>> = entity_chunks(&ids, self.previous_frame().as_ref().map(|f| f.sizes.as_ref())).into();
+        let mut queue: std::collections::VecDeque<_> = entity_chunks(&ids, sizes).into_iter().map(|ids| (ids, None)).collect();
         let mut all = IndexMap::with_capacity(ids.len());
         let mut done = 0usize;
         let mut consecutive_timeout_splits = 0usize;
         let mut consecutive_size_splits = 0usize;
         let mut total_timeout_splits = 0usize;
-        while let Some(chunk) = queue.pop_front() {
-            let fetching = self.track(activity::Flow::Receive, activity::Batch::requested(&chunk), true);
-            match self.fetch_entity_chunk_with_timeout(&chunk, timeout, retry_delays_ms).await {
+        // One batch of read-ahead only for measured, small rooms. Never
+        // double up unknown sizes, large block bases or a retry after a
+        // split. No detached tasks survive cancellation. Consume results
+        // in request order, including when the first batch must split.
+        let measured = |chunk: &[String]| chunk.iter().all(|id| {
+            sizes.and_then(|m| m.get(id)).is_some_and(|n| *n > 0 && *n < chat_blocks::MIN)
+        });
+        let mut parallel = sizes.is_some() && queue.len() > 1;
+        let fetch = async |chunk: &[String]| {
+            let ticket = self.track(activity::Flow::Receive, activity::Batch::requested(chunk), true);
+            (ticket, self.fetch_entity_chunk_with_timeout(chunk, timeout, retry_delays_ms).await)
+        };
+        while let Some((chunk, pending)) = queue.pop_front() {
+            let (fetching, result) = if let Some(fetched) = pending {
+                fetched
+            } else if let Some((next, slot)) = queue.front_mut()
+                .filter(|(next, ready)| parallel && ready.is_none() && measured(&chunk) && measured(next)) {
+                let (first, second) = tokio::join!(fetch(&chunk), fetch(next));
+                *slot = Some(second);
+                first
+            } else {
+                fetch(&chunk).await
+            };
+            if result.is_err() { parallel = false; }
+            match result {
                 Ok(part) => {
                     fetching.dismiss();
                     consecutive_timeout_splits = 0;
@@ -337,8 +372,8 @@ impl Remote {
                     let right = chunk[mid..].to_vec();
                     let left = chunk[..mid].to_vec();
                     log::warn!("[Sync] entity chunk ({} items) hit size error ({}); splitting into {} + {}", chunk.len(), e.message, left.len(), right.len());
-                    queue.push_front(right);
-                    queue.push_front(left);
+                    queue.push_front((right, None));
+                    queue.push_front((left, None));
                 }
                 Err(e)
                     if chunk.len() > 1
@@ -353,8 +388,8 @@ impl Remote {
                     let right = chunk[mid..].to_vec();
                     let left = chunk[..mid].to_vec();
                     log::warn!("[Sync] entity chunk ({} items) timed out ({}); splitting into {} + {}", chunk.len(), e.message, left.len(), right.len());
-                    queue.push_front(right);
-                    queue.push_front(left);
+                    queue.push_front((right, None));
+                    queue.push_front((left, None));
                 }
                 Err(e) => return Err(e),
             }
@@ -433,7 +468,7 @@ fn apply_message(change: Change, known: Value) -> (&'static str, Value) {
 }
 
 impl SyncSide for Remote {
-    async fn check_automatic(&self) -> Result<(), SyncError> {
+    async fn check_automatic(&self, sending_only: bool) -> Result<(), SyncError> {
         // Older peers ignore this query and reply with the usual version
         // object, which contains the same policy fields.
         let v = self.call("/api/sync/version?automatic=1", reqwest::Method::GET, Body::None, PROBE_TIMEOUT).await?;
@@ -446,7 +481,8 @@ impl SyncSide for Remote {
         if v.get("ask").as_bool() != Some(false) {
             return Err(SyncError::coded("Sync now requires confirmation.", "SYNC_MODE_CHANGED"));
         }
-        if !v.get("canSync").as_bool().unwrap_or_else(|| v.get("screen").as_str() == Some("ready")) {
+        let ready = v.get("canSync").as_bool().unwrap_or_else(|| v.get("screen").as_str() == Some("ready"));
+        if !(ready || (sending_only && v.get("sendOnly").as_bool() == Some(true))) {
             let mut error = SyncError::coded("The other device is busy.", "SYNC_NOT_READY");
             error.side = Some("remote".into());
             return Err(error);
@@ -508,18 +544,39 @@ impl SyncSide for Remote {
         } else {
             HEAVY_REQUEST_TIMEOUT
         };
-        let (path, body) = if known.is_obj() || change.upserts.len() + change.removes.len() >= 50 {
+        let previous = if change.upserts.len() + change.removes.len() < 50 { self.previous_frame() } else { None };
+        let (path, mut body) = if known.is_obj() || change.upserts.len() + change.removes.len() >= 50 {
             tokio::task::spawn_blocking(move || apply_message(change, known)).await.map_err(|e| SyncError::new(e.to_string()))?
         } else {
             apply_message(change, known)
         };
+        if let Some(frame) = &previous {
+            body.set("indexSince", Value::from(frame.cursor.as_str()));
+        }
         let v = self.call(path, reqwest::Method::POST, Body::Packed(body), apply_timeout).await?;
         ticket.applied(v.get("ok").truthy());
+        let mut after = None;
+        if v.get("ok").truthy() && previous.is_some() && v.get("index").has("from") {
+            let value = v.get("index").clone();
+            let peer = self.peer_id.clone();
+            // A missing, malformed or stale optional delta falls back to
+            // the normal GET. Never resend the committed write.
+            if let Ok(Ok((index, frame))) = tokio::task::spawn_blocking(move || wire::decode(&value, peer.as_deref(), previous)).await {
+                if index.snapshot.is_some() && Some(index.rev.as_str()) == v.get("rev").as_str() {
+                    if let Some(sync) = self.local.as_ref().and_then(Weak::upgrade) {
+                        sync.cache.lock_or_reset().exchange.receive(&index.device_id, frame);
+                        sync.touch_cache();
+                    }
+                    after = Some(index);
+                }
+            }
+        }
         Ok(ApplyResult {
             ok: v.get("ok").truthy(),
             rev: crate::jsjson::to_js_string(v.get("rev")),
             changed: v.get("changed").as_arr().map(|a| a.iter().map(crate::jsjson::to_js_string).collect()),
             refused: v.get("refused").as_str().map(str::to_string),
+            after,
         })
     }
     async fn set_base(&self, _peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
@@ -677,6 +734,61 @@ mod update_tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn measured_batches_overlap_and_a_split_does_not_reorder_or_repeat_the_next_batch() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let app = Router::new().route("/api/sync/entities", post(move |headers: axum::http::HeaderMap, bytes: bytes::Bytes| {
+            let barrier = barrier.clone();
+            let seen = record.clone();
+            async move {
+                let body = crate::risusave::unpack(&bytes, false).unwrap();
+                let ids = body.get("ids").as_arr().unwrap();
+                let first = ids[0].as_str().unwrap();
+                seen.lock_or_recover().push((first.to_owned(), ids.len()));
+                if ids.len() == 16 {
+                    // The second measured batch must start before the
+                    // first responds, even on a single-threaded runtime.
+                    barrier.wait().await;
+                    if first == "chat:c:0" { return express::error(413, "split"); }
+                }
+                let mut values = Obj::new();
+                for id in ids {
+                    let key = id.as_str().unwrap();
+                    values.insert(key, Value::from(format!("{key}{}", "reply".repeat(256))));
+                }
+                let result = packed_sync(&jsobj! {"values" => Value::from(values)},
+                    header_str(&headers, "accept-encoding") == Some(STRUCTURED_ENCODINGS));
+                assert_eq!(header_str(result.headers(), "content-encoding"), Some("zstd"));
+                result
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_hold, remote) = test_remote(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let ids: Vec<_> = (0..32).map(|n| format!("chat:c:{n}")).collect();
+        let sizes = ids.iter().cloned().map(|id| (id, 128 * 1024)).collect();
+        let loaded = remote.fetch_batches(ids.clone(), Duration::from_secs(4), &[], Some(&sizes)).await.unwrap();
+        server.abort();
+        assert_eq!(loaded.keys().collect::<Vec<_>>(), ids.iter().collect::<Vec<_>>());
+        for id in ids {
+            assert_eq!(loaded[&id].as_str(), Some(format!("{id}{}", "reply".repeat(256)).as_str()));
+        }
+        let requests = seen.lock_or_recover();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.iter().filter(|(id, _)| id == "chat:c:16").count(), 1);
+    }
+
+    #[test]
+    fn compression_is_negotiated_and_small_changes_stay_plain() {
+        let large = jsobj! {"messages" => "abc".repeat(4096)};
+        for (value, fast) in [(large, false), (jsobj! {"messages" => "small"}, true)] {
+            let response = packed_sync(&value, fast);
+            assert!(!response.headers().contains_key("content-encoding"));
+        }
     }
 
     #[tokio::test]

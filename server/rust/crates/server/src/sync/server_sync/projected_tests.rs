@@ -182,6 +182,57 @@ fn undo_replaces_only_different_rows_and_restores_the_exact_snapshot() {
 }
 
 #[test]
+fn room_only_patch_may_include_a_peer_pointer_but_never_our_own() {
+    let (ctx, db) = database();
+    let projection = project(&ctx).unwrap();
+    let id = "chat:c/가%:room/3%";
+    let mut change = Change::default();
+    let mut body = decompose(&db)[id].clone();
+    body.set("note", "new".into());
+    change.upserts.insert(id.into(), Upsert { v: body, t: None, m: None });
+    change.upserts.insert("device:phone".into(), Upsert { v: jsobj! {"chaId" => "c/가%"}, t: None, m: None });
+    let patch = projection.chat_patch(&ctx, &change, "desktop").unwrap().unwrap();
+    assert_eq!(patch.outlines.len(), 1);
+    assert!(projection.chat_patch(&ctx, &change, "phone").unwrap().is_none());
+    change.upserts.insert("device:".into(), Upsert { v: Value::Null, t: None, m: None });
+    assert!(projection.chat_patch(&ctx, &change, "desktop").unwrap().is_none());
+}
+
+#[test]
+fn materialized_home_advances_the_body_and_preserves_it_across_a_local_save() {
+    let (ctx, db) = database();
+    ctx.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+    let mut st = DbState::default();
+    assert!(ctx.load_cache_if_missing(&mut st, false).unwrap());
+    ctx.ensure_chat_store(&mut st).unwrap();
+    let original = decompose(&db);
+    let id = "chat:c/가%:room/3%";
+    let mut body = original[id].clone();
+    body.set("name", "renamed on phone".into());
+    body.set("message", Value::from(vec![jsobj! {"role" => "user", "data" => "arrived"}]));
+    let mut change = Change::default();
+    change.upserts.insert(id.into(), Upsert { v: body.clone(), t: None, m: None });
+    change.last_interaction.insert("c/가%".into(), 42.);
+    let patch = project(&ctx).unwrap().chat_patch(&ctx, &change, "desktop").unwrap().unwrap();
+    let generation = ctx.doc.generation();
+    ctx.kv.tx(|c| ctx.doc.write_chat_patch_in(c, &patch)).unwrap();
+    assert!(ctx.accept_peer_rooms(&mut st, generation, &patch, |_, _| Some(body.clone())));
+    assert!(!ctx.accept_peer_rooms(&mut st, generation, &patch, |_, _| None));
+    let mut view = st.cache.as_ref().unwrap().clone();
+    let owner = view.get("characters").at(0);
+    assert_eq!(owner.get("lastInteraction").as_f64(), Some(42.));
+    assert_eq!(owner.get("chats").at(3).get("name").as_str(), Some("renamed on phone"));
+    assert_eq!(risusave::pack(&st.chat_store.as_ref().unwrap()["c/가%"]["room/3%"]), risusave::pack(&body));
+    view.set("temperature", Value::Num(55.));
+    ctx.commit_patch(&mut st, view, &["temperature".into()], true);
+    ctx.persist_cache_with_chats(&mut st).unwrap();
+    let actual = decompose(&ctx.doc.load_full_value(true).unwrap().unwrap());
+    assert_eq!(risusave::pack(&actual[id]), risusave::pack(&body));
+    let other = "chat:c/가%:room/2%";
+    assert_eq!(risusave::pack(&actual[other]), risusave::pack(&original[other]));
+}
+
+#[test]
 fn row_patch_updates_real_chat_and_outline_without_losing_other_rows() {
     let (ctx, db) = database();
     let before = project(&ctx).unwrap();
@@ -192,7 +243,7 @@ fn row_patch_updates_real_chat_and_outline_without_losing_other_rows() {
     let mut change = Change::default();
     change.upserts.insert(id.to_owned(), Upsert { v: body.clone(), t: None, m: None });
     change.last_interaction.insert("c/가%".to_string(), 123.0);
-    let patch = before.chat_patch(&ctx, &change).unwrap().unwrap();
+    let patch = before.chat_patch(&ctx, &change, "this").unwrap().unwrap();
     ctx.kv.tx(|c| ctx.doc.write_chat_patch_in(c, &patch)).unwrap();
     let after = Projection::make(&ctx, ctx.doc.fingerprint().unwrap().unwrap(), Some(&before)).unwrap().unwrap();
     let fresh = project(&ctx).unwrap();
@@ -210,6 +261,43 @@ fn row_patch_updates_real_chat_and_outline_without_losing_other_rows() {
 }
 
 #[test]
+fn reply_counters_match_full_projection_and_never_replace_unrelated_fields() {
+    let (ctx, mut db) = database();
+    db.set("statics", jsobj! {"messages" => 29., "imports" => 2.});
+    db.set("private", jsobj! {"keep" => "on this device"});
+    ctx.doc.write(&ctx.doc.prepare(&db)).unwrap();
+    let mut before = project(&ctx).unwrap();
+    let mut values = decompose(&before.view);
+    let id = "chat:c/가%:room/3%";
+    let mut body = decompose(&db)[id].clone();
+    body.set("note", "reply".into());
+    let mut change = Change::default();
+    change.upserts.insert(id.into(), Upsert { v: body, t: None, m: None });
+    for v in [
+        jsobj! {"messages" => 30., "imports" => 3.},
+        jsobj! {"messages" => 30., "imports" => 2., "other" => true},
+        jsobj! {"messages" => -1., "imports" => 2.},
+        Value::Null,
+    ] {
+        change.upserts.insert("root:statics".into(), Upsert { v, t: None, m: None });
+        assert!(before.chat_patch(&ctx, &change, "desktop").unwrap().is_none());
+    }
+    let updated = jsobj! {"messages" => 30., "imports" => 2.};
+    change.upserts.insert("root:statics".into(), Upsert { v: updated.clone(), t: None, m: None });
+    let patch = before.chat_patch(&ctx, &change, "desktop").unwrap().unwrap();
+    let delta = patch.receipt(ctx.doc.generation()).unwrap();
+    ctx.kv.tx(|c| ctx.doc.write_chat_patch_in(c, &patch)).unwrap();
+    let hashes = before.advance_rooms(&ctx, &delta, &mut values).unwrap();
+    assert!(hashes.contains(&("root:statics".into(), entity_hash("root:statics", &updated))));
+    assert!(values["root:statics"].deep_eq(&updated));
+    assert_eq!(risusave::pack(&before.view), risusave::pack(&project(&ctx).unwrap().view));
+    let disk = ctx.doc.load_full_value(true).unwrap().unwrap();
+    assert!(disk.get("statics").deep_eq(&updated));
+    assert!(disk.get("private").deep_eq(db.get("private")));
+    assert_eq!(decompose(&disk)[id].get("note").as_str(), Some("reply"));
+}
+
+#[test]
 fn advancing_a_room_receipt_matches_full_projection_and_rejects_replay() {
     let (ctx, db) = database();
     let mut before = project(&ctx).unwrap();
@@ -224,7 +312,7 @@ fn advancing_a_room_receipt_matches_full_projection_and_rejects_replay() {
         change.upserts.insert(id, Upsert { v: body, t: Some(12.0), m: Some(10.0) });
     }
     change.last_interaction.insert("c/가%".to_owned(), 1234.0);
-    let patch = before.chat_patch(&ctx, &change).unwrap().unwrap();
+    let patch = before.chat_patch(&ctx, &change, "this").unwrap().unwrap();
     let delta = patch.receipt(ctx.doc.generation()).unwrap();
     ctx.kv.tx(|c| ctx.doc.write_chat_patch_in(c, &patch)).unwrap();
     let hashes = before.advance_rooms(&ctx, &delta, &mut values).unwrap();
@@ -256,7 +344,7 @@ fn single_room_decode_is_consumed_once_and_never_hides_damaged_storage() {
     body.set("message", Value::from(messages));
     let mut change = Change::default();
     change.upserts.insert(id.clone(), Upsert { v: body.clone(), t: None, m: None });
-    let patch = p.chat_patch(&ctx, &change).unwrap().unwrap();
+    let patch = p.chat_patch(&ctx, &change, "this").unwrap().unwrap();
     let delta = patch.receipt(ctx.doc.generation()).unwrap();
     ctx.kv.tx(|c| ctx.doc.write_chat_patch_in(c, &patch)).unwrap();
     p.advance_rooms(&ctx, &delta, &mut values).unwrap();
@@ -316,7 +404,7 @@ fn row_patch_rolls_back_the_first_write_if_a_later_room_changed() {
             body.set("note", Value::from(note));
             change.upserts.insert(id, Upsert { v: body, t: None, m: None });
         }
-        p.chat_patch(&ctx, &change).unwrap().unwrap()
+        p.chat_patch(&ctx, &change, "this").unwrap().unwrap()
     };
     let stale = edit(&[0, 1], "stale edit");
     let recent = edit(&[1], "latest edit");

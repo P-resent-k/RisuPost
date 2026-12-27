@@ -2370,6 +2370,38 @@ mod release_cache_tests {
     }
 
     #[test]
+    fn reply_batch_only_accelerates_known_counter_and_timestamp_edits() {
+        let ctx = make_ctx(true);
+        let mut full = base_db(vec![character("c", (0..20).map(|n| chat(&n.to_string(), "original")).collect())]);
+        full.set("statics", jsobj! {"messages" => 1., "imports" => 0.});
+        char_mut(&mut full, 0).unwrap().set("lastInteraction", Value::Num(100.));
+        ctx.doc.write(&ctx.doc.prepare(&full)).unwrap();
+        let mut st = DbState::default();
+        assert!(ctx.load_cache_if_missing(&mut st, false).unwrap());
+        for n in 2..=5 {
+            let before = ctx.doc.generation();
+            let mut view = st.cache.as_ref().unwrap().clone();
+            view.set("statics", jsobj! {"messages" => n as f64, "imports" => 0.});
+            char_mut(&mut view, 0).unwrap().set("lastInteraction", Value::Num(100. + n as f64));
+            if n == 4 { view.set("language", "en".into()); }
+            if n == 5 { char_mut(&mut view, 0).unwrap().set("desc", "edited".into()); }
+            ctx.stage_chat(&mut st, "c".into(), "1".into(), chat("1", &format!("reply {n}")));
+            ctx.commit_patch(&mut st, view, &["characters".into(), "statics".into()], n >= 4);
+            ctx.persist_cache_with_chats(&mut st).unwrap();
+            let receipt = st.last_room_delta.as_ref().filter(|r| r.generation == before);
+            assert_eq!(receipt.is_some(), n < 4);
+            let disk = ctx.doc.load_full_value(true).unwrap().unwrap();
+            let owner = disk.get("characters").at(0);
+            assert_eq!(owner.get("lastInteraction").as_f64(), Some(100. + n as f64));
+            assert_eq!(disk.get("statics").get("messages").as_f64(), Some(n as f64));
+            assert_eq!(disk.get("language").as_str(), Some(if n >= 4 { "en" } else { "ko" }));
+            assert_eq!(owner.get("desc").as_str(), Some(if n == 5 { "edited" } else { "desc" }));
+            assert_eq!(owner.get("chats").at(1).get("message").at(0).get("data").as_str(), Some(format!("reply {n}").as_str()));
+            assert_eq!(owner.get("chats").at(19).get("message").at(0).get("data").as_str(), Some("original"));
+        }
+    }
+
+    #[test]
     fn full_save_rebinds_large_writes_before_the_first_room_edit() {
         let ctx = make_ctx(true);
         let mut st = DbState::default();

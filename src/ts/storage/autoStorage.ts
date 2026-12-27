@@ -13,10 +13,12 @@ export class AutoStorage{
     realStorage:NodeStorage
 
     async setItem(key:string, value:Uint8Array, etag?:string):Promise<string|null> {
+        if (!this.realStorage) await this.Init()
         await this.realStorage.setItem(key, value, etag)
         return null
     }
     async getItem(key:string, boot = false):Promise<Buffer> {
+        if (!this.realStorage) await this.Init()
         return await this.realStorage.getItem(key, boot)
     }
     confirmBootRead(bytes: Uint8Array, valid: boolean): boolean {
@@ -27,6 +29,7 @@ export class AutoStorage{
         return await this.realStorage.keys(prefix)
     }
     async removeItem(key:string){
+        if (!this.realStorage) await this.Init()
         return await this.realStorage.removeItem(key)
     }
 
@@ -114,7 +117,10 @@ export class AutoStorage{
     listItem = this.keys
 
     // ── Bulk asset operations ──────────────────────────────────────────────────
-    async getItems(keys: string[]) { return this.realStorage.getItems(keys) }
+    async getItems(keys: string[]) {
+        if (!this.realStorage) await this.Init()
+        return this.realStorage.getItems(keys)
+    }
     async setItems(entries: {key: string, value: Uint8Array}[]) { return this.realStorage.setItems(entries) }
 
     // ── Plugin storage (server kv, per key) ───────────────────────────────────

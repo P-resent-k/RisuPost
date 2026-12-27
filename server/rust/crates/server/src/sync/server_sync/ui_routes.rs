@@ -416,14 +416,15 @@ pub(super) async fn run_route(Extension(r): Extension<SyncRef>, req: Request) ->
     if s.blocking(|s| s.paused_since()).await.is_some() {
         return json_resp(409, jsobj! {"error" => "This device is resting.", "code" => "SYNC_PAUSED"});
     }
-    // Asked for by hand: bring back snoozed questions and clear settled caches
-    // so both entities and blobs are re-checked instead of skipped from cache.
+    // Normal UI requests check live versions. Keep the original full
+    // comparison for explicit file repair and older clients.
+    let quick = req.uri().query() == Some("quick=1");
     s.resume_offline_search();
     {
         let mut vol = s.vol.lock_or_recover();
+        if !quick || !vol.snoozed.is_empty() { vol.settled.clear(); }
+        if !quick { vol.files_settled.clear(); }
         vol.snoozed.clear();
-        vol.settled.clear();
-        vol.files_settled.clear();
     }
     s.notify_peers();
     // A manual request can race the last auto-pass, which may have read
@@ -588,7 +589,10 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     let before = s.availability();
     let serial = body.get("serial").as_f64().filter(|v| v.is_finite() && *v > 0.).unwrap_or(0.);
     let flushed = body.get("flushed").as_bool() == Some(true);
-    let moved = s.vol.lock_or_recover().presence.report(id, &screen, now_ms(), serial, flushed);
+    // On the wire this remains a busy screen for all older clients.
+    let source = screen == "other" && flushed && serial > 0.0 && body.get("sendOnly").as_bool() == Some(true);
+    let kind = if source { "source" } else { &screen };
+    let moved = s.vol.lock_or_recover().presence.report(id, kind, now_ms(), serial, flushed);
     let (now, can_sync) = s.availability();
     let (paused, has_peers, epoch, devices_epoch) = s
         .blocking(|s| {
@@ -604,11 +608,21 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     // pass dates what changed). Otherwise date what changed on the screen left.
     let resume = body.get("resume").as_bool() == Some(true);
     let network_online = body.get("networkOnline").as_bool() == Some(true);
-    if network_online && !paused {
+    // A sleeping phone can miss the network-online event. Retry on a real
+    // foreground transition, but do not probe on every focus or heartbeat.
+    let retry = !paused && resume && has_peers && {
+        let mut vol = s.vol.lock_or_recover();
+        let retry = vol.offline_halted && vol.last_foreground_retry.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        if retry { vol.last_foreground_retry = Some(Instant::now()); }
+        retry
+    };
+    if (network_online || retry) && !paused {
         s.resume_offline_search();
     }
     let halted = s.is_offline_halted();
-    let arrived = can_sync && (!before.1 || moved) && !paused;
+    let saved = flushed && body.get("saved").as_bool() == Some(true);
+    let arrived = (can_sync && (!before.1 || moved || saved)
+        || source && (moved || saved) && s.source_only()) && !paused;
     if !paused && (arrived || resume || network_online) {
         s.notify_peers();
         if has_peers && !halted { s.pass_wake.notify_one(); }
@@ -633,6 +647,37 @@ pub(super) async fn update_hold(Extension(r): Extension<SyncRef>, req: Request) 
     };
     s.update_hold.send_replace(hold.then(|| Instant::now() + Duration::from_secs(120)));
     json_resp(200, jsobj! {"ok" => true})
+}
+
+/// Fast path for an already loaded home that just received a handoff ticket.
+/// Check the ticket, document epoch and session inside the storage queue.
+/// A refusal leaves the usual claim + fresh database load available.
+pub(super) async fn continue_home(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
+    let s = sync_or_resp!(r);
+    check_auth!(s, req.headers());
+    let id = header_str(req.headers(), "x-session-id").unwrap_or("").to_string();
+    let (_, body) = match read_json(req).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let sync = s.clone();
+    let ok = s.state.with_db(move |ctx, st| {
+        if ctx.locked() || ctx.persist_pending() || ctx.persist_in_flight() || st.has_uncommitted_chats() || !sync.can_exchange() {
+            return false;
+        }
+        let _guard = sync.meta_lock.lock_or_recover();
+        let Some(ticket) = sync.meta("activeDevice") else { return false; };
+        let Some(screen) = body.get("screen").as_str().filter(|s| !s.is_empty()) else { return false; };
+        let epoch = sync.meta("epoch").and_then(|v| v.as_f64()).unwrap_or(0.);
+        sync.writes_allowed()
+            && ticket.get("id").as_str() == Some(sync.device_id.as_str())
+            && ticket.get("counter").as_f64().is_some_and(|v| Some(v) == body.get("counter").as_f64())
+            && sync.meta("activeScreen").is_some_and(|v| v.as_str() == Some(screen))
+            && (!ticket.has("from") || sync.received(&ticket))
+            && body.get("dataEpoch").as_f64() == Some(epoch)
+            && sync.state.session_lock.keep_current(&id)
+    }).await;
+    json_resp(200, jsobj! {"ok" => ok})
 }
 
 pub(super) async fn pause(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
@@ -690,8 +735,12 @@ pub(super) async fn pause(Extension(r): Extension<SyncRef>, req: Request) -> Res
         s.notify_ui();
         return json_resp(200, jsobj! {"ok" => true, "activeDevice" => active, "paused" => jsobj! {"at" => since.unwrap_or_default()}});
     }
-    s.notify_peers();
-    s.notify_ui();
+    // activation() has already woken the local pass, peers and UI.
+    let activated = active.has("id");
+    if !activated {
+        s.notify_peers();
+        s.notify_ui();
+    }
     if paused {
         // Let the devices this one syncs with show it as resting. Best effort.
         if let Some(o) = peers.as_obj() {
@@ -714,15 +763,17 @@ pub(super) async fn pause(Extension(r): Extension<SyncRef>, req: Request) -> Res
     } else {
         {
             let mut vol = s.vol.lock_or_recover();
+            // A screen switch changes neither snapshot. confirm_pass still
+            // verifies both live versions and the exact ticket before use.
+            if was_paused || !vol.snoozed.is_empty() { vol.settled.clear(); }
             vol.snoozed.clear();
-            vol.settled.clear();
         }
         // A pass may have started before this resume. Queue a follow-up
         // only on a real transition, not on every screen activation.
         if was_paused {
             s.pass_wake.notify_one();
         }
-        let _ = s.sync_all();
+        if !activated { let _ = s.sync_all(); }
     }
     json_resp(200, jsobj! {"ok" => true, "activeDevice" => active, "paused" => match since { Some(at) => jsobj! {"at" => at}, None => Value::Null }})
 }

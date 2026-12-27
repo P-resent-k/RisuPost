@@ -53,6 +53,10 @@ export function currentScreen(): ScreenKind {
 let started = false
 let lastSent: string | null = null
 let timer: ReturnType<typeof setTimeout> | null = null
+let savedTimer: ReturnType<typeof setTimeout> | null = null
+let savedRevision = 0
+let announcedRevision = 0
+let moveQueued = false
 
 let lastAuthToken = ''
 let lastSessionId = ''
@@ -97,6 +101,9 @@ async function report(screen: ScreenKind | 'hidden', flushed: boolean, resume = 
         }
         if (!started) return
         const payload: Record<string, unknown> = { screen, serial, flushed, resume }
+        const saved = savedRevision
+        if (screen === 'other' && flushed) payload.sendOnly = true
+        if (flushed && saved > announcedRevision) payload.saved = true
         if (sendOnline) payload.networkOnline = true
         const body = JSON.stringify(payload)
         let res = await fetch('/api/sync/presence', {
@@ -118,6 +125,7 @@ async function report(screen: ScreenKind | 'hidden', flushed: boolean, resume = 
             return
         }
         if (res.ok && sendOnline) pendingNetworkOnline = false
+        if (res.ok && flushed) announcedRevision = Math.max(saved, announcedRevision)
         const data = await res.json().catch(() => null)
         if (started && res.ok && typeof data?.dataEpoch === 'number') {
             dataEpoch.observe(data.dataEpoch)
@@ -158,12 +166,24 @@ export function checkpointScreen(): Promise<boolean> {
     return checkpoint
 }
 
+export function canSendSavedChat(unsaved: boolean) {
+    return !unsaved && !screenRest.resting && !get(settingsOpen) && get(selectedCharID) >= 0 && canYieldScreen()
+}
+
 async function publish(screen: ScreenKind | 'hidden', resume = false, networkOnline = false) {
     const run = ++sequence
+    lastSent = screen
     if (screen === 'other') {
-        lastSent = 'other'
         visibleReady = false
-        await report(screen, false, resume, networkOnline)
+        // Remain busy for all writes, reloads and handoff receipts. Only a
+        // fully saved chat may offer its persisted data to a ready receiver.
+        let source = false
+        if (canSendSavedChat(false)) {
+            const { hasUnsavedChanges } = await import('../globalApi.svelte')
+            if (!started || run !== sequence) return
+            source = canSendSavedChat(hasUnsavedChanges())
+        }
+        await report(screen, source, resume, networkOnline)
         return
     }
     const hidden = screen === 'hidden'
@@ -171,13 +191,11 @@ async function publish(screen: ScreenKind | 'hidden', resume = false, networkOnl
         const { hasUnsavedChanges } = await import('../globalApi.svelte')
         if (!started || run !== sequence) return
         if (!hasUnsavedChanges()) {
-            lastSent = screen
             return report(screen, true)
         }
     }
     visibleReady = false
     if (hidden) {
-        lastSent = 'hidden'
         if (!screenRest.resting) void report('hidden', false)
     }
     const safe = await checkpointScreen()
@@ -192,15 +210,34 @@ async function publish(screen: ScreenKind | 'hidden', resume = false, networkOnl
     await report(reportedScreen, safe, resume, networkOnline)
 }
 
+function noPartners() {
+    const st = syncStatusRef?.status ?? null
+    return st !== null && !st.activeDevice && !st.otherScreens
+        && (st.peers?.length ?? 0) === 0 && (st.inboundDevices ?? 0) === 0 && (st.inbound?.length ?? 0) === 0
+}
+
+// A long conversation may never return home. Announce successful saves on
+// the trailing edge instead of waiting for the 30s background scan. Never
+// flush for a keystroke or start a transfer in the generation loop.
+function onSaved() {
+    if (!started || noPartners() || screenRest.resting) return
+    savedRevision++
+    if (savedTimer) clearTimeout(savedTimer)
+    savedTimer = setTimeout(() => {
+        savedTimer = null
+        if (!started || savedRevision <= announcedRevision || document.visibilityState === 'hidden'
+            || screenRest.resting || !canYieldScreen()) return
+        void publish(currentScreen())
+    }, 250)
+}
+
 function schedule() {
     if (timer) clearTimeout(timer)
     if (!started || document.visibilityState === 'hidden') return
     const screen = currentScreen()
     const st = syncStatusRef?.status ?? null
-    const noPeers = st !== null && !st.activeDevice && !st.otherScreens
-        && (st.peers?.length ?? 0) === 0 && (st.inboundDevices ?? 0) === 0 && (st.inbound?.length ?? 0) === 0
     const haltedQuiet = Boolean(st?.offlineHalted && !st.otherScreens && !st.syncing)
-    const delay = (noPeers || haltedQuiet)
+    const delay = (noPartners() || haltedQuiet)
         ? QUIET_REPORT_MS
         : (screen === 'other' ? BUSY_REPORT_MS : RESTING_REPORT_MS)
     timer = setTimeout(() => {
@@ -211,6 +248,15 @@ function schedule() {
 }
 
 let couldYield = false
+function queueMove() {
+    if (moveQueued) return
+    moveQueued = true
+    queueMicrotask(() => {
+        moveQueued = false
+        onMove()
+    })
+}
+
 function onMove() {
     if (!started) return
     // In a chat, finishing a generation or closing an editor can leave
@@ -227,7 +273,7 @@ function onMove() {
         return
     }
     const screen = currentScreen()
-    if (screen === lastSent) return
+    if (screen === lastSent && !(screen === 'other' && wasSafe !== couldYield)) return
     void publish(screen)
     schedule()
 }
@@ -276,11 +322,11 @@ export function startScreenPresence() {
         $effect(() => {
             void popUpEditorStore.open
             void chatEditorOverlay.count
-            queueMicrotask(onMove)
+            queueMove()
         })
     }))
     for (const store of [settingsOpen, SettingsMenuIndex, selectedCharID, loadedStore, loadingOverlayStore, alertStore, editingTurns, pendingAttachments, isAnyGenerating, preparingGenerations, ...overlays]) {
-        unsubscribers.push((store as { subscribe: (fn: () => void) => () => void }).subscribe(safeSubscriber('screen-presence', () => queueMicrotask(onMove))))
+        unsubscribers.push((store as { subscribe: (fn: () => void) => () => void }).subscribe(safeSubscriber('screen-presence', queueMove)))
     }
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('pagehide', onPageHide)
@@ -288,6 +334,8 @@ export function startScreenPresence() {
     window.addEventListener('focus', onBack)
     window.addEventListener('pageshow', onBack)
     window.addEventListener('online', onOnline)
+    window.addEventListener('risu-db-saved', onSaved)
+    couldYield = canYieldScreen()
     if (document.visibilityState !== 'hidden') void publish(currentScreen(), true)
     schedule()
 }
@@ -299,6 +347,10 @@ export function stopScreenPresence() {
     sequence++
     visibleReady = false
     pendingNetworkOnline = false
+    if (savedTimer) clearTimeout(savedTimer)
+    savedTimer = null
+    announcedRevision = savedRevision = 0
+    lastSent = null
     if (timer) clearTimeout(timer)
     timer = null
     for (const unsubscribe of unsubscribers.splice(0)) unsubscribe()
@@ -308,6 +360,7 @@ export function stopScreenPresence() {
     window.removeEventListener('focus', onBack)
     window.removeEventListener('pageshow', onBack)
     window.removeEventListener('online', onOnline)
+    window.removeEventListener('risu-db-saved', onSaved)
 }
 
 /**

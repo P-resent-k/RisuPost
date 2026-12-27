@@ -4,6 +4,7 @@
 // the newest observation until then. No saves or automatic claims here.
 export class DataEpoch {
     private read = false
+    private loaded: number | null = null
     private latest: number | null = null
     private notify?: (epoch: number) => void
 
@@ -13,9 +14,25 @@ export class DataEpoch {
         if (this.read) return
         this.read = true
         if (header && /^\d+$/.test(header) && Number.isSafeInteger(Number(header))) {
-            this.shown = Number(header)
+            this.loaded = this.shown = Number(header)
         }
         this.dispatch()
+    }
+
+    // Observing or announcing an arrival never changes the snapshot on
+    // screen. Without a definitive first-read header we must reload.
+    isLoaded(epoch: number | undefined) {
+        return this.loaded !== null && this.loaded === epoch && (this.latest === null || this.latest <= epoch)
+    }
+
+    canAdvance(epoch: number) {
+        return this.loaded !== null && this.loaded + 1 === epoch && this.latest === epoch
+    }
+
+    acceptUpdate(epoch: number) {
+        if (!this.canAdvance(epoch)) return false
+        this.loaded = epoch
+        return true
     }
 
     listen(notify: (epoch: number) => void) {

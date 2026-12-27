@@ -1,5 +1,4 @@
-import { standaloneWeb } from '../../web/standalone'
-import { forageStorage as sharedStorage } from '../../storage/forageStorage'
+import { forageStorage } from '../../storage/forageStorage'
 import { v4 } from "uuid";
 import { isMobile } from "src/ts/platform";
 import { getImageType } from "src/ts/media";
@@ -7,8 +6,6 @@ import { getDatabase } from "../../storage/database.svelte";
 import { getModelInfo, LLMFlags, LLMFormat } from "src/ts/model/modellist";
 import { pinnedMainModel } from "src/ts/process/generationPin";
 import { asBuffer } from "../../util";
-import { NodeStorage } from "../../storage/nodeStorage";
-import { forageStorage } from "../../globalApi.svelte";
 import {
     type InlayAssetMeta,
     type InlayOwner,
@@ -177,8 +174,9 @@ export function __resetInlayStorageForTest(): void {
 
 class NodeInlayStorage {
     private pending = new Map<string, Promise<InlayAsset | null>>()
-    private server = new NodeStorage()
-    private get nodeStorage() { return standaloneWeb ? sharedStorage : this.server }
+    // Share the page's authenticated session. Opening a draft with an
+    // attachment must not trigger separate shell logins for each inlay table.
+    private readonly nodeStorage = forageStorage
 
     private serverKey(id: string): string {
         return `${INLAY_PREFIX}${id}`
@@ -288,8 +286,7 @@ class NodeInlayStorage {
 // ── NodeInlayInfoStorage ──
 
 class NodeInlayInfoStorage {
-    private server = new NodeStorage()
-    private get nodeStorage() { return standaloneWeb ? sharedStorage : this.server }
+    private readonly nodeStorage = forageStorage
 
     private serverKey(id: string): string {
         return `${INLAY_INFO_PREFIX}${id}`
@@ -726,7 +723,8 @@ const INLAY_REF_REGEX = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g
  * unknown, never as "nothing is referenced".
  */
 export async function scanInlayReferences(): Promise<InlayScanResult> {
-    const storage = forageStorage.realStorage as NodeStorage
+    await forageStorage.Init()
+    const storage = forageStorage.realStorage
     const { scanWithSavedDrafts } = await import('../../storage/chatDraft')
     const server = await scanWithSavedDrafts(() => storage.fetchInlayReferences())
     const local = scanLocalInlayReferences()

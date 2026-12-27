@@ -90,4 +90,6 @@ For separate copies, select **Two-device sync** in Device sync. Back up both dev
 
 Choose **Hand off to another device** from the chat menu and open the conversation from Home on the receiving device. Wait for generation, editing, saving and sync to finish. Unsent text and attachment selections stay with the original server. Each app can keep its own drafts. A browser connected to the same phone server shares that server's data.
 
-Automatic sync needs Home, the sync page or an acknowledged background save. You can opt in to unattended syncing after a server restart. If the OS suspends an app or a device is offline, reconnect and retry. Opening the locally stored copy can miss the latest edits. Check for conflict copies after reconnecting.
+With 1.6.2 or later on both devices, automatic sync can send saved changes from an open chat. Receiving changes requires Home, the sync page or a confirmed background save. Return both devices to Home to merge simultaneous edits or sync with an older device. When you activate the other device, the previous screen shows a read-only snapshot from the time you switched. Select **Activate here** to load the latest changes and edit again.
+
+You can opt in to unattended syncing after a server restart. If the OS suspends an app or a device is offline, reconnect and retry. Opening the locally stored copy can miss the latest edits. Check for conflict copies after reconnecting.
