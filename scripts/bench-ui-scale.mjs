@@ -34,6 +34,12 @@ async function run(browser, mode, scale) {
         await context.addInitScript({ content: shellInjection(server.shellToken)
             + ';localStorage.setItem("risupost-ui-mode",' + JSON.stringify(mode) + ')'
             + ';localStorage.setItem("risupost-ui-scale",' + JSON.stringify(String(scale)) + ')' })
+        await context.addInitScript(() => {
+            window.layoutErrors = []
+            window.addEventListener('error', event => {
+                if (event.message?.includes('ResizeObserver')) window.layoutErrors.push(event.message)
+            })
+        })
         page = await context.newPage()
         page.setDefaultTimeout(12000)
         await page.route('**/*', r => r.request().url().startsWith(origin + '/') ? r.continue() : r.abort())
@@ -51,7 +57,11 @@ async function run(browser, mode, scale) {
             const r = el.getBoundingClientRect()
             return r.bottom > innerHeight || el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
         })
-        for (const [width, height, keyboard] of [[1640, 675], [865, 533], [390, 760], [390, 760, 370], [780, 382], [1280, 730]]) {
+        const longDraft = ('배율 확인 ' + label + ' · 여러 줄로 입력합니다.\n보내기 버튼이 보이는지 확인합니다.\n').repeat(8)
+        const cases = [[1640, 675], [865, 533], [390, 760], [390, 760, 370], [780, 382], [1280, 730],
+            [320, 568], [1366, 630], [412, 915], [320, 569, 255], [780, 380, 205], [375, 740, 336]]
+        for (const [index, [width, height, keyboard]] of [...cases, ...cases].entries()) {
+            if (index === cases.length) await input.fill(longDraft)
             await page.setViewportSize({ width, height })
             await page.evaluate(async kb => {
                 const app = document.getElementById('app')
@@ -59,7 +69,8 @@ async function run(browser, mode, scale) {
                 app.toggleAttribute('data-rp-keyboard', !!kb)
                 app.style.setProperty('--rp-keyboard-top', '12px')
                 app.style.setProperty('--rp-keyboard-height', kb + 'px')
-                await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+                // Let toolbar reflow and text measurement settle after the viewport changes.
+                for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame)
             }, keyboard || 0)
             await input.waitFor()
             await send.waitFor()
@@ -70,19 +81,24 @@ async function run(browser, mode, scale) {
                     const hit = document.elementFromPoint(x + width / 2, y + height / 2)
                     return { x, y, width, height, bottom, right, hit: el.contains(hit) }
                 }
-                return ['#app', '[data-composer] textarea.text-input-area', '[data-composer] .button-icon-send'].map(measure)
+                return ['#app', '[data-composer] textarea.text-input-area', '[data-composer] .button-icon-send', '[data-composer]'].map(measure)
             })
             const bottom = keyboard ? keyboard + 12 : height
             if (flag('trace')) console.log(label, width, bottom, JSON.stringify(rects))
             assert.ok(Math.abs(rects[0].bottom - bottom) <= 2, label + ' viewport ' + JSON.stringify(rects))
-            for (const box of rects.slice(1)) {
-                assert.ok(box.hit && box.x >= -1 && box.y >= -1 && box.width >= 16 && box.height >= 16
-                    && box.right <= width + 1 && box.bottom <= bottom + 1, label + ' ' + width + 'px ' + JSON.stringify(rects))
+            const composer = rects[3]
+            for (const box of rects.slice(1, 3)) {
+                assert.ok(box.hit && box.x >= -1 && box.y >= Math.max(0, composer.y) - 1 && box.width >= 16 && box.height >= 16
+                    && box.right <= width + 1 && box.bottom <= Math.min(bottom, composer.bottom) + 1,
+                    label + ' ' + width + 'px ' + JSON.stringify(rects))
             }
         }
-        await input.fill('Scale check ' + label)
-        await send.click()
+        assert.equal(await input.inputValue(), longDraft)
+        const box = await send.boundingBox()
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
         await page.getByText(db.echoMessage, { exact: true }).first().waitFor()
+        assert.equal(await input.inputValue(), '')
+        assert.deepEqual(await page.evaluate(() => window.layoutErrors), [])
         console.log(label, 'passed')
     } catch (e) {
         if (page) console.warn((await page.locator('body').innerText()).slice(0, 400))
@@ -98,7 +114,8 @@ async function main() {
     const browser = flag('webkit') ? await webkit.launch() : await chromium.launch({ channel: 'chrome' })
     try {
         for (const mode of ['new', 'classic']) {
-            for (const scale of [150, 115, 75, 100]) await run(browser, mode, scale)
+            const scales = flag('all') ? Array.from({ length: 16 }, (_, i) => 150 - i * 5) : [150, 115, 75, 100]
+            for (const scale of scales) await run(browser, mode, scale)
         }
     } finally {
         await browser.close()

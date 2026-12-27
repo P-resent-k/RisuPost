@@ -56,7 +56,7 @@
     import { alertConfirm, alertConfirmMulti, alertError, notifySuccess, notifyError, notifyInfo, notifyWarning } from "../../ts/alert";
     import { playNotificationSound } from '../../ts/notificationSound'
 import { isMobile } from 'src/ts/platform'
-import { composerViewport } from 'src/ts/gui/composerViewport'
+import { composerTextLimit, composerViewport } from 'src/ts/gui/composerViewport'
 import { mobileShell } from 'src/ts/native/mobileWork'
 import { replyAlerts } from 'src/ts/native/replyNotifications'
     import CreatorQuote from "./CreatorQuote.svelte";
@@ -107,6 +107,8 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     const pinned = $derived(DBState.db.fixedChatTextarea !== false)
     let composerHeight = $state(0)
     let frameHeight = $state(0)
+    let editorWidth = $state(0)
+    let controlsHeight = $state(0)
     let viewport: HTMLElement | undefined = $state()
     let requested = $state.raw<ChatWindow>(latestWindow(getInitialChatLoadPages(DBState.db)))
     let captureRange = $state.raw<MessageRange | null>(null)
@@ -1379,6 +1381,33 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     let inputTranslateHeight = $state("44px")
     let inputTranslateEle:HTMLTextAreaElement = $state()
 
+    // Resizing the field also resizes its parent. Take one measurement on
+    // the next frame, outside the observer's delivery cycle, so the browser
+    // never has to resize an element in its own ResizeObserver callback.
+    $effect(() => {
+        const field = inputEle
+        const editor = field?.parentElement
+        const thread = editor?.closest<HTMLElement>('.rp-thread')
+        if (!editor || !thread) return
+        let pending = 0
+        const measure = () => {
+            pending = 0
+            frameHeight = thread.clientHeight
+            editorWidth = editor.clientWidth
+            controlsHeight = Math.max(0, editor.offsetHeight - field.offsetHeight)
+        }
+        const observer = new ResizeObserver(() => {
+            if (!pending) pending = requestAnimationFrame(measure)
+        })
+        observer.observe(thread)
+        observer.observe(editor)
+        measure()
+        return () => {
+            observer.disconnect()
+            if (pending) cancelAnimationFrame(pending)
+        }
+    })
+
     // Standard theme: composer width follows the configured chat width (matches message cards).
     // Other themes: no width limit (original full-width behavior).
     let isStandardTheme = $derived(DBState.db.theme === '')
@@ -1476,8 +1505,8 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                 // Height for the width that will actually be shown; a composer that
                 // stays inline already measured it above.
                 const sh = isMultiline ? measureHeightAt("100%") : (inlineHeight ?? measureHeightAt(ref))
-                // Cap the composer at ~60% of the viewport; beyond that it scrolls.
-                const maxH = Math.max(44, Math.round((frameHeight || window.innerHeight) * 0.55))
+                const maxH = composerTextLimit(frameHeight || window.innerHeight,
+                    pinned && isMultiline ? controlsHeight : undefined)
                 const height = Math.min(sh, maxH) + "px"
                 const heightChanged = height !== inputHeight
                 inputHeight = height
@@ -1499,6 +1528,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     // text set from code (a translation, an inserted sticker or file) is only
     // in the textarea by then, and a pre-effect measured the old text.
     $effect(() => {
+        editorWidth // Rotation or changing the UI scale can rewrap an existing draft.
         updateInputSize()
     });
     // The translate box is measured after its DOM value updates, which covers
@@ -1627,7 +1657,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
 
 
 
-<div class="w-full h-full relative rp-thread" style={customStyle} bind:clientHeight={frameHeight}
+<div class="w-full h-full relative rp-thread" style={customStyle}
     style:--composer-height={pinned && composerHeight ? composerHeight + 'px' : '56px'}>
     <ChatSearchBar
         bind:open={chatSearchOpen}
@@ -2399,11 +2429,17 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     .rp-thread .rp-pinned {
         position: relative;
         z-index: 29;
-        max-height: 78%;
+        /* Anchor the single child at its bottom if the keyboard, a draft
+           offer or quick replies leave too little room. Scroll up for extras. */
+        display: flex;
+        flex-direction: column-reverse;
+        max-height: min(100%, max(78%, 10rem));
         overflow-y: auto;
         overscroll-behavior: contain;
         padding-bottom: max(.5rem, env(safe-area-inset-bottom, 0px));
     }
+    .rp-thread .rp-pinned > div { flex: none; }
+    :global(#app[data-rp-keyboard]) .rp-thread .rp-pinned { padding-block: 2px; }
     .rp-thread .rp-over-composer { bottom: calc(var(--composer-height) + .5rem); }
     /* Match both chat layouts, including New UI's denser 14px composer.
        iOS zooms smaller fields on focus, pushing Send off the right edge. */

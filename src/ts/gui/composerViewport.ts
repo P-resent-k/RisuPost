@@ -12,6 +12,15 @@ export function keyboardFrame(layoutHeight: number, viewport: Pick<VisualViewpor
     return { height: Math.floor(viewport.height), top: Math.max(0, Math.round(viewport.pageTop || 0)) }
 }
 
+/** Sizes are in layout pixels after UI scaling. The toolbar can occupy more
+ * than one row. Leave space for it and the pinned composer's vertical padding
+ * before allocating the remaining height to the scrollable text field. */
+export function composerTextLimit(frame: number, controls?: number) {
+    const normal = Math.max(44, Math.round(frame * 0.55))
+    if (controls === undefined) return normal
+    return Math.max(36, Math.min(normal, Math.floor(frame * 0.78) - controls - 16))
+}
+
 export function composerViewport(input: HTMLTextAreaElement) {
     if (!isIOS() || !window.visualViewport) return
     const viewport = window.visualViewport
