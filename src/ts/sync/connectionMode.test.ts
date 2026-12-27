@@ -18,6 +18,8 @@ describe('device connection mode', () => {
         expect(deviceRole(status,'chrome',false)).toBe('active')
         expect(deviceRole(status,'chrome',true)).toBe('inactive')
         expect(deviceRole(status,'chrome',false,true)).toBe('unknown')
+        expect(deviceRole({...status,activationPending:true},'chrome',false)).toBe('unknown')
+        expect(deviceRole({...status,activationPending:true},'safari',false)).toBe('unknown')
         expect(deviceRole(status,'safari',false)).toBe('inactive')
         expect(deviceRole({...status,deviceId:'other'},'chrome',false)).toBe('inactive')
         expect(deviceRole(base,'chrome',false)).toBe('unassigned')

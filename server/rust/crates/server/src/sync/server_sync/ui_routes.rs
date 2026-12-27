@@ -36,7 +36,7 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         let mut vol = s.vol.lock_or_recover();
         if resting {
             vol.screens.shift_remove(&screen);
-        } else if !screen.is_empty() {
+        } else if !screen.trim().is_empty() {
             vol.screens.insert(screen.clone(), now);
         }
         vol.screens.retain(|_, seen| now - *seen <= SCREEN_SEEN_MS);
@@ -49,8 +49,10 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         };
     }
     let handoff_ready = snapshot.handoff_ready(&s);
-    let status::Snapshot { mode, last_used, paused, epoch, undo, peers, tokens, active, owner, devices, devices_epoch } = snapshot;
-    if !s.is_offline_halted() {
+    let status::Snapshot {
+        mode, last_used, paused, epoch, undo, peers, tokens, active, owner, activation_pending, devices, devices_epoch,
+    } = snapshot;
+    if !s.locked() && !s.is_offline_halted() {
         s.probe_activation(&peers, false);
     }
     let ask = mode == "ask";
@@ -130,6 +132,7 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         "paused" => match paused { Some(at) => jsobj! {"at" => at}, None => Value::Null },
         "activeDevice" => active.unwrap_or(Value::Null),
         "activeScreen" => owner,
+        "activationPending" => if activation_pending { Value::Bool(true) } else { Value::Undefined },
         "otherScreens" => other_screens as f64,
         "questions" => Value::from(questions),
         "progress" => vol.transfers.view(vol.progress.as_ref()),

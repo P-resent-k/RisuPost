@@ -17,7 +17,7 @@ export function rememberConnection(mode: ConnectionMode) {
 
 export function deviceRole(status: SyncStatus | null, screen: string, resting: boolean, offline = false) {
     if (resting) return 'inactive'
-    if (offline) return 'unknown'
+    if (offline || status?.activationPending) return 'unknown'
     if (!status?.activeDevice?.id || !status.deviceId) return 'unassigned'
     return status.activeDevice.id === status.deviceId && status.activeScreen === screen ? 'active' : 'inactive'
 }

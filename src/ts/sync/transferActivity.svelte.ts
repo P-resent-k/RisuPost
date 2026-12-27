@@ -38,6 +38,11 @@ export type TransferOverview = {
     progress?: SyncProgress | null
 }
 export type TransferFeed = TransferOverview & { version: number, batches: TransferBatch[] }
+// A successful read with no active batch is different from a failed read.
+export type ActivitySample = {
+    progress: SyncProgress | null
+    active?: Pick<TransferBatch, 'peerId' | 'direction'>
+}
 
 export function activeBatch(batch: TransferBatch) {
     return batch.state === 'working' || batch.state === 'fetching'

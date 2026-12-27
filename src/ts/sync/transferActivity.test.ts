@@ -187,6 +187,29 @@ describe('transfer detail reader', () => {
 })
 
 describe('sync details shown on this device', () => {
+    it('clears a stale percentage when live activity has a batch or has finished without a meter', async () => {
+        const target = document.createElement('div')
+        const fetcher = vi.fn()
+            .mockImplementationOnce(async () => Response.json({ ...response(4, [batch({ state: 'working' })]).data, progress: null }))
+            .mockImplementation(async () => Response.json({ ...response(5).data, progress: null }))
+        vi.stubGlobal('fetch', fetcher)
+        deviceSyncState.status = { ...status, transferRevision: 1,
+            progress: { peerId: 'one', phase: 'files', percent: 10, done: 1, total: 10 } }
+        deviceSyncState.unreachable = true
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await tick()
+            target.querySelector('button')!.click()
+            const summary = target.querySelector('[data-testid=sync-progress]')!
+            await vi.waitFor(() => expect(summary.textContent).not.toContain('10%'))
+            expect(summary.textContent).toContain('받는 중')
+            expect(summary.textContent).not.toContain('마지막으로 확인한 진행 상황')
+            deviceSyncState.status = { ...deviceSyncState.status, transferRevision: 2 }
+            await vi.waitFor(() => expect(summary.textContent).toContain('현재 전송 중인 항목이 없습니다.'))
+            expect(target.querySelector('[role=progressbar]')).toBeNull()
+            expect(deviceSyncState.unreachable).toBe(true)
+        } finally { await unmount(component) }
+    })
     it('keeps live progress and a bounded step log during a delayed device check, then clears them on loss of authorization', async () => {
         const target = document.createElement('div')
         const progress: SyncProgress = { peerId: 'one', phase: 'files', direction: 'receive', done: 16384,

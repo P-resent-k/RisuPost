@@ -56,6 +56,8 @@ describe('handoff receipt', () => {
     }, ticket, 'tab')
     it('requires the exact activation and a settled, writable screen', () => {
         expect(check()).toBe('ready')
+        expect(check({ activationPending: true, activeScreen: 'previous' })).toBe('pending')
+        expect(check({ activationPending: true })).toBe('pending')
         expect(check({ canSync: false })).toBe('pending')
         expect(check({ activeDevice: { ...ticket, counter: 5 } })).toBe('pending')
         expect(check({ activeDevice: { ...ticket, counter: 7 } })).toBe('handoffNewer')

@@ -2,10 +2,10 @@
     import { onMount } from 'svelte'
     import { language } from 'src/lang'
     import { DBState } from 'src/ts/stores.svelte'
-    import { deviceSyncState, formatBytes, syncApi, type SyncProgress as Meter } from 'src/ts/sync/deviceSyncStatus.svelte'
+    import { deviceSyncState, formatBytes, syncApi } from 'src/ts/sync/deviceSyncStatus.svelte'
     import {
         activeBatch, createActivityReader, knownDevices, syncActivity, type TransferBatch, type TransferError,
-        type TransferOverview, type TransferStep,
+        type ActivitySample, type TransferOverview, type TransferStep,
     } from 'src/ts/sync/transferActivity.svelte'
     import ShButton from 'src/lib/UI/GUI/ShButton.svelte'
     import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte'
@@ -13,7 +13,7 @@
 
     import SyncProgress from './SyncProgress.svelte'
 
-    let { embedded = false, onMeter }: { embedded?: boolean, onMeter?: (value: Meter | null) => void } = $props()
+    let { embedded = false, onMeter }: { embedded?: boolean, onMeter?: (value: ActivitySample | null) => void } = $props()
     const t = $derived(language.deviceSync.activity)
     let batches = $state.raw<TransferBatch[]>([])
     let error = $state<TransferError>(null)
@@ -22,8 +22,11 @@
     const names = $derived(knownDevices(status))
     let overview = $state.raw<TransferOverview>({})
     const inventory = $derived(overview.inventory)
-    const meter = $derived(error ? null : overview.progress)
-    const moving = $derived(!!meter || !error && batches.some(activeBatch))
+    const sample = $derived<ActivitySample | null>(error || loading ? null
+        : { progress: overview.progress ?? null, active: batches.find(activeBatch) })
+    const meter = $derived(sample?.progress)
+    const moving = $derived(!!meter || !!sample?.active)
+    $effect(() => { onMeter?.(sample) })
     const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
     function phaseName({phase}: TransferStep) {
         return t.steps[phase]
@@ -37,14 +40,10 @@
             (next, problem) => {
                 if (next) batches = next
                 if (problem && next) overview = {}
-                if (problem) onMeter?.(null)
                 error = problem
                 loading = false
             },
-            value => {
-                overview = value
-                onMeter?.(value.progress ?? null)
-            },
+            value => { overview = value },
         )
         return () => { reader?.close(); onMeter?.(null) }
     })
@@ -121,7 +120,7 @@
         {#snippet description()}<span class="hidden sm:inline">{t.note}</span><span class="sm:hidden">{t.compactNote}</span>{/snippet}
         {#snippet children()}
             <div class="flex flex-col gap-3 min-w-0">
-                <SyncProgress preview={false} fallback={meter} />
+                <SyncProgress preview={false} fallback={sample} />
                 {@render details()}
             </div>
         {/snippet}

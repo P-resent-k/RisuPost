@@ -2492,6 +2492,7 @@ export const languageEnglish = {
             resting: "Resting · Sync available",
             stale: "Automatically checking this device’s status again",
             lastMeter: "Last confirmed progress",
+            noActive: "No transfers in progress.",
             localFiles: "Files found on this device",
             planned: "To transfer",
             phaseLog: "Sync steps",

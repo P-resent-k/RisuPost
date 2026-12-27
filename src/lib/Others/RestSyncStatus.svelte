@@ -3,10 +3,10 @@
     import { language } from 'src/lang'
     import DeviceSyncActivity from './DeviceSyncActivity.svelte'
     import SyncProgress from './SyncProgress.svelte'
-    import type { SyncProgress as Meter } from 'src/ts/sync/deviceSyncStatus.svelte'
+    import type { ActivitySample } from 'src/ts/sync/transferActivity.svelte'
     let { switching = false }: { switching?: boolean } = $props()
     let expanded = $state(false)
-    let current = $state.raw<Meter | null>(null)
+    let current = $state.raw<ActivitySample | null>(null)
     const detailsId = $props.id()
     const t = $derived(language.deviceSync.activity)
 </script>

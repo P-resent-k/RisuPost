@@ -1,44 +1,48 @@
 <script lang="ts">
     import { language } from 'src/lang'
-    import { deviceSyncState, formatBytes, receivedContact, refreshDeviceSync, standbyReason, summarizeDeviceSync, type SyncProgress } from 'src/ts/sync/deviceSyncStatus.svelte'
+    import { deviceSyncState, formatBytes, receivedContact, refreshDeviceSync, standbyReason, summarizeDeviceSync } from 'src/ts/sync/deviceSyncStatus.svelte'
     import { describeSkippedGroups, describeSyncFailure, describeSyncPhase, transferMeters } from 'src/ts/sync/syncDiagnostics'
-    import { knownDevices } from 'src/ts/sync/transferActivity.svelte'
+    import { knownDevices, type ActivitySample } from 'src/ts/sync/transferActivity.svelte'
 
     let { switching = false, preview = true, fallback = null }: {
-        switching?: boolean, preview?: boolean, fallback?: SyncProgress | null
+        switching?: boolean, preview?: boolean, fallback?: ActivitySample | null
     } = $props()
     const text = $derived(language.deviceSync)
     const t = $derived(text.activity)
     const status = $derived(deviceSyncState.status)
     // A live meter from the in-memory activity endpoint is display-only.
     // It must never enable editing, takeover or other session actions.
-    const stale = $derived(deviceSyncState.unreachable && !fallback)
+    const checking = $derived(deviceSyncState.unreachable)
+    const stale = $derived(checking && !fallback)
     const state = $derived(summarizeDeviceSync(status, stale))
     const names = $derived(knownDevices(status))
     const latest = $derived(status?.latestTransfer)
     const stalled = $derived(status?.peers.find(p => p.reconnecting) ?? status?.peers.find(p => p.stoppedAt)
         ?? status?.peers.find(p => p.state === 'offline' || p.state === 'error'))
-    const live = $derived(deviceSyncState.unreachable ? fallback : !status?.paused ? status?.progress : null)
+    const live = $derived(checking ? fallback?.progress : !status?.paused ? status?.progress : null)
     // A blocked outbound address can coexist with an incoming connection
     // moving data in either direction. Show the actual work first.
-    const active = $derived(!stale && !status?.paused && status?.transferActive)
-    const peerId = $derived(live?.peerId ?? (active && latest ? latest.peerId : stalled?.id) ?? latest?.peerId ?? names.keys().next().value)
+    const active = $derived(checking ? !!fallback?.active : !status?.paused && status?.transferActive)
+    const peerId = $derived(live?.peerId ?? (checking && fallback ? fallback.active?.peerId
+        : (active && latest ? latest.peerId : stalled?.id) ?? latest?.peerId ?? names.keys().next().value))
     const peer = $derived(status?.peers.find(p => p.id === peerId))
     const inbound = $derived(status?.inbound?.find(p => p.id === peerId))
     const linked = $derived(receivedContact(inbound))
     const hasContact = $derived(!!inbound?.lastSeenAt && (!peer?.lastSyncAt || inbound.lastSeenAt > peer.lastSyncAt))
     const at = $derived(hasContact ? inbound?.lastSeenAt : peer?.lastSyncAt)
-    const failed = $derived(!stale && !live && !active && !status?.paused && (peer?.state === 'offline' || peer?.state === 'error'))
+    const failed = $derived(!checking && !live && !active && !status?.paused && (peer?.state === 'offline' || peer?.state === 'error'))
     const progress = $derived(live ?? (stale ? status?.progress : failed && !linked ? peer?.stoppedAt : null))
     const reason = $derived(failed ? describeSyncFailure(peer?.lastError, text) : '')
-    const skipped = $derived(!active && !stale && !live && peer?.lastReport?.skipped?.length
+    const skipped = $derived(!active && !checking && !live && peer?.lastReport?.skipped?.length
         ? describeSkippedGroups(peer.lastReport.skipped, text) : '')
     const waiting = $derived(standbyReason(status))
     const phase = $derived(progress ? describeSyncPhase(progress, text) : '')
-    const working = $derived(!stale && !status?.paused && Boolean(live || switching || status?.syncing || active || stalled?.reconnecting && !linked))
+    const working = $derived(checking ? Boolean(live || active)
+        : !status?.paused && Boolean(live || switching || status?.syncing || active || stalled?.reconnecting && !linked))
     const summary = $derived.by(() => {
         if (stale) return t.stale
-        if (deviceSyncState.unreachable && live) return phase
+        if (checking) return live ? phase : !fallback?.active ? t.noActive
+            : fallback.active.direction === 'send' ? t.sending : t.receiving
         if (!status) return t.checking
         if (status.paused) return text.pausedTitle
         if (live) return phase

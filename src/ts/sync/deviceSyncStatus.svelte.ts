@@ -29,6 +29,7 @@ export type SyncPeer = {
 export type SyncStatus = {
     deviceId?: string,
     activeDevice?: { id: string, counter: number, from?: string } | null,
+    activationPending?: boolean,
     eventRevision?: number,
     handoffReady?: boolean,
     draftTransfer?: number,
@@ -253,7 +254,7 @@ export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: n
                 deviceSyncState.status = status
                 deviceSyncState.unreachable = false
                 watchStatus(status)
-                if (status.activeDevice) void import('./screenRest.svelte').then(m => {
+                if (status.activeDevice && !status.activationPending) void import('./screenRest.svelte').then(m => {
                     if (!signal.aborted && deviceSyncState.status === status) m.followActivation(status)
                 }).catch(console.error)
                 dataEpoch.observe(status.dataEpoch)
@@ -339,6 +340,7 @@ function schedulePoll() {
     const unpaired = st && !st.activeDevice && !st.otherScreens && !connectedDeviceCount(st)
     const delay = missingStatus >= 2 && !lastSuccess ? IDLE_POLL_MS
         : deviceSyncState.unreachable ? RECOVERY_MS[readFailures - 1] ?? POLL_MS
+        : st?.activationPending ? 750
         : openQuestions(st).length ? QUESTION_POLL_MS
         : st?.progress || st?.transferActive || st?.peers.some(p => p.reconnecting) ? (watch ? 2_000 : 750)
         : watch || unpaired ? IDLE_POLL_MS : POLL_MS

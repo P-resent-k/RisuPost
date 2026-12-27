@@ -163,7 +163,7 @@ export async function followActivation(status: SyncStatus) {
 }
 
 export function switchResult(status: SyncStatus, ticket: Ticket, owner: string): SwitchIssue | 'ready' | 'pending' {
-    if (!status.activeDevice || status.activeDevice.counter < ticket.counter) return 'pending'
+    if (status.activationPending || !status.activeDevice || status.activeDevice.counter < ticket.counter) return 'pending'
     if (status.activeDevice.id !== ticket.id || status.activeScreen !== owner || status.activeDevice.counter !== ticket.counter) return 'handoffNewer'
     if (status.questions?.some(q => !q.answered)) return 'handoffQuestion'
     if (status.canSync === false) return 'pending'
@@ -301,7 +301,7 @@ export async function activateDevice(target?: Destination, localOnly = false) {
     let liveHome = false
     try {
         const { syncApiWithDeadline, refreshDeviceSync, deviceSyncState, waitForSyncStatusUpdate } = await import('./deviceSyncStatus.svelte')
-        if (target && !localOnly && !screenRest.resting && !releasing && !screenRest.ticket
+        if (target && !localOnly && !screenRest.resting && !releasing && !screenRest.ticket && !deviceSyncState.status?.activationPending
             && dataEpoch.isLoaded(deviceSyncState.status?.dataEpoch) && currentRole(deviceSyncState.status) !== 'inactive') {
             const { currentScreen, checkpointScreen } = await import('./screenPresence.svelte')
             liveHome = currentScreen() === 'home' && await checkpointScreen() && currentScreen() === 'home'

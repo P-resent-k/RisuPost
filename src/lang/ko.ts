@@ -2660,6 +2660,7 @@ export const languageKorean = {
         resting: "쉬는 중 · 동기화 가능",
         stale: "이 기기의 상태를 자동으로 다시 확인하는 중",
         lastMeter: "마지막으로 확인한 진행 상황",
+        noActive: "현재 전송 중인 항목이 없습니다.",
         localFiles: "이 기기에서 확인한 파일",
         planned: "전송 대상",
         phaseLog: "단계별 기록",
