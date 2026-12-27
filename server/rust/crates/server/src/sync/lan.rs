@@ -20,7 +20,7 @@ pub const PROBE: &[u8] = b"risupost-sync-probe-v1";
 
 const SYNC_PATHS: &[&str] = &[
     "hello", "pair", "version", "question", "index", "entities", "apply", "apply-blocks",
-    "base", "blobs", "blobs/read", "blobs/write",
+    "base", "base/confirm", "blobs", "blobs/read", "blobs/write",
 ];
 
 /// `ALLOWED_PATHS` (exact pathname match, query ignored).
@@ -118,7 +118,12 @@ pub fn discovery_port(env: &std::collections::HashMap<String, String>) -> u16 {
 struct Running {
     port: u16,
     stop: watch::Sender<bool>,
+    // Only a peer's reconnect hints may be briefly stale. Settings and
+    // explicit discovery always enumerate the current interfaces.
+    hints: Option<(Instant, Vec<String>)>,
 }
+
+const HINT_TTL: Duration = Duration::from_secs(1);
 
 pub struct Lan {
     app_tag: &'static str,
@@ -126,6 +131,9 @@ pub struct Lan {
     name: String,
     discovery_port: u16,
     running: Mutex<Option<Running>>,
+    /// Serialize restoring the listener at startup with UI changes, including
+    /// their persisted settings. Never hold the synchronous lock across await.
+    pub(super) reconfigure: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,19 +244,26 @@ async fn gate(req: Request, next: axum::middleware::Next) -> axum::response::Res
 
 impl Lan {
     pub fn new(app_tag: &'static str, device_id: String, name: String, discovery_port: u16) -> Lan {
-        Lan { app_tag, device_id, name, discovery_port, running: Mutex::new(None) }
+        Lan { app_tag, device_id, name, discovery_port, running: Mutex::new(None), reconfigure: tokio::sync::Mutex::new(()) }
+    }
+
+    async fn refreshed(self: &Arc<Self>) -> LanState {
+        let lan = self.clone();
+        tokio::task::spawn_blocking(move || lan.state()).await.expect("LAN state task panicked")
     }
 
     /// enable(wantedPort): binds 0.0.0.0, serves `app` behind the path gate, answers probes.
     pub async fn enable(self: &Arc<Self>, wanted: u16, app: Router) -> Result<LanState, String> {
-        if let Some(r) = self.running.lock_or_recover().as_ref() {
-            if r.port == wanted {
-                return Ok(self.state());
-            }
+        // state() takes the same lock. Drop it before returning a refresh
+        // even when two settings saves request the very same port.
+        let already_running = self.running.lock_or_recover().as_ref().is_some_and(|r| r.port == wanted);
+        if already_running {
+            return Ok(self.refreshed().await);
         }
-        self.disable();
+        // A busy replacement port must not take down the working listener.
         let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, wanted))).await.map_err(|e| lan_bind_error(&e, wanted))?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
+        self.disable();
         let (stop, mut rx) = watch::channel(false);
         let gated = app.layer(axum::middleware::from_fn(gate));
         let mut rx2 = rx.clone();
@@ -286,9 +301,9 @@ impl Lan {
             }
             Err(e) => log::warn!("[Sync] Discovery responder unavailable: {e}"),
         }
-        *self.running.lock_or_recover() = Some(Running { port, stop });
+        *self.running.lock_or_recover() = Some(Running { port, stop, hints: None });
         log::info!("[Sync] Accepting devices on the local network, port {port}");
-        Ok(self.state())
+        Ok(self.refreshed().await)
     }
 
     pub fn disable(&self) {
@@ -299,17 +314,30 @@ impl Lan {
 
     pub fn state(&self) -> LanState {
         let networks = local_networks();
-        let port = self.running.lock_or_recover().as_ref().map(|r| r.port);
+        let mut running = self.running.lock_or_recover();
+        let port = running.as_ref().map(|r| r.port);
         let mut addresses: Vec<(String, &'static str)> = match port {
             Some(p) => networks.iter().map(|n| (format!("http://{}:{p}", n.address), n.kind)).collect(),
             None => Vec::new(),
         };
         addresses.sort_by_key(|(_, k)| if *k == "lan" { 0 } else { 1 });
+        if let Some(r) = running.as_mut() {
+            r.hints = Some((Instant::now(), addresses.iter().map(|(u, _)| u.clone()).collect()));
+        }
         LanState { enabled: port.is_some(), port, addresses, tailscale: networks.iter().any(|n| n.kind == "tailscale") }
     }
 
+    fn cached_addresses(&self) -> Option<Vec<String>> {
+        let running = self.running.lock_or_recover();
+        let Some(r) = running.as_ref() else { return Some(Vec::new()) };
+        let (at, hints) = r.hints.as_ref()?;
+        (at.elapsed() < HINT_TTL).then(|| hints.clone())
+    }
+
     pub fn own_addresses(&self) -> Vec<String> {
-        self.state().addresses.into_iter().map(|(u, _)| u).collect()
+        // Repeated version probes during one sync shouldn't enumerate every
+        // adapter. With the listener off there is never anything to publish.
+        self.cached_addresses().unwrap_or_else(|| self.state().addresses.into_iter().map(|(u, _)| u).collect())
     }
 
     /// Devices on the local network that accept sync, other than this one:
@@ -477,8 +505,28 @@ fn bind_udp_on(ip: Ipv4Addr, port: u16, reuse: bool) -> std::io::Result<UdpSocke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_hints_expire_with_the_listener() {
+        let lan = Lan::new("test", "test".into(), "test".into(), 0);
+        assert_eq!(lan.cached_addresses(), Some(vec![]));
+        let (stop, _rx) = watch::channel(false);
+        let hint = "http://192.0.2.1:12345".to_owned();
+        let mut listener = Running { stop, port: 12345, hints: None };
+        listener.hints = Some((Instant::now() - HINT_TTL, vec![hint.clone()]));
+        *lan.running.lock_or_recover() = Some(listener);
+        assert_eq!(lan.cached_addresses(), None);
+        lan.running.lock_or_recover().as_mut().unwrap().hints = Some((Instant::now(), vec![hint.clone()]));
+        assert_eq!(lan.own_addresses(), vec![hint]);
+        lan.disable();
+        assert_eq!(lan.cached_addresses(), Some(vec![]));
+    }
+
     #[test]
     fn allowed_paths() {
+        assert!(is_allowed("/api/sync/base/confirm"));
+        assert!(!is_allowed("/api/sync/base/confirm/extra"));
+        assert!(!is_allowed("/api/sync/activity"));
         for p in ["/api/sync/hello", "/api/sync/blobs/read?x=1", "/api/login", "/api/sync/apply", "/api/sync/question", "/api/sync/watch/7?x=1", "/api/sync/apply-blocks"] {
             assert!(is_allowed(p), "{p}");
         }

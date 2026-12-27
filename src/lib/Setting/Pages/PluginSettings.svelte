@@ -12,7 +12,8 @@
     import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
 
     import { DBState, SafeModeStore, hotReloading } from "src/ts/stores.svelte";
-    import { checkPluginUpdate, importPlugin, importPluginFiles, loadPlugins, updatePlugin } from "src/ts/plugins/plugins.svelte";
+    import { checkPluginUpdate, importPlugin, importPluginFiles, loadPlugins, pluginUpdateState, updatePlugin } from "src/ts/plugins/plugins.svelte";
+    import PluginUpdateButton from "./PluginUpdateButton.svelte"
     import { downloadFile, requestImmediateSave } from "src/ts/globalApi.svelte";
     import { pluginExportFileName } from "src/ts/plugins/pluginExport";
     import { getV3PluginRuntimeCounts, resetPluginPermission } from "src/ts/plugins/apiV3/v3.svelte";
@@ -168,7 +169,8 @@
     let profilerOpen = $state(false)
     let profilerRefreshTick = $state(0)
     const ko = $derived(DBState.db.language === 'ko')
-
+    const updating = $derived(pluginUpdateState.progress)
+    const updateReport = $derived(pluginUpdateState.report)
     onMount(() => {
         publishPluginProfiler()
     })
@@ -396,6 +398,41 @@
 {#if pluginDropActive}
     <div class="text-sm text-textcolor2 text-center py-2">{language.organize.dropPlugins}</div>
 {/if}
+{#if updateReport && !updating}
+    <div class="mb-3 rounded-md border border-darkborderc bg-darkbg/60 px-3 py-2 text-sm text-textcolor2" role="status">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-textcolor">
+                {#if !updateReport.updated.length && !updateReport.failed.length && !updateReport.skipped.length}
+                    {ko ? '업데이트 가능한 플러그인이 모두 최신 버전입니다.' : 'All eligible plugins are up to date.'}
+                {:else}
+                    {ko
+                        ? `업데이트 ${updateReport.updated.length}개 · 최신 ${updateReport.current}개 · 건너뜀 ${updateReport.skipped.length}개 · 실패 ${updateReport.failed.length}개`
+                        : `${updateReport.updated.length} updated · ${updateReport.current} current · ${updateReport.skipped.length} skipped · ${updateReport.failed.length} failed`}
+                {/if}
+            </span>
+            <button type="button" class="cursor-pointer text-xs underline" onclick={() => { pluginUpdateState.report = null }}>
+                {ko ? '닫기' : 'Dismiss'}
+            </button>
+        </div>
+        {#if updateReport.updated.length}
+            <div class="mt-1 break-words">{updateReport.updated.join(', ')}</div>
+        {/if}
+        {#if updateReport.deferred}
+            <div class="mt-1">{language.errors.pluginReloadAfterGeneration}</div>
+        {/if}
+        {#if updateReport.skipped.length}
+            <div class="mt-1 break-words">{ko ? '건너뜀' : 'Skipped'} · {updateReport.skipped.join(', ')}</div>
+        {/if}
+        {#each updateReport.failed as failure}
+            <div class="mt-1 break-words text-amber-400">{failure.name} · {failure.reason}</div>
+        {/each}
+        {#if updateReport.reloadFailed.length}
+            <div class="mt-1 break-words text-amber-400">
+                {ko ? '설치 후 재시작 실패' : 'Installed but failed to restart'} · {updateReport.reloadFailed.join(', ')}
+            </div>
+        {/if}
+    </div>
+{/if}
 <FolderedList
     folders={DBState.db.pluginFolders ?? []}
     itemFolderIds={(DBState.db.plugins ?? []).map(p => p.folderId)}
@@ -411,6 +448,7 @@
     menuLabel={language.contextMenu.pluginMenu}
 >
     {#snippet actions()}
+        <PluginUpdateButton plugins={DBState.db.plugins ?? []} {ko} />
         <ShButton size="sm" onclick={() => importPlugin()}><HardDriveUploadIcon />{language.pluginImport}</ShButton>
         <ShButton size="sm" variant="outline" onclick={() => protonImportDialogOpen.set(true)} title={language.protonImport} aria-label={language.protonImport}><CloudDownloadIcon /></ShButton>
         <ShButton size="sm" variant="outline" onclick={openDevTools} title={language.pluginDevTools}><CodeXmlIcon /></ShButton>
@@ -449,10 +487,10 @@
                 {#if plugin.updateURL}
                     {#await checkPluginUpdate(plugin) then updateInfo}
                         {#if updateInfo}
-                            <button class="no-sort text-green-400 cursor-pointer shrink-0" title={language.pluginUpdateFoundInstallIt}
+                            <button type="button" disabled={!!updating} class="no-sort text-green-400 cursor-pointer shrink-0 disabled:opacity-50" title={language.pluginUpdateFoundInstallIt}
                                 onclick={async (e) => {
                                     e.stopPropagation()
-                                    if (await alertConfirm(language.pluginUpdateFoundInstallIt)) updatePlugin(plugin)
+                                    if (!updating && await alertConfirm(language.pluginUpdateFoundInstallIt)) await updatePlugin(plugin)
                                 }}>
                                 <PlusIcon size={18}/>
                             </button>

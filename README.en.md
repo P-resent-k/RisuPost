@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">Open in browser</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">Download</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.2.0">1.2.0 notes</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.0">1.6.0 notes</a> ·
   <a href="docs/en/post-tools.md">Guide</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">Issues</a><br />
   <a href="README.md">한국어</a> · <strong>English</strong>
@@ -28,7 +28,13 @@ Installed apps store your library on their built-in server. The browser edition 
 
 [Install](#install-and-start-a-chat) · [Sync](#switch-devices) · [Long chats](#long-chats-and-large-characters) · [Backups](#backups-and-updates) · [Build](#building-from-source)
 
-## Continue your story in 1.2.0
+## What's new in 1.6.0
+
+- Update both devices to transfer changes to the chat list and reuse unchanged parts of long conversations.
+- Open **Transfer details** during sync to see chat names, message counts, filenames, sizes and save status. Filter by device or direction.
+- Choose **Settings → Plugins → Update all** to review available versions and install the updates together.
+
+## Continue your story
 
 - **Decide what still applies.** Choose [PostMemory](docs/en/post-tools.md#postmemory) → **Use Balanced**. Review older promises and mark them as historical, open or closed. Other sentences in the same reply stay searchable.
 - **Check the source before saving.** Compare reworded suggestions with the original dialogue. Turning off long-term memory stops new suggestions and keeps your existing notes and review queue.
@@ -86,7 +92,7 @@ The Mac app uses an ad hoc signature. It has no Developer ID signature or Apple 
 3. **Create a character or drop in a card** in PNG or `.charx` format. You can also drop in `.risum` modules and `.risup` presets. Windows can open associated files with a double-click.
 4. **Send a message.** You can visit another chat or the home screen during generation. The floating card shows progress and a word count. Move it, collapse it, or use it to stop generation.
 
-New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.2.0_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
+New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.6.0_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
 
 <details>
 <summary>See the home and chat screens on PC and phone</summary>

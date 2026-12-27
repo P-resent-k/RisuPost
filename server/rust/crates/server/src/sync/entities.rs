@@ -13,7 +13,7 @@
 //! the same key order as Node's `Map` iteration (not needed for hashes, which
 //! ignore key order, but it keeps the stored document shaped like Node's).
 
-use crate::jsjson::number_to_string;
+use crate::jsjson::number_str;
 use crate::value::{Obj, Value};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -353,15 +353,14 @@ pub fn compose(entities: &Entities) -> Result<Value, ComposeError> {
 
 /// `db[key] ??= {}; Object.defineProperty(db[key], name, value)`.
 fn insert_into_map_key(db: &mut Obj, key: &str, name: &str, value: Value) {
-    let slot = match db.get(key) {
-        Some(v) if !v.is_nullish() => v.clone(),
-        _ => Value::new_obj(),
-    };
-    let mut slot = slot;
-    if let Some(o) = slot.obj_mut() {
+    // Mutate the one owned map. Cloning the slot before obj_mut forced a
+    // copy of every preceding plugin/device on every insertion.
+    if db.get(key).is_none_or(Value::is_nullish) {
+        db.insert(key, Value::new_obj());
+    }
+    if let Some(o) = db.get_mut(key).and_then(Value::obj_mut) {
         o.insert(name, value);
     }
-    db.insert(key, slot);
 }
 
 fn compose_character(cha: &str, entity: &Value, entities: &Entities, chats: &IndexMap<String, Value>) -> Result<Value, ComposeError> {
@@ -389,7 +388,7 @@ fn compose_character(cha: &str, entity: &Value, entities: &Entities, chats: &Ind
 
 struct Feeder {
     h: Sha1,
-    num: String,
+    num: ryu_js::Buffer,
 }
 
 impl Feeder {
@@ -424,10 +423,8 @@ impl Feeder {
             Value::Undefined | Value::Null => self.put(b"n"),
             Value::Bool(b) => self.put(if *b { b"t" } else { b"f" }),
             Value::Num(n) => {
-                self.num.clear();
-                self.num.push_str(&number_to_string(*n)); // -0 prints "0"
                 self.h.update(b"d");
-                self.h.update(self.num.as_bytes());
+                self.h.update(number_str(*n, &mut self.num).as_bytes());
                 self.h.update(b";");
             }
             Value::Str(s) => self.str(s.as_bytes()),
@@ -439,7 +436,7 @@ impl Feeder {
                 // Date: `D${getTime()};` (msgpackr builds the Date from whole ms)
                 let ms = crate::risusave::ext_date_ms(d).map(|m| m.trunc());
                 self.h.update(b"D");
-                self.h.update(ms.map(number_to_string).unwrap_or_else(|| "NaN".into()).as_bytes());
+                self.h.update(number_str(ms.unwrap_or(f64::NAN), &mut self.num).as_bytes());
                 self.h.update(b";");
             }
             // Unknown extensions never survive normalization; hash as an empty object.
@@ -465,9 +462,24 @@ impl Feeder {
     }
 }
 
+/// Same canonical array-of-pairs feed as the protocol-6 revision. No
+/// temporary value tree or string allocations per entry.
+pub(super) fn hash_pairs(pairs: &[(&str, &str)]) -> String {
+    let mut f = Feeder { h: Sha1::new(), num: ryu_js::Buffer::new() };
+    f.len_prefix(b'[', pairs.len(), b':');
+    for (id, h) in pairs {
+        f.put(b"[2:");
+        f.str(id.as_bytes());
+        f.str(h.as_bytes());
+        f.put(b"]");
+    }
+    f.put(b"]");
+    URL_SAFE_NO_PAD.encode(f.h.finalize())
+}
+
 /// hashValue: SHA-1 of the canonical feed, base64url.
 pub fn hash_value(v: &Value) -> String {
-    let mut f = Feeder { h: Sha1::new(), num: String::new() };
+    let mut f = Feeder { h: Sha1::new(), num: ryu_js::Buffer::new() };
     f.feed(v);
     URL_SAFE_NO_PAD.encode(f.h.finalize())
 }

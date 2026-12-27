@@ -18,32 +18,36 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue};
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const SAVE_INTERVAL: Duration = Duration::from_millis(5000);
 const PREFIX_FP_CACHE_MAX: usize = 256;
 
-static PREFIX_FP_CACHE: LazyLock<Mutex<HashMap<(String, String, usize, usize), String>>> =
+// Sync, restore and reload can all replace a conversation without changing
+// the message count. Only reuse a prefix for the exact immutable array.
+type PrefixCache = HashMap<(String, String, usize), (Weak<Vec<Value>>, String)>;
+static PREFIX_FP_CACHE: LazyLock<Mutex<PrefixCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn invalidate_prefix_fp(cha: &str, chat_id: &str) {
     if let Ok(mut map) = PREFIX_FP_CACHE.lock() {
-        map.retain(|(c, id, _, _), _| !(c == cha && id == chat_id));
+        map.retain(|(c, id, _), _| !(c == cha && id == chat_id));
     }
 }
 
 fn prefix_matches_cached(cha: &str, chat_id: &str, chat: &Value, base: &(usize, String), use_cache: bool) -> bool {
-    let Some(m) = chat.get("message").as_arr() else { return false };
+    let Value::Arr(m) = chat.get("message") else { return false };
     if base.0 > m.len() {
         return false;
     }
     if !use_cache {
         return prefix_fingerprint(m, base.0) == base.1;
     }
-    let key = (cha.to_string(), chat_id.to_string(), base.0, m.len());
+    let key = (cha.to_string(), chat_id.to_string(), base.0);
+    let array = Arc::downgrade(m);
     if let Ok(map) = PREFIX_FP_CACHE.lock() {
-        if let Some(fp) = map.get(&key) {
+        if let Some((_, fp)) = map.get(&key).filter(|(old, _)| old.ptr_eq(&array)) {
             return fp == &base.1;
         }
     }
@@ -52,9 +56,20 @@ fn prefix_matches_cached(cha: &str, chat_id: &str, chat: &Value, base: &(usize, 
         if map.len() >= PREFIX_FP_CACHE_MAX {
             map.clear();
         }
-        map.insert(key, fp.clone());
+        map.insert(key, (array, fp.clone()));
     }
     fp == base.1
+}
+
+#[cfg(test)]
+#[test]
+fn chat_delta_rechecks_the_prefix_after_a_same_length_sync_replacement() {
+    let make = |text: &str| jsobj! {"message" => Value::from(vec![jsobj! {"role" => "user", "data" => text}])};
+    let first = make("before");
+    let second = make("edited");
+    let base = (1, prefix_fingerprint(first.get("message").as_arr().unwrap(), 1));
+    assert!(prefix_matches_cached("cha", "room", &first, &base, true));
+    assert!(!prefix_matches_cached("cha", "room", &second, &base, true));
 }
 
 fn err500(e: impl std::fmt::Display) -> Resp {
@@ -227,11 +242,14 @@ pub async fn write_db(s: AppState, h: HeaderMap, body: Bytes) -> Resp {
             lap("guards+hydrate+plugins", &t);
             let merged = ctx.doc.prepare(&full);
             lap("encode", &t);
-            ctx.init_chat_store(st, &mut full);
-            lap("chat store", &t);
             ctx.doc.write(&merged)?;
             lap("kv.set", &t);
+            // Publish the new chat store only after the disk write succeeds.
+            let written = full.clone();
+            ctx.init_chat_store(st, &mut full);
+            lap("chat store", &t);
             let view = ctx.strip_for_client(&full, true)?.normalized();
+            ctx.bind_written_rooms(st, &written, &full, &view);
             lap("strip view", &t);
             let etag = hex::encode(md5_digest(&risusave::encode_legacy(&view)));
             let mut hashes = RootHashes::build(&view);

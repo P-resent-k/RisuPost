@@ -6,7 +6,7 @@ use super::*;
 use crate::doc_store::DocKind;
 
 const WIDTH: usize = 32;
-const MIN: usize = 192 * 1024;
+pub(super) const MIN: usize = 192 * 1024;
 const MAX_BASIS: usize = 64 * 1024 * 1024;
 pub(super) const MAX_CHATS: usize = 8;
 const MAX_BLOCKS: usize = 8192;
@@ -157,9 +157,9 @@ pub(super) fn unpack(bases: &Chats, deltas: &Value) -> Option<Chats> {
     Some(out)
 }
 
-/// Read the basis and apply under the same storage lock. A changed basis is
-/// an ordinary optimistic conflict. No partial writes, including other keys.
-pub(super) fn apply(host: &mut ServerHost<'_>, mut change: Change, deltas: Value) -> Result<ApplyResult, String> {
+/// Bind every omitted body to a known room with an expected content hash.
+/// The final transaction rechecks it after reconstruction, including on retry.
+pub(super) fn basis_ids(change: &Change, deltas: &Value) -> Result<Vec<String>, String> {
     let Some(parts) = deltas.as_obj().filter(|o| !o.is_empty() && o.len() <= MAX_CHATS) else {
         return Err("invalid chat blocks".into());
     };
@@ -172,13 +172,8 @@ pub(super) fn apply(host: &mut ServerHost<'_>, mut change: Change, deltas: Value
         }
         ids.push(key.to_owned());
     }
-    let local = bases(host, &ids);
-    let Some(decoded) = unpack(&local, &deltas) else {
-        return Ok(ApplyResult { ok:false, rev:String::new(), changed:Some(ids), refused:None });
-    };
-    for (id, chat) in decoded {
-        change.upserts.get_mut(&id).unwrap().v = chat;
+    if change.upserts.values().filter(|u| u.v.is_undefined()).count() != ids.len() {
+        return Err("incomplete upsert".into());
     }
-    if change.upserts.values().any(|u| u.v.is_undefined()) { return Err("incomplete upsert".into()); }
-    store::apply(host, change)
+    Ok(ids)
 }

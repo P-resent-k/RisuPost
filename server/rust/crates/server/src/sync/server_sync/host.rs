@@ -48,46 +48,14 @@ pub(super) struct ServerHost<'a> {
     pub(super) ctx: &'a DbCtx,
     pub(super) st: &'a mut DbState,
     pub(super) projected: Option<Arc<projected::Projection>>,
-    pub(super) edits: HashSet<String>,
+    pub(super) edits: projected::RoomEdits,
+    pub(super) at: Option<snapshot::Stamp>,
+    pub(super) pending: commit::Pending,
 }
 
-impl ServerHost<'_> {
-    pub(super) fn index_snapshot(&mut self) -> Result<IndexResult, String> {
-        let mut result = store::index(self)?;
-        result.snapshot = Some(self.sync.sync_version());
-        Ok(result)
-    }
-
-    /// The undo point is the data from before sync changed it. A failure to
-    /// keep it fails the apply (nothing is written without one), as in Node.
-    fn keep_undo_point(&mut self) -> Result<(), String> {
-        self.ctx.refuse_if_locked().map_err(|e| e.message)?;
-        let undo = self.sync.meta("undo");
-        if let Some(u) = undo.as_ref().filter(|u| u.truthy()) {
-            if u.get("version").as_str() == Some(self.sync.data_version().as_str()) && self.sync.undo_exists() {
-                return Ok(());
-            }
-        }
-        let saved = match self.ctx.doc.size().map_err(|e| e.to_string())? {
-            Some(_) => {
-                let doc = &self.ctx.doc;
-                self.ctx
-                    .kv
-                    .tx(|c| {
-                        doc.snapshot_to_in(c, SYNC_UNDO_KEY)?;
-                        crate::plugin_storage::snapshot_to(c, SYNC_UNDO_ID)
-                    })
-                    .map_err(|e| format!("Cannot keep the undo point: {e}"))?;
-                true
-            }
-            None => false,
-        };
-        if saved {
-            self.sync.set_meta("undo", &jsobj! {"at" => now_ms(), "version" => Value::Null});
-        } else if undo.map(|u| u.truthy()).unwrap_or(false) {
-            self.sync.set_meta("undo", &Value::Null);
-        }
-        Ok(())
+impl<'a> ServerHost<'a> {
+    fn new(sync: &'a Sync, ctx: &'a DbCtx, st: &'a mut DbState) -> Self {
+        Self { sync, ctx, st, projected: None, edits: projected::RoomEdits::default(), at: None, pending: commit::Pending::default() }
     }
 }
 
@@ -99,26 +67,60 @@ impl Host for ServerHost<'_> {
         now_ms()
     }
     fn read_entities(&mut self, purpose: store::ReadPurpose<'_>) -> Result<crate::sync::entities::Entities, String> {
+        if let store::ReadPurpose::Values(ids) = &purpose {
+            if let Some(values) = self.select_values(ids)? {
+                return Ok(values);
+            }
+        }
         self.entities_for(purpose)
+    }
+    fn cached_read(&mut self, purpose: &store::ReadPurpose<'_>, synced: Option<&store::SyncedTimes>) -> Result<Option<store::Indexed>, String> {
+        self.cached(purpose, synced)
+    }
+    fn publish(&mut self, read: &store::Indexed) -> Result<(), String> {
+        self.remember(read)
+    }
+    fn previous(&self) -> Option<store::Indexed> {
+        self.previous_index()
+    }
+    fn load_index(&mut self) -> Result<Index, String> {
+        let Some(bytes) = self.ctx.kv.get("sync/meta/index").map_err(|e| e.to_string())? else { return Ok(Index::new()) };
+        let value = crate::jsjson::parse(&bytes).map_err(|e| format!("cannot decode sync index: {e}"))?;
+        crate::sync::index::index_from_value(&value)
+    }
+    fn save_index(&mut self, entries: &Index) -> Result<(), String> {
+        self.ctx.kv.set("sync/meta/index", &metadata::index_bytes(entries)).map_err(|e| e.to_string())
+    }
+    fn save_meta(&mut self, key: &str, v: &Value) -> Result<(), String> {
+        save_meta(self.sync.kv(), key, v)
     }
     fn read_full_db(&mut self) -> Result<Value, String> {
         let (db, lang) = local_data::read_full_db(self)?;
         self.sync.vol.lock_or_recover().language = lang;
         Ok(self.sync.with_other_rows(db))
     }
-    fn replace_full_db(&mut self, db: Value) -> Result<(), String> {
-        self.keep_undo_point()?;
-        let db = self.sync.own_row_only(db);
-        let r = local_data::replace_full_db(self, db);
-        self.sync.bump_epoch();
-        if let Some(mut u) = self.sync.meta("undo").filter(|u| u.truthy()) {
-            u.set("version", Value::from(self.sync.data_version()));
-            self.sync.set_meta("undo", &u);
+    fn bind_guard(&mut self, guard: Option<store::Guard>) {
+        self.pending = commit::Pending { guard, ..Default::default() };
+    }
+    fn replace_existing_rooms(&mut self, change: &Change) -> Result<bool, String> {
+        let Some(projected) = &self.projected else { return Ok(false) };
+        let Some(patch) = projected.chat_patch(self.ctx, change)? else { return Ok(false) };
+        let generation = self.ctx.doc.generation();
+        self.commit(true, |c| self.ctx.doc.write_chat_patch_in(c, &patch))?;
+        if !self.ctx.accept_peer_rooms(self.st, generation, &patch) {
+            self.ctx.invalidate(self.st);
+            if should_prewarm_view_cache(&self.sync.state.cfg.shell_platform, crate::app_shell::screen_visible()) {
+                let _ = self.ctx.load_cache_if_missing(self.st, false);
+            }
         }
-        // Pages loaded before hold the old data; revoked inside the storage
-        // queue so no save of theirs lands in between. Also after a failure.
-        self.sync.state.session_lock.revoke_all();
-        r
+        self.st.last_room_delta = patch.receipt(generation);
+        Ok(true)
+    }
+
+    fn replace_full_db(&mut self, db: Value) -> Result<(), String> {
+        let (db, devices) = self.sync.own_row_only(db);
+        self.pending.devices = Some(devices);
+        local_data::replace_full_db(self, db)
     }
     fn get_meta(&mut self, key: &str) -> Option<Value> {
         self.sync.meta(key)
@@ -131,7 +133,8 @@ impl Host for ServerHost<'_> {
         for (id, row) in rows {
             all.set(id, row.clone());
         }
-        self.sync.set_other_rows(all);
+        self.pending.devices = Some(all);
+        self.commit(false, |_| Ok(()))?;
         Ok(true)
     }
     /// The plugin storage row for plugin values, database.bin for the rest
@@ -281,23 +284,19 @@ impl LocalStore for ServerHost<'_> {
         let doc = &self.ctx.doc;
         {
             let mut c = self.sync.cache.lock_or_reset();
-            c.projected = None;
             c.fingerprint = None;
             c.db = None;
         }
-        self.ctx
-            .kv
-            .tx(|c| {
-                doc.write_in(c, &encoded)?;
-                for k in &plugins.remove {
-                    crate::plugin_storage::remove(c, k)?;
-                }
-                for (k, v) in &plugins.set {
-                    crate::plugin_storage::set(c, k, v)?;
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
+        self.commit(true, |c| {
+            doc.write_in(c, &encoded)?;
+            for k in &plugins.remove {
+                crate::plugin_storage::remove(c, k)?;
+            }
+            for (k, v) in &plugins.set {
+                crate::plugin_storage::set(c, k, v)?;
+            }
+            Ok(())
+        })?;
         lap("write");
         drop(encoded);
         // Invalidate stale view + chat store. On desktop with a visible screen,
@@ -322,14 +321,14 @@ impl LocalStore for ServerHost<'_> {
         // nor a millisecond timestamp can distinguish rapid plugin writes.
         let mut old = std::mem::take(&mut self.sync.cache.lock_or_reset().plugins);
         let mut rows = Vec::with_capacity(old.len());
-        self.ctx.kv.tx(|c| crate::plugin_storage::visit_raw(c, |key, bytes| {
+        crate::plugin_storage::visit_raw(&self.ctx.kv.lock(), |key, bytes| {
             let hash: [u8; 32] = Sha256::digest(bytes).into();
             let value = match old.remove(&key) {
                 Some((previous, value)) if hash == previous => Ok(value),
                 _ => Err(bytes.to_vec()),
             };
             rows.push((key, hash, value));
-        })).map_err(|e| e.to_string())?;
+        }).map_err(|e| e.to_string())?;
         drop(old);
         let mut out = IndexMap::with_capacity(rows.len());
         let mut next = HashMap::with_capacity(rows.len());
@@ -350,18 +349,18 @@ impl LocalStore for ServerHost<'_> {
         let cha = stub.get("chaId").as_str().unwrap_or("").to_string();
         let at = stub.get("archivedAt").as_f64().unwrap_or(0.0) as i64;
         let key = crate::archive::row_key(&cha, at);
-        let size = self.ctx.kv.size(&key).ok().flatten().unwrap_or(-1);
-        let upd = self.ctx.kv.updated_at(&key).ok().flatten().unwrap_or(-1);
-        if let Some((s, u, v)) = self.sync.cache.lock_or_reset().archive.get(&key) {
-            if *s == size && *u == upd && size >= 0 {
-                return Ok(v.clone());
-            }
+        let fingerprint: Option<[u8; 32]> = self.ctx.kv.content_fingerprint(&key)
+            .map_err(|e| e.to_string())?.map(|bytes| Sha256::digest(bytes).into());
+        if let Some((hash, v)) = self.sync.cache.lock_or_reset().archive.get(&key) {
+            if Some(*hash) == fingerprint { return Ok(v.clone()); }
         }
         let name = stub.get("name").as_str().filter(|s| !s.is_empty()).unwrap_or(&cha).to_string();
         match crate::archive::decode_payload(&self.ctx.kv, &cha, at)? {
             Some((payload, _)) => {
                 let c = payload.get("character").clone();
-                self.sync.cache.lock_or_reset().archive.insert(key, (size, upd, c.clone()));
+                if let Some(hash) = fingerprint {
+                    self.sync.cache.lock_or_reset().archive.insert(key, (hash, c.clone()));
+                }
                 Ok(c)
             }
             None => Err(format!("Deactivated character data missing: {name}")),
@@ -373,12 +372,15 @@ impl LocalStore for ServerHost<'_> {
         if !crate::archive::is_archivable_cha_id(cha) {
             return Err(format!("Cannot deactivate character {}", crate::jsjson::to_js_string(character.get("chaId"))));
         }
-        crate::archive::store_row(&self.ctx.kv, cha, &character.normalized()).map_err(|(_, _, m)| m)
+        let row = crate::archive::prepare_row(&self.ctx.kv, cha, &character.normalized())?;
+        let stub = row.stub.clone();
+        self.pending.archives.push(row);
+        Ok(stub)
     }
 }
 
 /// This device as a [`LocalSide`]: every call holds the storage queue.
-pub(super) struct ServerLocal(pub(super) Arc<Sync>);
+pub(super) struct ServerLocal(pub(super) Arc<Sync>, pub(super) Option<String>);
 
 impl ServerLocal {
     pub(super) async fn run<T: Send + 'static>(&self, f: impl FnOnce(&mut ServerHost) -> Result<T, String> + Send + 'static) -> Result<T, SyncError> {
@@ -389,7 +391,7 @@ impl ServerLocal {
             .state
             .with_db(move |ctx, st| {
                 log::debug!("[Sync] local: queue wait {} ms", t.elapsed().as_millis());
-                let mut host = ServerHost { sync: &sync, ctx, st, projected: None, edits: HashSet::new() };
+                let mut host = ServerHost::new(&sync, ctx, st);
                 f(&mut host)
             })
             .await;
@@ -417,24 +419,21 @@ impl SyncSide for ServerLocal {
         if self.0.updating() {
             return Err(SyncError::coded("Sync paused for update", "SYNC_PAUSED"));
         }
-        self.run(move |h| store::apply(h, change)).await
+        let ticket = self.0.track(self.1.as_deref().unwrap_or(""), activity::Flow::Receive, activity::Batch::change(&change), false);
+        let result = self.run(move |h| store::apply(h, change)).await?;
+        ticket.applied(result.ok);
+        Ok(result)
     }
-    async fn set_base(&self, peer: &str, base: Base) -> Result<(), SyncError> {
+    async fn set_base(&self, peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
         let peer = peer.to_string();
-        self.0.blocking(move |s| meta_set(s.kv(), &format!("base/{peer}"), &store::base_to_value(&base))).await;
-        Ok(())
+        self.0.blocking(move |s| s.save_agreement(&peer, base)).await.map_err(SyncError::new)
     }
 }
 
 impl LocalSide for ServerLocal {
-    async fn get_base(&self, peer: &str) -> Option<Base> {
+    async fn get_base(&self, peer: &str) -> Result<Option<Arc<Base>>, SyncError> {
         let peer = peer.to_string();
-        self.0
-            .blocking(move |s| {
-                let mut h = MetaOnly(s);
-                store::get_base(&mut h, &peer)
-            })
-            .await
+        self.0.blocking(move |s| s.load_agreement(&peer)).await.map_err(SyncError::new)
     }
 }
 
@@ -517,6 +516,85 @@ mod prewarm_tests {
     }
 
     #[tokio::test]
+    async fn undo_reuses_only_an_unchanged_plugin_store() {
+        use crate::plugin_storage as plugins;
+        let (sync, dir) = make_sync_for_platform("android");
+        sync.state.with_db({
+            let sync = sync.clone();
+            move |ctx, st| {
+                let key = plugins::kv_key_for("opaque");
+                let manifest = format!("{}{SYNC_UNDO_ID}", plugins::SNAPSHOT_PREFIX);
+                let local_write = |t| {
+                    let db = jsobj! {"characters" => Value::new_arr(), "temperature" => t};
+                    ctx.doc.write(&ctx.doc.prepare(&db)).unwrap();
+                };
+                local_write(42.0);
+                ctx.kv.set(&key, b"first").unwrap();
+                let host = ServerHost::new(&sync, ctx, st);
+                host.commit(true, |_| Ok(())).unwrap();
+                let saved = sync.revisions().unwrap().plugins;
+                let first = ctx.kv.get(&manifest).unwrap().unwrap();
+                local_write(43.0);
+                host.commit(true, |_| Ok(())).unwrap();
+                assert_eq!(sync.revisions().unwrap().plugins, saved, "a chat-only write copied the plugin store");
+                ctx.kv.set(&key, b"other").unwrap();
+                host.commit(true, |_| Ok(())).unwrap();
+                let second = ctx.kv.get(&manifest).unwrap().unwrap();
+                assert_ne!(first, second);
+                ctx.kv.tx(|c| plugins::drop_snapshot(c, SYNC_UNDO_ID)).unwrap();
+                local_write(44.0);
+                host.commit(true, |_| Ok(())).unwrap();
+                assert_eq!(ctx.kv.get(&manifest).unwrap().unwrap(), second);
+                ctx.kv.set(&key, b"later").unwrap();
+                ctx.kv.tx(|c| plugins::restore_from(c, SYNC_UNDO_ID)).unwrap();
+                assert_eq!(ctx.kv.get(&key).unwrap().unwrap().as_slice(), b"other");
+            }
+        }).await;
+        drop(sync);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_epoch_write_rolls_back_the_whole_sync_and_undo() {
+        let (sync, dir) = make_sync_for_platform("android");
+        sync.state.with_db({
+            let sync = sync.clone();
+            move |ctx, st| {
+                let initial = jsobj! {"characters" => Value::new_arr(), "temperature" => 42.0};
+                ctx.doc.write(&ctx.doc.prepare(&initial)).unwrap();
+                let raw = ctx.doc.read_encoded().unwrap().unwrap();
+                let rev = sync.revisions().unwrap();
+                let key = crate::plugin_storage::kv_key_for("test");
+                let mut host = ServerHost::new(&sync, ctx, st);
+                let archived = jsobj! {"chaId" => "archived", "name" => "test", "chats" => Value::new_arr()};
+                let stub = host.archive_write(&archived).unwrap();
+                let archive = crate::archive::row_key("archived", stub.get("archivedAt").as_f64().unwrap() as i64);
+                host.pending.devices = Some(jsobj! {"peer" => jsobj! {"name" => "Phone"}});
+                let next = jsobj! {"temperature" => 98.0, "characters" => Value::new_arr()};
+                let writes = || PluginWrites { set: vec![("test".into(), Value::from("changed"))], remove: Vec::new() };
+                ctx.kv.lock().execute_batch("CREATE TEMP TRIGGER reject_epoch BEFORE INSERT ON main.kv
+                    WHEN NEW.key='sync/meta/epoch' BEGIN SELECT RAISE(ABORT, 'forced epoch failure'); END;").unwrap();
+                let error = host.replace_raw_db(next.clone(), writes()).unwrap_err();
+                assert!(error.contains("forced epoch failure"), "{error}");
+                assert_eq!(ctx.doc.read_encoded().unwrap().unwrap(), raw);
+                assert_eq!(sync.revisions().unwrap(), rev);
+                for k in [key.as_str(), archive.as_str(), SYNC_UNDO_KEY, "sync/meta/undo", "sync/meta/epoch", "sync/meta/devices", "sync/meta/devicesEpoch"] {
+                    assert!(ctx.kv.get(k).unwrap().is_none(), "commit leaked {k}");
+                }
+                ctx.kv.lock().execute_batch("DROP TRIGGER reject_epoch").unwrap();
+                host.replace_raw_db(next, writes()).unwrap();
+                assert_ne!(ctx.doc.read_encoded().unwrap().unwrap(), raw);
+                for k in [key.as_str(), archive.as_str(), SYNC_UNDO_KEY, "sync/meta/undo", "sync/meta/epoch", "sync/meta/devices", "sync/meta/devicesEpoch"] {
+                    assert!(ctx.kv.get(k).unwrap().is_some(), "commit missed {k}");
+                }
+                assert_eq!(sync.meta("epoch").unwrap().as_f64(), Some(1.0));
+            }
+        }).await;
+        drop(sync);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn replace_raw_db_skips_prewarm_on_mobile_and_hidden_screens() {
         let _restore = VisibleGuard(crate::app_shell::screen_visible());
         let sample = crate::jsjson::parse(br#"{"temperature":80,"characters":[],"botPresets":[]}"#).unwrap();
@@ -530,7 +608,7 @@ mod prewarm_tests {
                 let sync = mobile_sync.clone();
                 let db = sample.clone();
                 move |ctx, st| {
-                    let mut host = ServerHost { sync: &sync, ctx, st, projected: None, edits: HashSet::new() };
+                    let mut host = ServerHost::new(&sync, ctx, st);
                     host.replace_raw_db(db, PluginWrites::default()).unwrap();
                     (host.st.cache.is_some(), host.ctx.release_derived(host.st) > 0, host.ctx.doc.size().unwrap().is_some())
                 }
@@ -551,7 +629,7 @@ mod prewarm_tests {
                 let sync = hidden_sync.clone();
                 let db = sample.clone();
                 move |ctx, st| {
-                    let mut host = ServerHost { sync: &sync, ctx, st, projected: None, edits: HashSet::new() };
+                    let mut host = ServerHost::new(&sync, ctx, st);
                     host.replace_raw_db(db, PluginWrites::default()).unwrap();
                     (host.st.cache.is_some(), host.ctx.release_derived(host.st) > 0, host.ctx.doc.size().unwrap().is_some())
                 }
@@ -574,7 +652,7 @@ mod prewarm_tests {
                     let sync = desk_sync.clone();
                     let db = sample;
                     move |ctx, st| {
-                        let mut host = ServerHost { sync: &sync, ctx, st, projected: None, edits: HashSet::new() };
+                        let mut host = ServerHost::new(&sync, ctx, st);
                         host.replace_raw_db(db, PluginWrites::default()).unwrap();
                         (host.st.cache.is_some(), host.ctx.release_derived(host.st) > 0)
                     }

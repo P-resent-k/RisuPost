@@ -15,7 +15,7 @@ use crate::lock::LockExt;
 use super::blobs::{self, BlobSide, Kind, LocalBlobs, Payload};
 use super::decide;
 
-use super::index::{index_from_value, index_to_value, Index};
+use super::index::{index_to_value, Index};
 use super::lan::{self, Lan};
 use super::local_data::{self, LocalStore, PluginWrites};
 use super::reconcile::Base;
@@ -131,7 +131,13 @@ pub fn meta_get(kv: &Kv, key: &str) -> Option<Value> {
 }
 
 pub fn meta_set(kv: &Kv, key: &str, v: &Value) {
-    let _ = kv.set(&format!("sync/meta/{key}"), &crate::jsjson::to_vec(v));
+    if let Err(e) = save_meta(kv, key, v) {
+        log::warn!("[Sync] Failed to save {key}: {e}");
+    }
+}
+
+fn save_meta(kv: &Kv, key: &str, v: &Value) -> Result<(), String> {
+    kv.set(&format!("sync/meta/{key}"), &crate::jsjson::to_vec(v)).map_err(|e| e.to_string())
 }
 
 // ── volatile state (Node: module-level Maps) ───────────────────────────────
@@ -144,6 +150,7 @@ struct Vol {
     verified: HashMap<String, (String, Instant)>,
     status: HashMap<String, Value>,
     progress: Option<Value>,
+    activity: activity::Activity,
     settled: HashMap<String, String>,
     relocated_at: HashMap<String, f64>,
     questions: IndexMap<String, Value>,
@@ -187,10 +194,7 @@ struct Vol {
     /// Bumped whenever offline search is resumed or an inbound peer contacts us,
     /// preventing an older in-flight `sync_all()` from latching `offline_halted`.
     resume_epoch: u64,
-    /// Monotonic generation for `touch_cache()` so only the newest timer evicts.
-    cache_gen: u64,
-    /// Cached `blob_version()` keyed by `(kv.blob_generation(), InlayStore::generation())`.
-    blob_summary_cache: Option<(u64, u64, Instant, String)>,
+    blob_summary_cache: Option<(revisions::Revision, u64, Instant, String)>,
     /// Throttle `notify_ui()` during fast blob/entity progress updates.
     last_progress_notify: Option<Instant>,
     last_progress_phase: Option<String>,
@@ -198,11 +202,14 @@ struct Vol {
 
 #[derive(Default)]
 struct DecodedCache {
+    snapshot: Option<snapshot::Snapshot>,
+    exchange: wire::Exchange,
+    base: Option<(String, revisions::Revision, Arc<Base>)>,
     projected: Option<Arc<projected::Projection>>,
     fingerprint: Option<Vec<u8>>,
     db: Option<Value>,
     hashes: HashMap<String, (Value, String)>,
-    archive: HashMap<String, (i64, i64, Value)>,
+    archive: HashMap<String, ([u8; 32], Value)>,
     plugins: HashMap<String, ([u8; 32], Value)>,
     last_used: Option<Instant>,
 }
@@ -377,7 +384,7 @@ impl Sync {
                 }
             }
             let _guard = NoticeGuard(me.clone());
-            let r = ServerLocal(me.clone())
+            let r = ServerLocal(me.clone(), None)
                 .run(|h| {
                     store::notice(h)?;
                     Ok(h.sync.data_version())
@@ -478,6 +485,15 @@ impl Sync {
         }
     }
 
+    fn writes_allowed(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        !self.locked() && !self.updating() && self.paused_since().is_none()
+            && !self.state.stopping.load(SeqCst)
+            && !self.state.import_in_progress.load(SeqCst)
+            && !self.state.account_import_blocking.load(SeqCst)
+            && self.state.import_threads.load(SeqCst) == 0
+    }
+
     fn updating(&self) -> bool {
         crate::app_shell::installing() || self.update_hold.borrow().is_some_and(|until| until > Instant::now())
     }
@@ -495,18 +511,6 @@ impl Sync {
         self.meta("devices").filter(|v| v.is_obj()).unwrap_or_else(Value::new_obj)
     }
 
-    fn set_other_rows(&self, rows: Value) {
-        let _g = self.meta_lock.lock_or_recover();
-        if crate::jsjson::stringify(&rows) == crate::jsjson::stringify(&self.other_rows()) {
-            return;
-        }
-        self.set_meta("devices", &rows);
-        let n = self.meta("devicesEpoch").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        self.set_meta("devicesEpoch", &Value::Num(n + 1.0));
-        self.notify_ui();
-        self.notify_peers();
-        self.pass_wake.notify_one();
-    }
 
     fn with_other_rows(&self, mut db: Value) -> Value {
         let others = self.other_rows();
@@ -521,7 +525,7 @@ impl Sync {
         db
     }
 
-    fn own_row_only(&self, mut next: Value) -> Value {
+    fn own_row_only(&self, mut next: Value) -> (Value, Value) {
         let rows = next.get("risuPostDevices").as_obj().cloned().unwrap_or_default();
         let mut others = Obj::new();
         let mut own = None;
@@ -535,7 +539,6 @@ impl Sync {
                 others.insert(id.clone(), row.clone());
             }
         }
-        self.set_other_rows(Value::from(others));
         match own {
             Some(row) => {
                 let mut o = Obj::new();
@@ -546,7 +549,7 @@ impl Sync {
                 next.delete("risuPostDevices");
             }
         }
-        next
+        (next, Value::from(others))
     }
 
     fn bump_epoch(&self) {
@@ -595,13 +598,9 @@ impl Sync {
         }
     }
 
-    /// Cheap summary of KV blobs (`assets/`, `inlay_meta/`, `coldstorage/`) and
-    /// `save/inlays/` files so `sync_version()` notices blob-only changes.
-    /// Cached by `(kv.blob_generation(), InlayStore::generation())` (with a 10s
-    /// TTL fallback for external disk edits) so `/api/sync/version` never stalls
-    /// scanning thousands of asset rows or inlay files under a probe timeout.
-    fn blob_version(&self) -> String {
-        let kv_gen = self.kv().blob_generation();
+    /// A chat write or an undo snapshot cannot invalidate a file listing.
+    /// The TTL is a fallback for out-of-process edits under save/inlays.
+    fn blob_version(&self, kv_gen: revisions::Revision) -> String {
         let inlay_gen = crate::inlays::InlayStore::generation();
         {
             let vol = self.vol.lock_or_recover();
@@ -611,35 +610,21 @@ impl Sync {
                 }
             }
         }
-        let (ac, ab, au) = crate::assets::blob_sync_summary(self.kv()).unwrap_or((0, 0, 0));
-        let (ic, ib, iu) = crate::inlays::InlayStore::new(&self.state.cfg.save_dir()).summary_raw().unwrap_or((0, 0, 0));
-        // A peer upgrading from 1.5.1 must invalidate settled file pairs
-        // even if every file is unchanged. It can now receive empty-file repairs.
-        let summary = format!("r1.{ac}.{ab}.{au}.{ic}.{ib}.{iu}");
+        let Ok((ac, ab, au)) = crate::assets::blob_sync_summary(self.kv()) else { return format!("retry.{}", rand_f64()) };
+        let Ok((ic, ib, iu)) = crate::inlays::InlayStore::new(&self.state.cfg.save_dir()).summary_raw() else { return format!("retry.{}", rand_f64()) };
+        // Equal-sized renames within the same clock tick also require a pass.
+        let summary = format!("r1.{ac}.{ab}.{au}.{ic}.{ib}.{iu}.{kv_gen}.{inlay_gen}");
         self.vol.lock_or_recover().blob_summary_cache = Some((kv_gen, inlay_gen, Instant::now(), summary.clone()));
         summary
     }
 
-    /// Device pointers and blob summaries live outside undo snapshots but do affect
-    /// a peer's synced state. Keep them after the final `|` so `rsplit_once('|')`
-    /// recovers `data_version()`.
+    /// Never cache an error as a stable empty database or file set.
     fn sync_version(&self) -> String {
-        let epoch = self.meta("devicesEpoch").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        format!("{}|{epoch}:{}", self.data_version(), self.blob_version())
+        self.revisions().map(|r| self.version_at(r)).unwrap_or_else(|_| format!("pending:{}|0:retry.{}", rand_f64(), rand_f64()))
     }
 
-    /// dataVersion(): database.bin's version (including in-process generation to
-    /// prevent same-millisecond write collisions) plus the plugin rows.
     fn data_version(&self) -> String {
-        let db_part = self.db_version();
-        let gen = self.state.db.doc.generation();
-        let rows = self
-            .plugin_rows()
-            .into_iter()
-            .map(|(k, size, upd)| Value::from(vec![Value::from(k.as_str()), Value::Num(size as f64), upd.map(|u| Value::Num(u as f64)).unwrap_or(Value::Null)]))
-            .collect::<Vec<_>>();
-        let json = crate::jsjson::stringify(&Value::from(rows)).unwrap_or_default();
-        format!("{db_part}:{gen}|{}", sha256_hex(&json))
+        self.revisions().map(|r| self.data_at(r)).unwrap_or_else(|_| format!("pending:{}", rand_f64()))
     }
 
     /// database.bin's own version (Node `deps.dataVersion()`): its write time, or `pending:` while a save is not written yet.
@@ -651,10 +636,6 @@ impl Sync {
         }
     }
 
-    /// Plugin storage rows: (key, size, updated_at).
-    fn plugin_rows(&self) -> Vec<(String, i64, Option<i64>)> {
-        crate::plugin_storage::list_versioned(&self.kv().lock()).unwrap_or_default()
-    }
 
 
     fn recent_margin(&self) -> f64 {
@@ -684,32 +665,29 @@ impl Sync {
     }
 
     fn touch_cache(&self) {
-        self.cache.lock_or_reset().last_used = Some(Instant::now());
-        let gen = {
-            let mut vol = self.vol.lock_or_recover();
-            vol.cache_gen = vol.cache_gen.wrapping_add(1);
-            vol.cache_gen
-        };
+        // At most one sleeping task per cache, even on an initial transfer
+        // with thousands of reads. An evicted cache can start a new timer.
+        if self.cache.lock_or_reset().last_used.replace(Instant::now()).is_some() {
+            return;
+        }
         let weak = self.weak.lock_or_recover().clone();
         tokio::spawn(async move {
-            tokio::time::sleep(CACHE_TTL + Duration::from_millis(50)).await;
-            if let Some(s) = weak.upgrade() {
-                if s.vol.lock_or_recover().cache_gen != gen {
-                    return;
-                }
-                let freed = {
+            let mut delay = CACHE_TTL;
+            loop {
+                tokio::time::sleep(delay + Duration::from_millis(50)).await;
+                let Some(s) = weak.upgrade() else { return };
+                let retired = {
                     let mut c = s.cache.lock_or_reset();
-                    if c.last_used.map(|t| t.elapsed() >= CACHE_TTL).unwrap_or(true) {
-                        let had_data = c.projected.is_some() || c.db.is_some() || !c.hashes.is_empty() || !c.archive.is_empty();
-                        *c = DecodedCache::default();
-                        had_data
-                    } else {
-                        false
+                    let Some(last) = c.last_used else { return };
+                    if let Some(remaining) = CACHE_TTL.checked_sub(last.elapsed()) {
+                        delay = remaining;
+                        continue;
                     }
+                    std::mem::take(&mut *c)
                 };
-                if freed {
-                    crate::memory::purge_os_allocator();
-                }
+                drop(retired);
+                crate::memory::purge_os_allocator();
+                return;
             }
         });
     }
@@ -739,6 +717,14 @@ macro_rules! check_auth {
 }
 
 mod host;
+mod activity;
+mod commit;
+mod undo;
+mod files;
+mod revisions;
+mod snapshot;
+mod wire;
+mod metadata;
 mod chat_blocks;
 mod projected;
 mod remote;

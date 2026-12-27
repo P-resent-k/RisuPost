@@ -155,6 +155,11 @@ pub trait DocStore: Send + Sync {
     fn write(&self, doc: &PreparedDoc) -> KvResult<()>;
     /// [`Self::write`] inside a [`Kv::tx`] transaction.
     fn write_in(&self, c: &Connection, doc: &PreparedDoc) -> KvResult<()>;
+    /// Compare-and-replace only existing chat rows in the caller's transaction.
+    /// A format switch must never reinterpret a row patch as a complete DB.
+    fn write_chat_patch_in(&self, _c: &Connection, _patch: &crate::doc_rows::ChatPatch) -> KvResult<()> {
+        Err(crate::doc_rows::kerr("chat row patch requires a row document"))
+    }
     /// Replaces the whole document directly from an already-decoded [`Value`]
     /// inside a [`Kv::tx`] transaction. Row stores stream rows one at a time
     /// without materializing all encoded rows in RAM or re-decoding.
@@ -480,6 +485,9 @@ impl DocStore for DocSwitch {
     }
     fn write_in(&self, c: &Connection, doc: &PreparedDoc) -> KvResult<()> {
         self.current().write_in(c, doc)
+    }
+    fn write_chat_patch_in(&self, c: &Connection, patch: &crate::doc_rows::ChatPatch) -> KvResult<()> {
+        self.current().write_chat_patch_in(c, patch)
     }
     fn write_value_in(&self, c: &Connection, full: &Value) -> KvResult<()> {
         self.current().write_value_in(c, full)

@@ -83,7 +83,7 @@ pub fn stubs_of(db: &Value) -> Vec<Value> {
     crate::archive::archived_stubs(db)
 }
 
-fn stub_usable(s: &Value) -> bool {
+pub(super) fn stub_usable(s: &Value) -> bool {
     s.get("chaId").as_str().is_some() && crate::archive::is_valid_archived_at(s.get("archivedAt"))
 }
 
@@ -111,9 +111,9 @@ pub fn read_full_db(store: &mut dyn LocalStore) -> Result<(Value, Option<String>
     }
     let values = store.plugins_read_all()?;
     if !values.is_empty() {
-        let mut p = Obj::new();
+        let mut p = Obj::with_capacity(values.len());
         for (k, v) in values {
-            p.insert(k, v);
+            p.push_new(k.into(), v);
         }
         shared.insert(PLUGIN_STORAGE, Value::from(p));
     }
@@ -207,8 +207,9 @@ pub fn replace_full_db(store: &mut dyn LocalStore, next: Value) -> Result<(), St
 
     let have = store.plugins_read_all()?;
     let mut writes = PluginWrites::default();
+    let wanted: std::collections::HashSet<_> = plugin_values.iter().map(|(k, _)| k.as_str()).collect();
     for k in have.keys() {
-        if !plugin_values.contains_key(k) {
+        if !wanted.contains(k.as_str()) {
             writes.remove.push(k.clone());
         }
     }

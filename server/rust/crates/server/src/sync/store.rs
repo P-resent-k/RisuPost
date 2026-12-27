@@ -9,6 +9,7 @@ use super::index::{index_from_value, index_to_stored_value, Entry, Index};
 use super::reconcile::Base;
 use crate::value::{Obj, Value};
 use indexmap::IndexMap;
+use std::sync::Arc;
 
 pub const TOMBSTONE_TTL_MS: f64 = 180.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
@@ -28,9 +29,37 @@ pub trait Host {
     fn read_entities(&mut self, _purpose: ReadPurpose<'_>) -> Result<Entities, String> {
         self.read_full_db().map(|db| decompose(&db))
     }
+    /// Called under the same exclusive lock as the following read/write.
+    /// A hit must describe the exact current document, plugins and devices.
+    fn cached_read(&mut self, _purpose: &ReadPurpose<'_>, _synced: Option<&SyncedTimes>) -> Result<Option<Indexed>, String> {
+        Ok(None)
+    }
+    fn publish(&mut self, _read: &Indexed) -> Result<(), String> {
+        Ok(())
+    }
+    /// A document edit can invalidate the current read while the persisted
+    /// index (the baseline for dating local edits) is still exactly known.
+    fn previous(&self) -> Option<Indexed> {
+        None
+    }
+    fn load_index(&mut self) -> Result<Index, String> {
+        self.get_meta("index").map(|v| index_from_value(&v)).unwrap_or_else(|| Ok(Index::new()))
+    }
+    fn save_index(&mut self, entries: &Index) -> Result<(), String> {
+        self.save_meta("index", &index_to_stored_value(entries))
+    }
     fn replace_full_db(&mut self, db: Value) -> Result<(), String>;
+    fn bind_guard(&mut self, _guard: Option<Guard>) {}
+    /// Returns true only when the entire change has been committed.
+    fn replace_existing_rooms(&mut self, _change: &Change) -> Result<bool, String> {
+        Ok(false)
+    }
     fn get_meta(&mut self, key: &str) -> Option<Value>;
     fn set_meta(&mut self, key: &str, v: &Value);
+    fn save_meta(&mut self, key: &str, v: &Value) -> Result<(), String> {
+        self.set_meta(key, v);
+        Ok(())
+    }
     /// Content hash of entity `id` (a cache may answer for unchanged values).
     fn hash_entity(&mut self, id: &str, v: &Value) -> String {
         entity_hash(id, v)
@@ -65,13 +94,24 @@ pub fn is_other_devices_rows<'a>(ids: impl IntoIterator<Item = &'a String>, own_
     any
 }
 
+#[derive(Clone)]
 pub struct IndexResult {
     /// Opaque version sampled with this index under the same storage lock.
     /// Absent on older peers and on the in-memory protocol test store.
     pub snapshot: Option<String>,
     pub device_id: String,
     pub rev: String,
-    pub entries: Index,
+    pub entries: Arc<Index>,
+}
+
+/// The maps are immutable for their whole lifetime. In particular a
+/// concurrent transfer cannot pick up the next pass's edits by reference.
+#[derive(Clone)]
+pub struct Indexed {
+    pub index: IndexResult,
+    pub values: Arc<Entities>,
+    // k belongs to the local stored index only, never to a wire frame.
+    pub(super) private_hashes: Arc<IndexMap<String, String>>,
 }
 
 pub struct Upsert {
@@ -129,19 +169,27 @@ fn read(host: &mut dyn Host, purpose: ReadPurpose<'_>) -> Result<Entities, Strin
     Ok(e)
 }
 
+pub type SyncedTimes = IndexMap<String, (Option<f64>, Option<f64>)>;
+
+fn indexed(host: &mut dyn Host, purpose: ReadPurpose<'_>, synced: Option<&SyncedTimes>) -> Result<Indexed, String> {
+    if let Some(hit) = host.cached_read(&purpose, synced)? {
+        return Ok(hit);
+    }
+    let values = read(host, purpose)?;
+    let (entries, private_hashes) = refresh(host, &values, synced)?;
+    let index = IndexResult { snapshot: None, device_id: host.device_id(), rev: rev_of(&entries), entries: Arc::new(entries) };
+    let read = Indexed { index, values: Arc::new(values), private_hashes: Arc::new(private_hashes) };
+    host.publish(&read)?;
+    Ok(read)
+}
+
 pub fn index(host: &mut dyn Host) -> Result<IndexResult, String> {
-    let all = read(host, ReadPurpose::Index)?;
-    let t = std::time::Instant::now();
-    let entries = refresh(host, &all, None);
-    log::debug!("[Sync] index: refresh {} ms", t.elapsed().as_millis());
-    Ok(IndexResult { snapshot: None, device_id: host.device_id(), rev: rev_of(&entries), entries })
+    Ok(indexed(host, ReadPurpose::Index, None)?.index)
 }
 
 /// Notices (and dates) changes made here since the last index; nothing else.
 pub fn notice(host: &mut dyn Host) -> Result<(), String> {
-    let all = read(host, ReadPurpose::Index)?;
-    refresh(host, &all, None);
-    Ok(())
+    index(host).map(|_| ())
 }
 
 /// When this device's user last really changed its data (meta `used` {at, v: 2}).
@@ -167,11 +215,10 @@ pub fn entities(host: &mut dyn Host, ids: &[String]) -> Result<IndexMap<String, 
 pub fn apply(host: &mut dyn Host, mut change: Change) -> Result<ApplyResult, String> {
     let t = std::time::Instant::now();
     let lap = |what: &str| log::debug!("[Sync] apply: {what} {} ms", t.elapsed().as_millis());
-    let mut all = read(host, ReadPurpose::Apply(&change))?;
+    let Indexed { index: before, values, .. } = indexed(host, ReadPurpose::Apply(&change), None)?;
     lap("read");
-    let before = refresh(host, &all, None);
-    lap("refresh");
-    let rev = rev_of(&before);
+    let rev = before.rev;
+    let before = before.entries;
     let changed: Vec<String> = change
         .expect
         .iter()
@@ -191,6 +238,7 @@ pub fn apply(host: &mut dyn Host, mut change: Change) -> Result<ApplyResult, Str
             return Ok(ApplyResult { ok: false, rev, changed: None, refused: Some("screen".into()) });
         }
     }
+    host.bind_guard(change.guard.take());
     // Only other devices' "what I had open" rows: kept apart from the
     // database, which (and every open screen) stays as it is.
     let own = host.device_id();
@@ -198,7 +246,10 @@ pub fn apply(host: &mut dyn Host, mut change: Change) -> Result<ApplyResult, Str
         let rows: IndexMap<String, Value> = change.upserts.iter().map(|(id, u)| (id[7..].to_string(), u.v.clone())).collect();
         host.replace_device_rows(&rows)?
     };
-    if !rows_only {
+    if rows_only || host.replace_existing_rooms(&change)? {
+        drop(values);
+    } else {
+        let mut all = Arc::unwrap_or_clone(values);
         for id in &change.removes {
             all.shift_remove(id.as_str());
         }
@@ -226,16 +277,12 @@ pub fn apply(host: &mut dyn Host, mut change: Change) -> Result<ApplyResult, Str
         drop(all);
         host.replace_full_db(composed)?;
         lap("replace");
-    } else {
-        drop(all);
     }
-    let after_all = read(host, ReadPurpose::Index)?;
-    lap("read after");
     // Every change found now is this write's, not the user's.
-    let synced: IndexMap<String, (Option<f64>, Option<f64>)> = change.upserts.iter().map(|(id, u)| (id.clone(), (u.t, u.m))).collect();
-    let after = refresh(host, &after_all, Some(&synced));
+    let synced: SyncedTimes = change.upserts.iter().map(|(id, u)| (id.clone(), (u.t, u.m))).collect();
+    let after = indexed(host, ReadPurpose::Index, Some(&synced))?;
     lap("refresh after");
-    Ok(ApplyResult { ok: true, rev: rev_of(&after), changed: None, refused: None })
+    Ok(ApplyResult { ok: true, rev: after.index.rev, changed: None, refused: None })
 }
 
 pub fn get_base(host: &mut dyn Host, peer: &str) -> Option<Base> {
@@ -260,7 +307,7 @@ pub fn set_base(host: &mut dyn Host, peer: &str, base: &Base) {
 pub fn base_to_value(base: &Base) -> Value {
     let mut o = Obj::with_capacity(base.len());
     for (id, h) in base.iter() {
-        o.insert(id.as_str(), Value::from(h.as_str()));
+        o.push_new(id.as_str().into(), Value::from(h.as_str()));
     }
     Value::from(o)
 }
@@ -299,9 +346,12 @@ fn content_hash_of(id: &str, v: &Value) -> Option<String> {
 /// applying (`synced`: id -> (t, m) the other device gave), written
 /// entities take those times, others that changed keep their `m`, and
 /// nothing is a use.
-fn refresh(host: &mut dyn Host, entities: &Entities, synced: Option<&IndexMap<String, (Option<f64>, Option<f64>)>>) -> Index {
+fn refresh(host: &mut dyn Host, entities: &Entities, synced: Option<&SyncedTimes>) -> Result<(Index, IndexMap<String, String>), String> {
     let now = host.now();
-    let stored = host.get_meta("index").and_then(|v| index_from_value(&v).ok()).unwrap_or_default();
+    let (stored, private) = match host.previous() {
+        Some(prev) => (prev.index.entries, prev.private_hashes),
+        None => (Arc::new(host.load_index()?), Arc::default()),
+    };
     let first = stored.is_empty();
     let mut next = Index::with_capacity(entities.len());
     let mut changed = false;
@@ -327,8 +377,9 @@ fn refresh(host: &mut dyn Host, entities: &Entities, synced: Option<&IndexMap<St
         } else {
             None
         };
-        let k = match previous {
-            Some(p) if same && p.k.is_some() => p.k.clone(),
+        let old_k = previous.and_then(|p| p.k.as_ref()).or_else(|| private.get(id));
+        let k = match old_k {
+            Some(h) if same => Some(h.clone()),
             _ => content_hash_of(id, v),
         };
         let l = if id.starts_with("char:") { last_interaction_of(v) } else { None };
@@ -342,14 +393,14 @@ fn refresh(host: &mut dyn Host, entities: &Entities, synced: Option<&IndexMap<St
                 // Not a change the user made, or nothing to compare with.
             } else if previous.is_none() || previous.is_some_and(|p| p.h.is_none()) || k.is_none() {
                 m = Some(user_stamp(host, id));
-            } else if previous.and_then(|p| p.k.as_ref()).is_some_and(|pk| Some(pk) != k.as_ref()) {
+            } else if old_k.is_some_and(|pk| Some(pk) != k.as_ref()) {
                 // (A character from before 0.6.0 has no k: its hash changed
                 // with the hashing rules, so it cannot tell a change.)
                 m = Some(user_stamp(host, id));
             }
         }
         let entry = Entry { h: Some(h), t, f, m, k, l };
-        if previous != Some(&entry) {
+        if previous.is_none_or(|p| !same || p.t != t || p.m != m || p.l != l || p.f != entry.f || old_k != entry.k.as_ref()) {
             changed = true;
         }
         next.insert(id.clone(), entry);
@@ -374,29 +425,26 @@ fn refresh(host: &mut dyn Host, entities: &Entities, synced: Option<&IndexMap<St
         next.insert(id.clone(), Entry { h: None, t: Some(now), f: None, m, k: None, l: None });
     }
     if changed {
-        host.set_meta("index", &index_to_stored_value(&next));
+        host.save_index(&next)?;
     }
     if let Some(at) = used_at {
         if at > last_used_at(host).unwrap_or(0.0) {
             let mut o = Obj::new();
             o.insert("at", Value::Num(at));
             o.insert("v", Value::Num(2.0));
-            host.set_meta("used", &Value::from(o));
+            host.save_meta("used", &Value::from(o))?;
         }
     }
     // What other devices see: no `k`.
-    for e in next.values_mut() {
-        e.k = None;
-    }
-    next
+    let private = next.iter_mut().filter_map(|(id, e)| e.k.take().map(|k| (id.clone(), k))).collect();
+    Ok((next, private))
 }
 
 /// revOf: hash of the sorted live (id, hash) pairs.
 pub fn rev_of(entries: &Index) -> String {
     let mut pairs: Vec<(&str, &str)> = entries.iter().filter_map(|(id, e)| e.h.as_deref().map(|h| (id.as_str(), h))).collect();
     pairs.sort_by(|a, b| js_cmp(a.0, b.0));
-    let v = Value::from(pairs.into_iter().map(|(id, h)| Value::from(vec![Value::from(id), Value::from(h)])).collect::<Vec<_>>());
-    hash_value(&v)
+    super::entities::hash_pairs(&pairs)
 }
 
 /// In-memory host for tests (`createMemoryHost`): replace round-trips through JSON.

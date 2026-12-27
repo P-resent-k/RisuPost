@@ -65,6 +65,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
     }
     let r = peer_routes(Router::new())
         .route("/api/sync/status", get(status_route))
+        .route("/api/sync/activity", get(activity::activity_route))
         .route("/api/sync/handoff-draft", post(draft::local_draft))
         .route("/api/sync/events/{last}", get(events_route))
         .route("/api/sync/peers", post(peers_add))
@@ -107,6 +108,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
         loop {
             iv.tick().await;
             let Some(s) = weak.upgrade() else { break };
+            s.vol.lock_or_recover().activity.prune();
             // Stop all periodic probes, LAN discovery, and DB decoding when no
             // peer was found on the network; resume on manual sync or peer contact.
             if s.is_offline_halted() {
@@ -214,6 +216,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
     });
     let s = sync.clone();
     tokio::spawn(async move {
+        let change = s.lan.reconfigure.lock().await;
         let saved = s.blocking(|s| s.meta("lan")).await;
         if let Some(l) = saved.filter(|l| l.get("enabled").truthy()) {
             let port = l.get("port").as_f64().filter(|p| p.fract() == 0.0 && *p >= 0.0 && *p < 65536.0).map(|p| p as u16).unwrap_or(lan::DEFAULT_SYNC_PORT);
@@ -221,6 +224,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
                 log::warn!("[Sync] Cannot accept devices on the local network: {e}");
             }
         }
+        drop(change);
         // Let the initial cold-boot /api/read claim the storage queue first
         // before starting background peer synchronization.
         tokio::time::sleep(Duration::from_millis(1500)).await;

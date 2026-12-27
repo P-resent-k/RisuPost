@@ -144,17 +144,12 @@ pub fn reconcile(local: &Index, remote: &Index, base: &Base, opts: &Opts) -> Pla
         (if local_wins_ties { Side::Local } else { Side::Remote }, uncertain)
     };
 
-    let mut ids: IndexSet<&str> = IndexSet::with_capacity(local.len() + remote.len());
-    ids.extend(local.keys().map(|k| k.as_str()));
-    ids.extend(remote.keys().map(|k| k.as_str()));
-
-    for id in ids {
-        if skipped.contains(&group_of(id)) {
-            continue;
-        }
-        let l = hash_of(local, id);
-        let r = hash_of(remote, id);
-        if l == r {
+    // Preserve local-then-remote order without allocating a union or
+    // constructing a group string for every unchanged chat.
+    let rows = local.iter().map(|(id, e)| (id.as_str(), e.h.as_deref(), hash_of(remote, id)))
+        .chain(remote.iter().filter(|(id, _)| !local.contains_key(*id)).map(|(id, e)| (id.as_str(), None, e.h.as_deref())));
+    for (id, l, r) in rows {
+        if l == r || (!skipped.is_empty() && skipped.contains(&group_of(id))) {
             continue;
         }
         let b = base.get(id).map(|s| s.as_str());

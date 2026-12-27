@@ -3,11 +3,20 @@
 // line]. The first column outside app code ends the preceding run.
 import { readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { SourceMapConsumer } from 'source-map'
 
+// Vite emits absolute sources when the output directory is on a different
+// Windows drive. Strip only this checkout's exact prefix before filtering.
+// SourceMapConsumer lowercases drive letters when it resolves sources.
+const normalize = file => file?.replaceAll('\\', '/').replace(/^[A-Z]:\//, drive => drive.toLowerCase())
+const checkout = normalize(fileURLToPath(new URL('../../', import.meta.url)))
+
 function appFile(source) {
-    const file = source?.replaceAll('\\', '/').replace(/^(?:\.\.\/)+/, '')
+    const normalized = normalize(source)
+    const file = normalized?.startsWith(checkout)
+        ? normalized.slice(checkout.length)
+        : normalized?.replace(/^(?:\.\.\/)+/, '')
     return file && /^src\/[\w./-]+\.(?:ts|js|svelte)$/.test(file) && !file.includes('..') ? file : null
 }
 

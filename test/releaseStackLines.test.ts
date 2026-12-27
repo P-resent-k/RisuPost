@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { expect, test } from 'vitest'
+import { fileURLToPath } from 'node:url'
 import { SourceMapGenerator } from 'source-map'
 import { buildLineIndex } from '../scripts/release/stack-lines.mjs'
 import { lookupAppLine } from '../src/ts/sourcemap'
@@ -30,7 +31,16 @@ test('a release line index keeps only app locations and ends the run at a vendor
     expect(lookupAppLine(index!, 660, 2561)).toBeNull()
 })
 
-test('vendor-only bundles and absolute paths do not produce a release index', async () => {
+test('cross-drive builds keep the checkout-relative location without shipping the local prefix', async () => {
+    const map = new SourceMapGenerator({ file: 'plugins.js' })
+    const source = fileURLToPath(new URL('../src/ts/plugins/plugins.svelte.ts', import.meta.url)).replaceAll('\\', '/')
+    map.addMapping({ generated: { line: 4, column: 5 }, source, original: { line: 93, column: 1 } })
+    const index = await buildLineIndex(JSON.parse(map.toString()))
+    expect(index?.files).toEqual(['src/ts/plugins/plugins.svelte.ts'])
+    expect(lookupAppLine(index!, 4, 6)).toBe('src/ts/plugins/plugins.svelte.ts:93')
+})
+
+test('vendor-only bundles and unrelated absolute paths do not produce a release index', async () => {
     const map = new SourceMapGenerator({ file: 'vendor.js' })
     for (const [column, source] of ['../../node_modules/chart/index.js', '/home/dev/src/app.ts', 'C:\\private\\app.ts'].entries()) {
         map.addMapping({ generated: { line: 1, column }, source, original: { line: 7, column: 0 } })

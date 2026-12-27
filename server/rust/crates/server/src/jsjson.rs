@@ -9,20 +9,25 @@ use std::sync::Arc;
 
 /// JS `Number.prototype.toString()` (also the JSON form of finite numbers).
 pub fn number_to_string(n: f64) -> String {
-    if n == 0.0 {
-        return "0".into(); // -0 prints "0"
-    }
-    if n.is_nan() {
-        return "NaN".into();
-    }
-    if n.is_infinite() {
-        return if n > 0.0 { "Infinity".into() } else { "-Infinity".into() };
-    }
-    let mut b = ryu_js::Buffer::new();
-    b.format(n).to_string()
+    number_str(n, &mut ryu_js::Buffer::new()).to_owned()
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
+/// Same spelling on the wire and in the sync index, without allocating
+/// one temporary String for every timestamp and numeric field.
+pub(crate) fn number_str(n: f64, buf: &mut ryu_js::Buffer) -> &str {
+    if n == 0.0 {
+        return "0"; // -0 prints "0"
+    }
+    if n.is_nan() {
+        return "NaN";
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" };
+    }
+    buf.format(n)
+}
+
+pub(crate) fn write_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
     let bytes = s.as_bytes();
     let mut start = 0;
@@ -113,7 +118,7 @@ pub fn write(out: &mut Vec<u8>, v: &Value) -> bool {
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Value::Num(n) => {
             if n.is_finite() {
-                out.extend_from_slice(number_to_string(*n).as_bytes())
+                out.extend_from_slice(number_str(*n, &mut ryu_js::Buffer::new()).as_bytes())
             } else {
                 out.extend_from_slice(b"null")
             }
@@ -339,8 +344,13 @@ mod tests {
     use super::*;
     #[test]
     fn js_numbers() {
+        let mut buf = ryu_js::Buffer::new();
+        for (n, s) in [(f64::NAN, "NaN"), (f64::INFINITY, "Infinity"), (f64::NEG_INFINITY, "-Infinity")] {
+            assert_eq!(number_str(n, &mut buf), s);
+        }
         for (n, s) in [(1.0, "1"), (-0.0, "0"), (0.1, "0.1"), (1e21, "1e+21"), (1.5e-7, "1.5e-7"), (123456789012.0, "123456789012"), (2f64.powi(53), "9007199254740992")] {
             assert_eq!(number_to_string(n), s);
+            assert_eq!(number_str(n, &mut buf), s);
         }
     }
     #[test]

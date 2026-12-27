@@ -32,15 +32,15 @@ impl<H: Host + Send> SyncSide for Dev<H> {
     async fn apply(&self, change: Change) -> Result<ApplyResult, SyncError> {
         store::apply(&mut *self.host.lock().unwrap(), change).map_err(SyncError::new)
     }
-    async fn set_base(&self, peer: &str, base: Base) -> Result<(), SyncError> {
+    async fn set_base(&self, peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
         store::set_base(&mut *self.host.lock().unwrap(), peer, &base);
         Ok(())
     }
 }
 
 impl<H: Host + Send> LocalSide for Dev<H> {
-    async fn get_base(&self, peer: &str) -> Option<Base> {
-        store::get_base(&mut *self.host.lock().unwrap(), peer)
+    async fn get_base(&self, peer: &str) -> Result<Option<Arc<Base>>, SyncError> {
+        Ok(store::get_base(&mut *self.host.lock().unwrap(), peer).map(Arc::new))
     }
 }
 
@@ -541,7 +541,7 @@ async fn asks_then_applies_each_choice() {
     let (_c, a, b) = diverged().await;
     let q = ask(&a, &b).await;
     let before = (hash_value(&a.db()), hash_value(&b.db()));
-    let opts = SyncOpts { decision: Some(jsobj! {"signature" => q.get("signature").clone(), "choice" => "merge-local", "picks" => Value::new_obj()}), stopped: Box::new(|| true), ..Default::default() };
+    let opts = SyncOpts { decision: Some(jsobj! {"signature" => q.get("signature").clone(), "choice" => "merge-local", "picks" => Value::new_obj()}), stopped: Arc::new(|| true), ..Default::default() };
     assert_eq!(sync_once(&a, &b, &opts).await.unwrap_err().code.as_deref(), Some("SYNC_PAUSED"));
     assert_eq!((hash_value(&a.db()), hash_value(&b.db())), before);
 }
@@ -848,7 +848,7 @@ async fn session_retries_when_planned_entity_is_missing_on_fetch() {
             Ok(map)
         }
         async fn apply(&self, change: Change) -> Result<store::ApplyResult, SyncError> { self.inner.apply(change).await }
-        async fn set_base(&self, peer_id: &str, base: super::super::reconcile::Base) -> Result<(), SyncError> { self.inner.set_base(peer_id, base).await }
+        async fn set_base(&self, peer_id: &str, base: Arc<Base>) -> Result<(), SyncError> { self.inner.set_base(peer_id, base).await }
     }
 
     let clock: Clock = Arc::new(AtomicI64::new(1000));
@@ -860,6 +860,47 @@ async fn session_retries_when_planned_entity_is_missing_on_fetch() {
     assert_eq!(r.attempts, 2, "must retry instead of silently dropping missing planned entity");
     assert_eq!(r.diverged, 0);
     assert_eq!(a.db().get("temperature").as_f64(), Some(42.0));
+}
+
+#[tokio::test]
+async fn session_rechecks_changed_content_and_retries_lost_base_acknowledgement() {
+    struct InterruptedPeer {
+        inner: Dev<MemoryHost>,
+        reads: std::sync::atomic::AtomicUsize,
+        confirms: std::sync::atomic::AtomicUsize,
+    }
+    impl SyncSide for InterruptedPeer {
+        async fn index(&self) -> Result<IndexResult, SyncError> { self.inner.index().await }
+        async fn entities(&self, ids: Vec<String>) -> Result<IndexMap<String, Value>, SyncError> {
+            let mut map = self.inner.entities(ids).await?;
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                map.insert("root:temperature".into(), Value::Num(9999.0));
+            }
+            Ok(map)
+        }
+        async fn apply(&self, change: Change) -> Result<ApplyResult, SyncError> { self.inner.apply(change).await }
+        async fn set_base(&self, peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
+            self.inner.set_base(peer, base).await?;
+            if self.confirms.fetch_add(1, Ordering::SeqCst) == 0 { return Err(SyncError::offline("lost acknowledgement")); }
+            Ok(())
+        }
+    }
+    let clock: Clock = Arc::new(AtomicI64::new(1000));
+    let (a, b) = paired(&clock).await;
+    let id = b.index().await.unwrap().device_id;
+    let previous = a.get_base(&id).await.unwrap().unwrap();
+    clock.store(2000, Ordering::SeqCst);
+    b.edit(&["temperature"], |v| *v = Value::Num(22.0));
+    let remote = InterruptedPeer { inner: b, reads: 0.into(), confirms: 0.into() };
+    let opts = SyncOpts::default();
+    assert!(sync_once(&a, &remote, &opts).await.unwrap_err().offline);
+    assert_eq!(remote.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(a.db().get("temperature").as_f64(), Some(22.0));
+    assert_eq!(a.get_base(&id).await.unwrap().unwrap(), previous);
+    let Outcome::Done(report) = sync_once(&a, &remote, &opts).await.unwrap() else { panic!("expected Done") };
+    assert_eq!(remote.confirms.load(Ordering::SeqCst), 2);
+    assert_eq!(report.pushed + report.pulled + report.diverged, 0);
+    assert_ne!(a.get_base(&id).await.unwrap().unwrap(), previous);
 }
 
 #[tokio::test]
@@ -907,16 +948,16 @@ async fn session_counts_remote_live_vs_local_tombstone_as_diverged() {
             let mut ix = self.inner.index().await?;
             if self.calls.fetch_add(1, Ordering::SeqCst) >= 1 {
                 // Simulate local holding a tombstone (h: None) for an entity still live on remote.
-                ix.entries.insert("root:temperature".into(), crate::sync::index::Entry { h: None, t: Some(3000.0), m: None, l: None, k: None, f: None });
+                std::sync::Arc::make_mut(&mut ix.entries).insert("root:temperature".into(), crate::sync::index::Entry { h: None, t: Some(3000.0), m: None, l: None, k: None, f: None });
             }
             Ok(ix)
         }
         async fn entities(&self, ids: Vec<String>) -> Result<indexmap::IndexMap<String, Value>, SyncError> { self.inner.entities(ids).await }
         async fn apply(&self, change: Change) -> Result<store::ApplyResult, SyncError> { self.inner.apply(change).await }
-        async fn set_base(&self, peer_id: &str, base: super::super::reconcile::Base) -> Result<(), SyncError> { self.inner.set_base(peer_id, base).await }
+        async fn set_base(&self, peer_id: &str, base: Arc<Base>) -> Result<(), SyncError> { self.inner.set_base(peer_id, base).await }
     }
     impl super::super::session::LocalSide for TombstoneAfterLocal {
-        async fn get_base(&self, peer_id: &str) -> Option<super::super::reconcile::Base> { self.inner.get_base(peer_id).await }
+        async fn get_base(&self, peer_id: &str) -> Result<Option<Arc<Base>>, SyncError> { self.inner.get_base(peer_id).await }
     }
 
     let clock: Clock = Arc::new(AtomicI64::new(1000));

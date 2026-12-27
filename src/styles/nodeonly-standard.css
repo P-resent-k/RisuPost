@@ -4,7 +4,8 @@
  *
  * 색상 구조:
  *   메시지 카드 / 제작자 코멘트 = bgcolor (밝은 쪽)
- *   바깥 배경 / 입력창           = bgcolor 25% + darkbg (거의 darkbg)
+ *   바깥 배경                    = bgcolor 25% + darkbg (거의 darkbg)
+ *   고정 입력창 주변             = 투명
  *   사이드바                     = darkbg (가장 어두움)
  */
 
@@ -28,15 +29,6 @@
     var(--risu-theme-bgcolor) 25%,
     var(--risu-theme-darkbg)
   );
-}
-
-/* 채팅 입력창 배경 */
-.nodeonly-standard + .rp-pinned {
-  background-color: color-mix(
-    in srgb,
-    var(--risu-theme-bgcolor) 25%,
-    var(--risu-theme-darkbg)
-  ) !important;
 }
 
 /* 모바일 주소바 애니메이션 중에는 dvh 갱신이 브라우저 UI보다 한 박자 늦어

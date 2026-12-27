@@ -10,6 +10,7 @@
     import { isChatIdGenerating } from "src/ts/process/generationState";
     import { changeChar } from "src/ts/characters";
     import { DBState, ReloadGUIPointer, selectedCharID, settingsOpen } from "src/ts/stores.svelte";
+    import { showSyncActivity, syncActivity } from "src/ts/sync/transferActivity.svelte";
     import {
         deviceSyncState,
         formatBytes,
@@ -99,7 +100,7 @@
     const tailscaleAddresses = $derived(lan.addresses.filter((a) => a.kind === "tailscale"));
     const progress = $derived<SyncProgress | null>(deviceSyncState.status?.progress ?? null);
     const inboundDevices = $derived(deviceSyncState.status?.inboundDevices ?? 0);
-    const isSyncingNow = $derived(Boolean(deviceSyncState.status?.syncing));
+    const isSyncingNow = $derived(Boolean(deviceSyncState.status?.syncing || deviceSyncState.status?.transferActive));
 
     let setupTab = $state<"connect" | "host">("connect");
     let setupTabInitialized = false;
@@ -203,7 +204,9 @@
         // Watch async first sync completion and reload cleanly if local data changed.
         const tracked = pendingAsyncPair;
         const status = deviceSyncState.status;
-        if (!tracked || !status) return;
+        // The status snapshot from before pairing may still be visible until
+        // the first refresh completes. It cannot settle this new request.
+        if (!tracked || !status || pairing || retryingFirstSyncFor || deviceSyncState.unreachable) return;
         const peer = status.peers.find((p) => p.id === tracked.peerId);
         if (!peer) {
             pendingAsyncPair = null;
@@ -243,15 +246,30 @@
         timer = setTimeout(async () => {
             if (destroyed) return;
             if (document.visibilityState === "visible") {
-                await refresh();
+                await refresh(true);
             }
             scheduleNextRefresh();
         }, delay);
     }
 
-    async function refresh() {
-        const [, lanState] = await Promise.all([refreshDeviceSync(), api("/api/sync/lan").catch(() => null)]);
-        if (lanState?.ok) lan = lanState.data;
+    let nextLanRead = 0;
+    let lanRequest = 0;
+    let historyRequest = 0;
+
+    async function refresh(periodic = false) {
+        // Progress arrives on the shared event stream. Only fall back to a
+        // periodic read when it has not produced a recent status.
+        const readLan = !periodic || Date.now() >= nextLanRead;
+        const request = readLan ? ++lanRequest : lanRequest;
+        const [, lanState] = await Promise.all([
+            refreshDeviceSync({ maxAgeMs: periodic ? (isSyncingNow || pendingAsyncPair ? 2_000 : 8_000) : 0 }),
+            readLan ? api("/api/sync/lan").catch(() => null) : null,
+        ]);
+        if (destroyed) return;
+        if (lanState?.ok && request === lanRequest) {
+            lan = lanState.data;
+            nextLanRead = Date.now() + 30_000;
+        }
         lanLoaded = true;
         if (!setupTabInitialized) {
             setupTabInitialized = true;
@@ -264,12 +282,13 @@
             autoSearched = true;
             void search();
         }
-        if (historyOpen) await loadHistory();
+        if (historyOpen && (!periodic || !isSyncingNow || readLan)) await loadHistory();
     }
 
     async function loadHistory() {
+        const request = ++historyRequest;
         const result = await api("/api/sync/history").catch(() => null);
-        if (result?.ok && Array.isArray(result.data.entries)) history = result.data.entries;
+        if (!destroyed && historyOpen && request === historyRequest && result?.ok && Array.isArray(result.data.entries)) history = result.data.entries;
     }
 
     function toggleHistory(event: Event) {
@@ -369,7 +388,9 @@
         try {
             const result = await api("/api/sync/lan", { enabled });
             if (result.ok) {
+                lanRequest++;
                 lan = result.data;
+                nextLanRead = Date.now() + 30_000;
                 askPassword = false;
             } else if (result.data.code === "PASSWORD_REQUIRED") {
                 askPassword = true;
@@ -558,6 +579,7 @@
                 found = null;
                 if (result.data?.started && peerId) {
                     pendingAsyncPair = { peerId, peerName, mode: chosenMode, initialEpoch };
+                    showSyncActivity();
                     message = {
                         kind: "info",
                         title: ko
@@ -613,6 +635,7 @@
                 return;
             }
             pendingAsyncPair = { peerId: peer.id, peerName: peer.name || peer.url, mode, initialEpoch };
+            showSyncActivity();
             await refresh();
             scheduleNextRefresh();
         } catch (err) {
@@ -631,13 +654,25 @@
                     : "Could not finish saving recent edits before syncing.");
                 return;
             }
+            syncActivity.manual = true;
+            showSyncActivity();
             const result = await api("/api/sync/run", {});
             await refresh();
             if (result.data?.code === "SYNC_PAUSED") notifyError(text.syncPausedNow);
-            else if (openQuestions(deviceSyncState.status).length > 0) openSyncQuestion();
+            else if (!result.ok || result.data?.ok === false) {
+                const ids = Object.keys(result.data?.failures ?? {});
+                const failed = ids.map(id => peers.find(peer => peer.id === id)?.name).filter(Boolean).join(", ");
+                const message = ko ? "동기화를 마치지 못했어요. 기기별 연결 상태를 확인해 주세요." : "Sync could not finish. Check each device’s connection status.";
+                notifyWarning(failed ? `${failed} · ${message}` : message);
+            }
+            else if (openQuestions(deviceSyncState.status).length > 0) {
+                syncActivity.open = false;
+                openSyncQuestion();
+            }
         } catch (err) {
             notifyError(err instanceof Error ? err.message : String(err));
         } finally {
+            syncActivity.manual = false;
             syncing = false;
         }
     }
@@ -728,12 +763,17 @@
             <section class="flex flex-col gap-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                     <h3 class="font-semibold">{text.devices}</h3>
-                    {#if peers.length > 0}
-                        <ShButton size="sm" onclick={syncNow} disabled={syncing || isSyncingNow || !!paused}>
-                            <RefreshCwIcon size={15} class={syncing || isSyncingNow ? "animate-spin" : ""} />
-                            {isSyncingNow ? (ko ? "동기화 중…" : "Syncing…") : text.syncNow}
-                        </ShButton>
-                    {/if}
+                    <div class="flex items-center flex-wrap gap-2">
+                        {#if peers.length > 0 || inboundDevices > 0}
+                            <ShButton size="sm" variant="outline" onclick={showSyncActivity}>{text.activity.button}</ShButton>
+                        {/if}
+                        {#if peers.length > 0}
+                            <ShButton size="sm" onclick={syncNow} disabled={syncing || isSyncingNow || !!paused}>
+                                <RefreshCwIcon size={15} class={syncing || isSyncingNow ? "animate-spin" : ""} />
+                                {isSyncingNow ? (ko ? "동기화 중…" : "Syncing…") : text.syncNow}
+                            </ShButton>
+                        {/if}
+                    </div>
                 </div>
 
                 {#if peers.length === 0}

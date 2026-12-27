@@ -1830,7 +1830,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     {:else}
         {#snippet composerCluster()}
             <div data-composer data-pinned={pinned} bind:offsetHeight={composerHeight}
-                class="w-full shrink-0 {pinned ? 'rp-pinned bg-bgcolor py-2' : 'my-2'}">
+                class="w-full shrink-0 {pinned ? 'rp-pinned bg-transparent py-2' : 'my-2'}">
               <div class="mx-auto w-full {composerWidthClass} px-2">
                 {#if incomingDraft && incomingDraft.chaId === draftChaId && incomingDraft.chatId === draftChatId && !screenRest.resting}
                     {#key incomingDraft.id}

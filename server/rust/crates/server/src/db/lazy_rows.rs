@@ -65,6 +65,94 @@ impl LazyRows {
 }
 
 impl DbCtx {
+    /// A full save (including the first upload to a new device) used to keep
+    /// every chat body resident until the next cache eviction. The first
+    /// single-room edit then encoded the whole collection again. Admit only a
+    /// complete, unchanged document that could take the lazy path on restart.
+    pub(crate) fn bind_written_rooms(&self, st: &mut DbState, written: &Value, full: &Value, view: &Value) -> bool {
+        if self.doc.kind() != DocKind::Rows(doc_rows::FORMAT) || !written.ptr_eq(full)
+            || st.has_uncommitted_chats() || !st.unlisted_posts.is_empty() || !st.retained_chats.is_empty() {
+            return false;
+        }
+        let Some(rows) = LazyRows::from_view(self, written) else { return false };
+        let mut initial = written.clone();
+        if !self.view_only_safe(&mut initial) || !rows.same_rooms(view) { return false; }
+        st.rows_base = Some(RowsBase { gen: self.doc.generation(), view: view.clone(), chats: HashMap::new() });
+        st.chat_store = None;
+        st.lazy_rows = Some(rows);
+        st.last_room_delta = None;
+        st.deferred_blob = None;
+        st.warm_started = false;
+        st.warm_slot = None;
+        true
+    }
+
+    /// A chat-content POST alone does not change the client view. Bind it
+    /// to the same on-disk row generation and merge stub fields exactly as
+    /// reassemble() does. Structural edits retain the existing full path.
+    fn persist_room_edits(&self, st: &mut DbState, view: &Value) -> DbResult<bool> {
+        let Some(lazy) = st.lazy_rows.as_mut() else { return Ok(false) };
+        let Some(base) = st.rows_base.as_mut() else { return Ok(false) };
+        if !view.ptr_eq(&base.view) || base.gen != self.doc.generation() || lazy.writes.is_empty()
+            || self.doc.kind() != DocKind::Rows(doc_rows::FORMAT) || self.doc.verifies_writes() {
+            return Ok(false);
+        }
+        let Some(chars) = view.get("characters").as_arr() else { return Ok(false) };
+        let mut edits = Vec::new();
+        for (cha, rooms) in &lazy.writes {
+            let Some(c) = chars.iter().find(|c| c.get("chaId").as_str() == Some(cha)) else { return Ok(false) };
+            for (chat, body) in rooms {
+                let Some(stub) = chats_of(c).iter().find(|ch| ch.get("id").as_str() == Some(chat)) else { return Ok(false) };
+                if stub.get("_stub").as_bool() != Some(true) || stub.has("message") || body.get("id").as_str() != Some(chat) {
+                    return Ok(false);
+                }
+                edits.push(doc_rows::RoomEdit {
+                    cha: cha.clone(), chat: chat.clone(), body: merge_chat_stub(stub, Some(body)), last_interaction: None,
+                });
+            }
+        }
+        let Some(patch) = doc_rows::ChatPatch::prepare(&self.kv, &lazy.source, edits)? else { return Ok(false) };
+        self.kv.tx(|c| self.doc.write_chat_patch_in(c, &patch))?;
+        // This patch was created from this very source under storage_queue.
+        if !patch.advance(&mut lazy.source) { return Err("inconsistent local chat row source".into()); }
+        st.last_room_delta = patch.receipt(base.gen);
+        for (cha, chat, outline) in patch.outlines {
+            lazy.outlines.entry(cha).or_default().insert(chat, outline);
+        }
+        lazy.writes.clear();
+        base.gen = self.doc.generation();
+        st.deferred_blob = None;
+        Ok(true)
+    }
+
+    /// Advance a clean screen to a committed peer edit. Never rebind a
+    /// screen with pending changes, an old generation or a different layout.
+    pub(crate) fn accept_peer_rooms(&self, st: &mut DbState, generation: u64, patch: &doc_rows::ChatPatch) -> bool {
+        if st.chat_store.is_some() || st.has_uncommitted_chats() { return false; }
+        let (Some(lazy), Some(base), Some(cache)) = (&mut st.lazy_rows, &mut st.rows_base, &st.cache) else { return false };
+        if base.gen != generation || !cache.ptr_eq(&base.view) { return false; }
+        let mut next = cache.clone();
+        let Some(chars) = next.obj_mut().and_then(|o| o.get_mut("characters")).and_then(Value::arr_mut) else { return false };
+        for (cha, chat, outline) in &patch.outlines {
+            let Some(character) = chars.iter_mut().find(|c| c.get("chaId").as_str() == Some(cha)) else { return false };
+            if let Some(at) = patch.interactions.get(cha) { character.set("lastInteraction", Value::Num(*at)); }
+            let Some(rooms) = character.obj_mut().and_then(|o| o.get_mut("chats")).and_then(Value::arr_mut) else { return false };
+            let Some(stub) = rooms.iter_mut().find(|ch| ch.get("id").as_str() == Some(chat)) else { return false };
+            let Some(slot) = lazy.outlines.get_mut(cha).and_then(|rooms| rooms.get_mut(chat)) else { return false };
+            *slot = outline.normalized();
+            *stub = chat_to_stub(slot);
+        }
+        if !patch.advance(&mut lazy.source) { return false; }
+        base.gen = self.doc.generation();
+        base.view = next.clone();
+        st.deferred_blob = None;
+        st.warm_started = false;
+        st.warm_slot = None;
+        st.etag = None;
+        self.set_cache(st, next, None);
+        true
+    }
+
     pub(crate) fn has_deferred_chat(&self, st: &DbState, cha: &str, id: &str) -> bool {
         st.chat_store.is_none() && st.rows_base.as_ref().is_some_and(|b| b.gen == self.doc.generation())
             && st.lazy_rows.as_ref().and_then(|r| r.outlines.get(cha)).is_some_and(|m| m.contains_key(id))
@@ -85,12 +173,15 @@ impl DbCtx {
     }
 
     pub(super) fn persist_loaded_rows(&self, st: &mut DbState, view: &Value) -> DbResult<bool> {
-        let Some(lazy) = &st.lazy_rows else { return Ok(false) };
+        if st.lazy_rows.is_none() { return Ok(false); }
         let started = Instant::now();
         if st.chat_store.is_some() || !st.pending_activations.is_empty() || !st.unlisted_posts.is_empty()
-            || !lazy.same_rooms(view) || !archive::find_unmerged(&self.kv, view).is_empty() {
+            || !archive::find_unmerged(&self.kv, view).is_empty() {
             return Ok(false);
         }
+        if self.persist_room_edits(st, view)? { return Ok(true); }
+        let Some(lazy) = &st.lazy_rows else { return Ok(false) };
+        if !lazy.same_rooms(view) { return Ok(false); }
         let changes = self.rows_changes(st, view);
         if changes.everything { return Ok(false); }
         let compared = Instant::now();

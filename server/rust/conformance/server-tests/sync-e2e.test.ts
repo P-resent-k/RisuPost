@@ -381,6 +381,13 @@ it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))('transfers on
         expect(push?.gzip).toBe(true)
         expect(push!.up).toBeLessThan(first/8)
         expect(await home.readChat('alice','a1')).toEqual(b)
+        const activity = (await home.json('/api/sync/activity')).body
+        expect(activity.batches).toContainEqual(expect.objectContaining({
+            direction: 'receive', state: 'applied', items: expect.arrayContaining([
+                expect.objectContaining({ kind: 'chat', name: b.name, messages: b.message.length }),
+            ]),
+        }))
+        expect(JSON.stringify(activity)).not.toContain('반대쪽에서도 수정')
         console.log('Chat entity bytes after transport compression', {first, pull, push:push!.up})
         b.message.splice(1723)
         await phone.writeChat('alice','a1',b)
@@ -394,16 +401,18 @@ it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))('transfers on
     }
 }, 120_000)
 
-type InterceptNext = (url: string, action: () => Promise<void>) => void
+type InterceptAction = (() => Promise<void>) | 'lose-response'
+type InterceptNext = (url: string, action: InterceptAction) => void
 
-// Delay one real peer response until the other device has finished a competing edit.
+// Delay one peer response during a competing edit, or lose it after the
+// server has already handled the request and may have committed the write.
 async function withSyncInterception(test: (home: Device, phone: Device, intercept: InterceptNext, policyChecks: () => number) => Promise<void>) {
     const root = mkdtempSync(path.join(tmpdir(), 'risupost-policy-'))
     const discovery = await freePort()
     const home = new Device('home', mkdtempSync(path.join(root, 'home-')), await freePort(), discovery)
     const phone = new Device('phone', mkdtempSync(path.join(root, 'phone-')), await freePort(), discovery)
     const port = await freePort()
-    let pending: { url: string, action: () => Promise<void> } | undefined
+    let pending: { url: string, action: InterceptAction } | undefined
     let policyChecks = 0
     let failed: unknown
     const proxy = createServer((req, res) => {
@@ -413,6 +422,12 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
             if (pending && req.url === pending.url) {
                 const { action } = pending
                 pending = undefined
+                if (action === 'lose-response') {
+                    reply.resume()
+                    res.writeHead(502, { 'content-type': 'application/json' })
+                    res.end(JSON.stringify({ error: 'Lost response' }))
+                    return
+                }
                 void action().catch(e => { failed = e }).then(forward)
             } else forward()
         })
@@ -442,6 +457,143 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
 }
 
 describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2'))('edits during automatic sync', () => {
+    it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
+        'converges without duplicate messages or conflict copies after losing fetch, apply or base replies', () =>
+            withSyncInterception(async (home, phone, intercept) => {
+                const expected = (await home.readChat('alice', 'a1')).message.slice()
+                for (const [sender, route] of [[phone, 'apply'], [home, 'entities'], [phone, 'base/confirm']] as const) {
+                    const room = await sender.readChat('alice', 'a1')
+                    const message = { role: 'user', data: 'reply lost at ' + route }
+                    expected.push(message)
+                    room.message.push(message)
+                    await sender.writeChat('alice', 'a1', room)
+                    intercept('/api/sync/' + route, 'lose-response')
+                    const interrupted = await phone.json('/api/sync/run', {})
+                    expect(interrupted.body.ok).toBe(false)
+                    expect(Object.values(interrupted.body.failures)).toHaveLength(1)
+                    expect(await phone.run()).toMatchObject({ conflictCount: 0, uncertain: 0 })
+                    expectUnchangedPass(await phone.run())
+                    for (const device of [home, phone]) {
+                        expect((await device.readChat('alice', 'a1')).message).toEqual(expected)
+                        const db = await device.readDb()
+                        expect(db.characters.find((c: any) => c.chaId === 'alice').chats).toHaveLength(1)
+                    }
+                }
+            }), 60_000)
+
+    it('reports live direction, names and acknowledged writes without exposing content or plugin keys', () =>
+        withSyncInterception(async (home, phone, intercept) => {
+            const activity = async (device: Device) => {
+                const response = await device.call('/api/sync/activity')
+                expect(response.status).toBe(200)
+                expect(response.headers.get('cache-control')).toContain('no-store')
+                const body = await response.json()
+                expect(JSON.stringify(body)).not.toMatch(/private message|private-key|secret-value|made on the server/)
+                return body.batches
+            }
+            const noAuth = await fetch(phone.url + '/api/sync/activity')
+            expect(noAuth.status).toBeGreaterThanOrEqual(400)
+            const status = (await phone.json('/api/sync/status')).body
+            const [peer] = status.peers
+            // Names belong to the outline and messages to the lazy chat body.
+            const db = await home.readDb()
+            db.characters[0].chats[0].name = '새 대화'
+            await home.writeDb(db)
+            const chat = await home.readChat('alice', 'a1')
+            chat.message.push({ role: 'user', data: 'private message' })
+            intercept('/api/sync/entities', async () => {
+                const live = (await phone.json('/api/sync/status')).body
+                expect(live.transferActive).toBe(true)
+                expect(live.transferRevision).toBeGreaterThan(status.transferRevision)
+                expect(live).not.toHaveProperty('batches')
+                expect(await activity(phone)).toContainEqual(expect.objectContaining({
+                    direction: 'receive', state: 'fetching', peerId: peer.id,
+                    items: expect.arrayContaining([expect.objectContaining({ kind: 'chat', cha: 'alice', chat: 'a1' })]),
+                }))
+            })
+            await home.writeChat('alice', 'a1', chat)
+            await phone.run()
+            const incoming = await activity(phone)
+            expect(incoming).toContainEqual(expect.objectContaining({
+                direction: 'receive', state: 'applied',
+                items: expect.arrayContaining([expect.objectContaining({ kind: 'chat', name: '새 대화', messages: 2 })]),
+            }))
+            expect(incoming.some((b: any) => b.state === 'fetching')).toBe(false)
+            if (!process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2')) {
+                expect(await activity(home)).toContainEqual(expect.objectContaining({ direction: 'send', state: 'provided' }))
+            }
+            await phone.writePlugin('private-key', 'secret-value')
+            await phone.writeKey('assets/test.png', Buffer.from('12345'))
+            await phone.run()
+            const outgoing = await activity(phone)
+            expect(outgoing).toContainEqual(expect.objectContaining({
+                direction: 'send', state: 'applied', bytes: 5, written: 1,
+                items: [expect.objectContaining({ kind: 'assets', name: 'test.png' })],
+            }))
+            expect(outgoing).toContainEqual(expect.objectContaining({
+                direction: 'send', state: 'applied', items: expect.arrayContaining([expect.objectContaining({ kind: 'pluginData' })]),
+            }))
+            if (!process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2')) {
+                expect(await activity(home)).toContainEqual(expect.objectContaining({ direction: 'receive', state: 'applied', written: 1 }))
+            }
+            await phone.removePlugin('private-key')
+            await phone.run()
+            expect(await home.readPlugin('private-key')).toBeNull()
+            expect(await activity(phone)).toContainEqual(expect.objectContaining({
+                direction: 'send', state: 'applied',
+                groups: expect.arrayContaining([{ kind: 'pluginData', count: 1, remove: true }]),
+            }))
+            expect((await phone.json('/api/sync/status')).body.transferActive).toBe(false)
+            await phone.json('/api/sync/peers/' + encodeURIComponent(peer.id), undefined, 'DELETE')
+            expect(await activity(phone)).toEqual([])
+        }), 60_000)
+
+    it('cancels a read from a forgotten peer and honours a fresh first-sync choice when paired again', () =>
+        withSyncInterception(async (home, phone, intercept) => {
+            const [peer] = (await phone.json('/api/sync/status')).body.peers
+            const db = await home.readDb()
+            db.temperature = 63
+            intercept('/api/sync/entities', async () => {
+                const removed = await phone.json('/api/sync/peers/' + encodeURIComponent(peer.id), undefined, 'DELETE')
+                expect(removed.status).toBe(200)
+            })
+            await home.writeDb(db)
+            await phone.run()
+            expect((await phone.json('/api/sync/status')).body.peers).toHaveLength(0)
+            expect((await phone.readDb()).temperature).toBe(80)
+            await phone.writePlugin('only-while-disconnected', 'local')
+            const pair = await phone.json('/api/sync/peers', { url: home.url, password: PASSWORD, firstSync: 'adopt-remote' })
+            expect(pair.status).toBe(200)
+            await phone.run()
+            expect((await phone.readDb()).temperature).toBe(63)
+            for (const device of [home, phone]) expect(await device.readPlugin('only-while-disconnected')).toBeNull()
+        }), 60_000)
+
+    it('checks a second listing before settling files added in transit', () =>
+        withSyncInterception(async (home, phone, intercept) => {
+            const early = 'assets/first-transfer.png'
+            const late = 'assets/added-in-transit.png'
+            intercept('/api/sync/blobs/read', async () => {
+                await home.writeKey(late, Buffer.from('created after the listing'))
+            })
+            await home.writeKey(early, Buffer.from('first file'))
+            await phone.run()
+            expect((await phone.readKey(early)).toString()).toBe('first file')
+            expect((await phone.readKey(late)).toString()).toBe('created after the listing')
+            expectUnchangedPass(await phone.run())
+        }), 60_000)
+
+    it('replans a same-size plugin edit between index and entity reads', () =>
+        withSyncInterception(async (home, phone, intercept) => {
+            await home.writePlugin('during-read', 'first')
+            intercept('/api/sync/index', async () => {
+                await home.writePlugin('during-read', 'final')
+            })
+            await phone.run()
+            expect(await phone.readPlugin('during-read')).toBe('final')
+            expectUnchangedPass(await phone.run())
+        }), 60_000)
+
     it('asks before applying when the other device changes policy during the read', () =>
         withSyncInterception(async (home, phone, intercept, policyChecks) => {
             const db = await home.readDb()
@@ -894,6 +1046,11 @@ describe('two servers', () => {
         await phone.writeChat('alice', 'a1', chat)
         const offline = await phone.json('/api/sync/run', {})
         expect(offline.status).toBe(200)
+        if (!process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2')) {
+            expect(offline.body.ok).toBe(false)
+            expect(Object.values(offline.body.failures)).toContainEqual(expect.objectContaining({ state: 'offline' }))
+            expect(Object.values(offline.body.reports)).toEqual([null])
+        }
         expect((await phone.json('/api/sync/status')).body.peers[0].state).toBe('offline')
 
         // Home comes back and changes something else before they meet again.
@@ -924,8 +1081,29 @@ describe('two servers', () => {
         expect((await fetch(`${open}/api/read`, blocked)).status).toBe(404)
         expect((await fetch(`${open}/api/sync/status`, blocked)).status).toBe(404)
         if (!process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2')) {
+            expect((await fetch(`${open}/api/sync/activity`, blocked)).status).toBe(404)
+            // Reapplying the current port used to lock the running listener
+            // twice. Losing a race to bind a new port must keep the old one.
+            const repeated = await Promise.all([1, 2].map(() =>
+                home.json('/api/sync/lan', { enabled: true, port: lan.body.port })))
+            for (const r of repeated) {
+                expect(r.status).toBe(200)
+                expect(r.body).toMatchObject({ enabled: true, port: lan.body.port })
+            }
+            // Windows can bind a wildcard and a loopback-only listener to
+            // the same port. Reserve the port with the same kind of listener.
+            const other = await phone.json('/api/sync/lan', { enabled: true, port: 0 })
+            expect(other.status).toBe(200)
+            try {
+                const busy = await home.json('/api/sync/lan', { enabled: true, port: other.body.port })
+                expect(busy.status).toBe(409)
+            } finally {
+                await phone.json('/api/sync/lan', { enabled: false })
+            }
+            expect((await home.json('/api/sync/lan')).body).toMatchObject({ enabled: true, port: lan.body.port })
+            expect((await fetch(`${open}/api/sync/hello`)).status).toBe(200)
             expect((await fetch(`${open}/api/sync/watch/0`)).status).toBe(401)
-            for (const action of ['question', 'apply-blocks']) {
+            for (const action of ['question', 'apply-blocks', 'base/confirm']) {
                 expect((await fetch(`${open}/api/sync/${action}`, {method:'POST'})).status).toBe(401)
             }
             for (const path of ['events/0', 'peers', 'pause', 'watch/0/nested']) {

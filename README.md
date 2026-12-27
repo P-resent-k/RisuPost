@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">웹에서 바로 시작</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">내려받기</a></b> ·
-  <a href="docs/ko/release-1.2.0.md">1.2.0 변경점</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.0">1.6.0 변경점</a> ·
   <a href="docs/ko/post-tools.md">사용법</a> ·
   <a href="docs/ko/risuregion.md">RisuRegion</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">문제 신고</a><br />
@@ -29,7 +29,13 @@
 
 [설치](#설치와-첫-대화) · [기기 연결](#폰과-pc에서-이어-쓰기) · [긴 대화](#긴-대화와-무거운-봇) · [백업](#업데이트와-백업) · [빌드](#소스에서-빌드)
 
-## 1.2.0에서 이어 쓰기
+## 1.6.0에서 달라진 점
+
+- **[두 기기 동기화](docs/ko/mobile-handoff.md)**에서 바뀐 대화와 메시지 위주로 전송합니다. 두 기기를 모두 업데이트하면 큰 대화 목록을 다시 보내는 횟수도 줄어듭니다.
+- **전송 상세**에서 기기별로 주고받는 대화 이름과 메시지 수, 파일명과 크기, 저장 상태를 확인하세요.
+- **설정 → 플러그인 → 전체 업데이트**를 누르면 설치된 버전과 새 버전을 확인한 뒤 한 번에 업데이트할 수 있습니다.
+
+## 이어 쓰기
 
 - **오래된 약속은 골라서 이어 가세요.** 채팅에서 [PostMemory](docs/ko/long-memory.md) → **이 채팅에 균형 적용**을 누르세요. 검토함에서 예전 약속이 아직 남았는지 직접 정할 수 있어요. 같은 답변의 다른 문장은 따로 찾아줍니다.
 - **저장하기 전에 원문과 나란히 확인하세요.** 원문과 표현이나 세부 정보가 달라진 후보는 따로 검토합니다. 장기기억을 끄면 새 후보 수집도 멈추고, 저장한 카드와 검토함은 유지됩니다.
@@ -87,7 +93,7 @@ Mac 앱은 임시 서명(ad hoc)으로 빌드하며 Apple의 개발자 ID 서명
 3. **캐릭터를 엽니다.** 직접 만들거나 카드 PNG·`.charx`를 창에 끌어 놓습니다. `.risum` 모듈과 `.risup` 프리셋도 가져올 수 있습니다. Windows에서는 연결된 파일을 두 번 눌러도 됩니다.
 4. **첫 메시지를 보냅니다.** 답변 생성 중 홈이나 다른 채팅으로 이동해도 진행 카드에서 상태와 단어 수를 확인하고 멈출 수 있습니다. 카드를 끌어 옮기거나 접어 두세요.
 
-새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.2.0_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
+새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.6.0_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
 
 <details>
 <summary>PC와 폰에서 홈·채팅 화면 보기</summary>

@@ -42,6 +42,8 @@ export type SyncStatus = {
     undo?: { available: boolean, at: number | null },
     passwordSet?: boolean,
     progress?: SyncProgress | null,
+    transferActive?: boolean,
+    transferRevision?: number,
     // Devices that paired with this one and sync from their side.
     inboundDevices?: number,
     inbound?: { id: string, name: string, pairedAt?: number, lastSeenAt: number | null, paused?: boolean,
@@ -99,13 +101,21 @@ const POLL_MS = 10_000
 const IDLE_POLL_MS = 60_000
 const QUESTION_POLL_MS = 3_000
 
-export const deviceSyncState = $state<{ status: SyncStatus | null, unreachable: boolean }>({
-    status: null,
-    unreachable: false,
-})
+// A server response is an immutable snapshot. Deep Svelte proxies on every
+// device, question and history record used to invalidate the entire sidebar.
+class DeviceSyncState {
+    status = $state.raw<SyncStatus | null>(null)
+    unreachable = $state(false)
+}
+export const deviceSyncState = new DeviceSyncState()
 
-let timer: ReturnType<typeof setInterval> | null = null
-let inFlight: Promise<SyncStatus | null> | null = null
+const STATUS_TIMEOUT_MS = 12_000
+const WATCH_TIMEOUT_MS = 28_000 // the server answers a quiet watch after 20s
+let polling = false
+let timer: ReturnType<typeof setTimeout> | undefined
+let inFlight: { controller: AbortController, promise: Promise<SyncStatus | null>, dirty: boolean } | undefined
+let lastStatusBody: string | undefined
+let lastSuccess = 0
 let unsupported = false
 const statusWaiters = new Set<() => void>()
 
@@ -160,48 +170,90 @@ export async function syncApi(path: string, body?: unknown, method = body === un
             res = await fetch(path, { method, headers: await buildHeaders(true), signal, body: encodedBody })
         }
     }
-    if (path === '/api/sync/status' && res.ok) webSession.personal = res.headers?.get?.('x-risupost-web') === '1'
+    if (path === '/api/sync/status' && res.ok) {
+        const raw = await res.text()
+        const data = raw === lastStatusBody && deviceSyncState.status ? deviceSyncState.status : JSON.parse(raw)
+        if (typeof data?.name !== 'string' || !Array.isArray(data.peers)
+            || data.peers.some((peer: unknown) => !peer || typeof peer !== 'object')
+            || (data.questions != null && !Array.isArray(data.questions))
+            || (data.inbound != null && !Array.isArray(data.inbound))) throw Error('Invalid device status')
+        return { ok: true, status: res.status, data, raw, personal: res.headers?.get?.('x-risupost-web') === '1' }
+    }
     const data = await res.json().catch(() => ({}))
+    // A successful mutation invalidates a concurrent read. All waiters share
+    // its single follow-up, including an activation waiting for a fresh ticket.
+    if (res.ok && method !== 'GET' && inFlight && !signal?.aborted) inFlight.dirty = true
     return { ok: res.ok, status: res.status, data }
 }
 
-export function refreshDeviceSync(): Promise<SyncStatus | null> {
+// Also bound time spent in auth and body decoding, before/after fetch itself.
+function readWithDeadline(path: string, parent: AbortSignal, timeoutMs: number) {
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    parent.addEventListener('abort', abort, { once: true })
+    const timerId = setTimeout(abort, timeoutMs)
+    const ended = new Promise<never>((_, reject) => {
+        controller.signal.addEventListener('abort', () => reject(Error('Device read cancelled')), { once: true })
+    })
+    return Promise.race([syncApi(path, undefined, 'GET', controller.signal), ended]).finally(() => {
+        clearTimeout(timerId)
+        parent.removeEventListener('abort', abort)
+    })
+}
+
+export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: number } = {}): Promise<SyncStatus | null> {
     if (standaloneWeb) return Promise.resolve(null)
-    if (inFlight) return inFlight
-    inFlight = (async () => {
-        try {
-            const result = await syncApi('/api/sync/status')
-            if (result.status === 404) {
-                // No sync on this server (web build or an older server).
-                unsupported = true
-                stopDeviceSyncPolling()
-                return null
-            }
-            if (!result.ok) {
+    if (inFlight) {
+        if (options.afterChange) inFlight.dirty = true
+        return inFlight.promise
+    }
+    if (options.maxAgeMs && !options.afterChange && !deviceSyncState.unreachable && deviceSyncState.status
+        && Date.now() - lastSuccess < options.maxAgeMs) return Promise.resolve(deviceSyncState.status)
+    const current = { controller: new AbortController(), promise: Promise.resolve<SyncStatus | null>(null), dirty: false }
+    inFlight = current
+    const { signal } = current.controller
+    current.promise = (async () => {
+        while (!signal.aborted) {
+            current.dirty = false
+            try {
+                const result = await readWithDeadline('/api/sync/status', signal, STATUS_TIMEOUT_MS)
+                if (signal.aborted) return null
+                if (current.dirty) continue
+                if (result.status === 404) {
+                    unsupported = true
+                    stopDeviceSyncPolling()
+                    return null
+                }
+                if (!result.ok || !('raw' in result)) throw Error('Device server unavailable')
+                const status = result.data as SyncStatus
+                webSession.personal = result.personal
+                lastStatusBody = result.raw
+                lastSuccess = Date.now()
+                deviceSyncState.status = status
+                deviceSyncState.unreachable = false
+                watchStatus(status)
+                if (status.activeDevice) void import('./screenRest.svelte').then(m => {
+                    if (!signal.aborted && deviceSyncState.status === status) m.followActivation(status)
+                }).catch(console.error)
+                dataEpoch.observe(status.dataEpoch)
+                notifyStatusWaiters()
+                return status
+            } catch {
+                if (signal.aborted) return null
+                if (current.dirty) continue
                 deviceSyncState.unreachable = true
                 return deviceSyncState.status
             }
-            const status = result.data as SyncStatus
-            status.peers = Array.isArray(status.peers) ? status.peers : []
-            deviceSyncState.status = status
-            watchStatus(status)
-            if (status.activeDevice) void import('./screenRest.svelte').then(m => m.followActivation(status)).catch(console.error)
-            deviceSyncState.unreachable = false
-            dataEpoch.observe(status.dataEpoch)
-            notifyStatusWaiters()
-            return status
-        } catch {
-            deviceSyncState.unreachable = true
-            return deviceSyncState.status
-        } finally {
-            inFlight = null
         }
-    })()
-    return inFlight
+        return null
+    })().finally(() => {
+        if (inFlight === current) {
+            inFlight = undefined
+            schedulePoll()
+        }
+    })
+    return current.promise
 }
-
-// Keep one cancellable long poll for a *paired, visible* screen. The regular
-// status timer is a fallback for old servers, network loss and blocked polls.
 let watch: AbortController | undefined
 
 function stopWatch() {
@@ -213,7 +265,7 @@ function watchStatus(status: SyncStatus) {
     // Keep the event long-poll open even when `offlineHalted` is true: a single
     // parked HTTP wait costs zero CPU and lets manual/inbound/network resume
     // wake the UI immediately.
-    if (!timer || document.visibilityState === 'hidden' || typeof status.eventRevision !== 'number'
+    if (!polling || document.visibilityState === 'hidden' || typeof status.eventRevision !== 'number'
         || (!status.activeDevice && !status.otherScreens && !connectedDeviceCount(status))) {
         stopWatch()
         return
@@ -225,7 +277,7 @@ function watchStatus(status: SyncStatus) {
         let last = status.eventRevision
         while (!signal.aborted) {
             const start = performance.now()
-            const res = await syncApi('/api/sync/events/' + last, undefined, 'GET', signal)
+            const res = await readWithDeadline('/api/sync/events/' + last, signal, WATCH_TIMEOUT_MS)
             if (!res.ok || typeof res.data?.revision !== 'number' || signal.aborted) return
             if (last === res.data.revision) {
                 if (performance.now() - start < 1_000) return
@@ -233,62 +285,59 @@ function watchStatus(status: SyncStatus) {
             }
             // An in-flight GET might describe the snapshot *before* this
             // wake. Re-read after it, without consuming an unseen event.
-            if (inFlight) await inFlight
-            if (signal.aborted) return
-            const next = await refreshDeviceSync()
+            const next = await refreshDeviceSync({ afterChange: true })
             if (typeof next?.eventRevision !== 'number' || deviceSyncState.unreachable) return
             last = next.eventRevision
         }
     })().catch(() => { /* normal during navigation or network changes */ })
-        .finally(() => { if (watch === controller) watch = undefined })
+        .finally(() => {
+            if (watch === controller) {
+                watch = undefined
+                schedulePoll()
+            }
+        })
+}
+
+function schedulePoll() {
+    clearTimeout(timer)
+    if (!polling || document.visibilityState === 'hidden' || inFlight) return
+    const st = deviceSyncState.status
+    const unpaired = st && !st.activeDevice && !st.otherScreens && !connectedDeviceCount(st)
+    const quiet = st?.offlineHalted && !st.otherScreens && !st.syncing
+    const delay = openQuestions(st).length ? QUESTION_POLL_MS
+        : !deviceSyncState.unreachable && (watch || unpaired || quiet) ? IDLE_POLL_MS : POLL_MS
+    timer = setTimeout(() => { void refreshDeviceSync() }, delay)
 }
 
 const onVisibility = () => {
-    if (document.visibilityState === 'visible') void refreshDeviceSync()
-    else stopWatch()
+    if (document.visibilityState === 'visible') void refreshDeviceSync({ afterChange: true })
+    else {
+        clearTimeout(timer)
+        stopWatch()
+    }
 }
 
 /** Idempotent. Polling pauses while the page is hidden. */
 export function startDeviceSyncPolling() {
-    if (standaloneWeb) return
-    if (timer || unsupported || typeof window === 'undefined') return
-    void import('./continueElsewhere.svelte').then(m => m.startContinueTracking()).catch(() => {})
-    void import('./screenPresence.svelte').then(m => m.startScreenPresence()).catch(() => {})
-    void refreshDeviceSync()
-    let lastPoll = 0
-    timer = setInterval(() => {
-        if (document.visibilityState === 'hidden') return
-        const st = deviceSyncState.status
-        const hasOpenQuestions = openQuestions(st).length > 0
-        // While a question is open, an answer given on the other device
-        // closes it here within seconds.
-        if (hasOpenQuestions) {
-            lastPoll = Date.now()
-            void refreshDeviceSync()
-            return
-        }
-        // When the long-poll event channel is live, offline-halted, or unpaired,
-        // fall back to a low-frequency 60s health check instead of 10s polling.
-        const unpaired = st !== null && !st.activeDevice && !st.otherScreens && connectedDeviceCount(st) === 0
-        const haltedQuiet = Boolean(st?.offlineHalted && !st.otherScreens && !st.syncing)
-        if (haltedQuiet && watch) return
-        const interval = (watch || unpaired || haltedQuiet) ? IDLE_POLL_MS : POLL_MS
-        if (Date.now() - lastPoll < interval) return
-        lastPoll = Date.now()
-        void refreshDeviceSync()
-    }, QUESTION_POLL_MS)
+    if (standaloneWeb || polling || unsupported || typeof window === 'undefined') return
+    polling = true
+    void import('./continueElsewhere.svelte').then(m => { if (polling) m.startContinueTracking() }).catch(() => {})
+    void import('./screenPresence.svelte').then(m => { if (polling) m.startScreenPresence() }).catch(() => {})
     document.addEventListener('visibilitychange', onVisibility)
+    if (document.visibilityState !== 'hidden') void refreshDeviceSync()
 }
 
 export function stopDeviceSyncPolling() {
-    if (timer) clearInterval(timer)
-    timer = null
+    polling = false
+    clearTimeout(timer)
     stopWatch()
-    document.removeEventListener('visibilitychange', onVisibility)
+    inFlight?.controller.abort()
+    inFlight = undefined
+    lastSuccess = 0
+    lastStatusBody = undefined
+    notifyStatusWaiters()
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
 }
-
-// The question dialog (DeviceSyncPrompts) opens on its own for a question not
-// put off with "later"; the badges open it for any question by its signature.
 export const syncPrompt = $state<{ forced: string | null }>({ forced: null })
 
 export function openSyncQuestion(signature?: string) {
@@ -304,6 +353,7 @@ export function summarizeDeviceSync(status: SyncStatus | null, unreachable: bool
     if (!status) return 'none'
     if (status.paused) return 'paused'
     if (!unreachable && openQuestions(status).length > 0) return 'question'
+    if (!unreachable && status.transferActive) return 'syncing'
     if (status.peers.length === 0) {
         // A hub only answers; the devices that paired with it do the syncing.
         if (!status.inboundDevices) return 'none'

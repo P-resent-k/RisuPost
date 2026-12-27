@@ -1,6 +1,7 @@
 // Shared helpers for scripts/bench-*.mjs (0.8.0 measurement). Synthetic data
-// only: every server gets a fresh temporary data folder, listens on
-// 127.0.0.1 only, and the browser resolves no host except 127.0.0.1.
+// only: every server gets a fresh temporary data folder and its main
+// listener uses loopback. The sync bench can opt into a temporary LAN
+// listener. The browser resolves no host except 127.0.0.1.
 //
 // Never point these at a real data folder or at the ports of a running
 // RisuPost (16001/16100/16101, 6001).
@@ -9,6 +10,7 @@ import { spawn, execSync } from 'node:child_process'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import { createServer } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -49,7 +51,7 @@ export function packr() {
 export const RISUSAVE_MAGIC = Buffer.from([0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7])
 export const DBHEX = Buffer.from('database/database.bin').toString('hex')
 
-function checkPort(p) {
+export function checkPort(p) {
     if (FORBIDDEN_PORTS.has(Number(p))) throw new Error(`port ${p} belongs to a real RisuPost/PocketRisu; pick another`)
 }
 
@@ -66,7 +68,7 @@ export function procMem(pid) {
  * Starts the Rust server on a fresh data folder. appRoot holds dist/.
  * Returns { proc, port, token (shell token), readyMs, stop() }.
  */
-export async function startServer({ exe = DEFAULT_SERVER, port, data, appRoot, extraEnv = {} }) {
+export async function startServer({ exe = DEFAULT_SERVER, port, data, appRoot, extraEnv = {}, output = 'ignore' }) {
     checkPort(port)
     fs.mkdirSync(data, { recursive: true })
     const shellToken = crypto.randomBytes(18).toString('hex')
@@ -78,13 +80,18 @@ export async function startServer({ exe = DEFAULT_SERVER, port, data, appRoot, e
         ...extraEnv,
     }
     delete env.NODE_OPTIONS
-    // Another agent's server on the same port would answer for us: refuse.
-    const busy = await fetch(`http://127.0.0.1:${port}/api/test_auth`).then(() => true, () => false)
-    if (busy) throw new Error(`port ${port} is already in use; pick another --port`)
+    // Check the port without sending a request to an unrelated service.
+    // A busy non-HTTP port used to fail only after the full boot timeout.
+    await new Promise((resolve, reject) => {
+        const probe = createServer()
+        probe.once('error', e => reject(new Error(`cannot bind port ${port} (${e.code}), pick another --port`)))
+        probe.listen({ host: '127.0.0.1', port, exclusive: true }, () => probe.close(resolve))
+    })
     const t0 = process.hrtime.bigint()
-    const proc = spawn(exe, [], { cwd: data, env, stdio: ['pipe', 'ignore', 'ignore'] })
+    const proc = spawn(exe, [], { cwd: data, env, stdio: ['pipe', output, output] })
     let readyMs = null
     for (let i = 0; i < 600; i++) {
+        if (proc.exitCode !== null || proc.signalCode) throw new Error(`server exited before listening on port ${port} (${proc.exitCode ?? proc.signalCode})`)
         try { await fetch(`http://127.0.0.1:${port}/api/test_auth`); readyMs = Number(process.hrtime.bigint() - t0) / 1e6; break } catch { await sleep(10) }
     }
     if (readyMs == null) { proc.kill(); throw new Error('server did not start') }

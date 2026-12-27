@@ -8,7 +8,7 @@ use super::*;
 #[cfg(test)]
 #[path = "projected_tests.rs"]
 mod tests;
-use crate::doc_rows::{self, RowSource, Shape};
+use crate::doc_rows::{self, RowSource};
 use crate::doc_store::{DocKind, PreparedDoc, RowId};
 use crate::sync::entities::{decompose, entity_hash, key_field_of, Entities};
 use crate::sync::store::ReadPurpose;
@@ -23,11 +23,36 @@ struct Row {
     entity_hash: String,
 }
 
+/// A single edit is commonly decoded for an index and immediately requested
+/// for transfer, or read twice for a block signature and its subsequent apply.
+/// Hand the immutable decode to just the next read in this projection. A hit
+/// still requires a fresh, verified read of the exact stored bytes.
+struct RecentRoom {
+    at: Instant,
+    id: String,
+    entity_hash: String,
+    body: Value,
+}
+
+impl RecentRoom {
+    fn new(id: &str, row: &Row, body: &Value, size: usize) -> Option<Self> {
+        if !(chat_blocks::MIN..=1024 * 1024).contains(&size) { return None; }
+        let messages = body.get("message").as_arr()?;
+        // Avoid keeping large collections of tiny objects or metadata blobs.
+        if !(32..=4096).contains(&messages.len())
+            || messages.iter().map(|m| m.get("data").as_str().map_or(0, str::len)).sum::<usize>() < size / 2 {
+            return None;
+        }
+        Some(Self { at: Instant::now(), id: id.to_owned(), entity_hash: row.entity_hash.clone(), body: body.clone() })
+    }
+}
+
 pub(super) struct Projection {
     generation: u64,
     fingerprint: Vec<u8>,
     source: RowSource,
     rows: HashMap<String, Row>,
+    recent: Mutex<Option<RecentRoom>>,
     pub(super) view: Value,
 }
 
@@ -35,29 +60,49 @@ fn valid_digest(d: &str) -> bool {
     d.len() == 27 && d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+#[derive(Default)]
+pub(super) struct RoomEdits {
+    replacements: HashSet<String>,
+    removals: HashSet<String>,
+}
+
+fn complete_room(v: &Value) -> bool {
+    v.get("message").is_arr() && !v.get("_stub").truthy() && !v.get("_placeholder").truthy()
+}
+
 fn can_project(purpose: &ReadPurpose<'_>) -> bool {
-    match purpose {
-        ReadPurpose::Apply(change) => change.removes.is_empty() && change.upserts.iter().all(|(id, upsert)| {
-            id.starts_with("device:") || (id.starts_with("chat:") && upsert.v.get("message").is_arr()
-                && !upsert.v.get("_stub").truthy() && id.rsplit_once(':').is_some_and(|(_, chat)| Some(chat) == upsert.v.get("id").as_str()))
-        }),
-        _ => true,
-    }
+    let ReadPurpose::Apply(change) = purpose else { return true };
+    // Replacing a complete character tree, mixing inline chats, or moving
+    // a character into the archive requires its full (non-outline) rooms.
+    if change.removes.iter().any(|id| id == "root:characters" || id.starts_with("char:")) { return false; }
+    change.upserts.iter().all(|(id, upsert)| {
+        if let Some(chat) = id.strip_prefix("chat:") {
+            return complete_room(&upsert.v) && chat.split_once(':').is_some_and(|(cha, id)| {
+                !cha.is_empty() && !id.is_empty() && !id.contains(':') && Some(id) == upsert.v.get("id").as_str()
+            });
+        }
+        if let Some(cha) = id.strip_prefix("char:") {
+            let body = upsert.v.get("body");
+            return !cha.is_empty() && !cha.contains(':') && body.get("chaId").as_str() == Some(cha)
+                && !upsert.v.get("inlineChats").truthy() && !body.has(local_data::ARCHIVED) && !body.has("chats");
+        }
+        id != "root:characters" && id != "root:nodeOnlyArchivedCharacters"
+    })
 }
 
 impl Projection {
-    fn make(ctx: &DbCtx, fp: Vec<u8>) -> Result<Option<Self>, String> {
+    fn make(ctx: &DbCtx, fp: Vec<u8>, old: Option<&Self>) -> Result<Option<Self>, String> {
         let generation = ctx.doc.generation();
         let (source, mut view) = {
             let c = ctx.kv.lock();
             let src = RowSource::live(&c).map_err(|e| e.to_string())?;
-            let view = doc_rows::compose(&c, &src, true, Shape::View).map_err(|e| e.to_string())?;
+            let view = doc_rows::refreshed_view(&c, &src, old.map(|p| (&p.source, &p.view))).map_err(|e| e.to_string())?;
             (src, view)
         };
         // No migration, archived-character composition, duplicate ids,
         // embedded chat body, hybrid stub or implicit id creation here.
         if view.get("botPresets").as_arr().is_some_and(|a| a.iter().any(|v| v.is_object_like() && !v.get("id").truthy()))
-            || view.get(local_data::STUBS).as_arr().is_some_and(|a| !a.is_empty())
+            || view.get(local_data::STUBS).as_arr().is_some_and(|a| a.iter().any(|stub| !local_data::stub_usable(stub)))
             || !ctx.view_only_safe(&mut view) {
             return Ok(None);
         }
@@ -77,19 +122,25 @@ impl Projection {
             }
         }
         if slots.is_empty() { return Ok(None); }
-        let previous: HashMap<String, String> = ctx.kv.get(HASHES).ok().flatten()
-            .and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
-        // Serialize in stable document order. A hash table's random order
-        // would dirty every page of the cache after a one-chat change.
-        let mut digests = Obj::with_capacity(slots.len());
+        // The on-disk digests are only a cold-start hint. A warm edit must
+        // not read and rewrite a second full index for a single changed row.
+        let previous: HashMap<String, String> = if old.is_none() {
+            ctx.kv.get(HASHES).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default()
+        } else { HashMap::new() };
+        let mut digests = old.is_none().then(|| IndexMap::with_capacity(slots.len()));
         let mut rows = HashMap::with_capacity(slots.len());
         let mut decoded = 0;
         for (id, key, content, outline) in slots {
-            let digest = match previous.get(&content).filter(|v| valid_digest(v)) {
+            let known = old.and_then(|p| {
+                let row = p.rows.get(&id)?;
+                (row.key == key && p.source.hash(&key) == Some(content.as_str())).then_some(&row.entity_hash)
+            }).or_else(|| previous.get(&content).filter(|v| valid_digest(v)));
+            let digest = match known {
                 Some(h) => h.clone(),
                 None => {
                     // At most one new chat body is retained while indexing.
-                    let body = source.read(&ctx.kv.lock(), &key, true).map_err(|e| e.to_string())?;
+                    let bytes = source.verified_bytes(&ctx.kv.lock(), &key).map_err(|e| e.to_string())?;
+                    let body = RowSource::decode(&key, &bytes, true).map_err(|e| e.to_string())?;
                     if body.get("id").as_str() != outline.get("id").as_str() || !body.get("message").is_arr() {
                         return Ok(None);
                     }
@@ -97,15 +148,15 @@ impl Projection {
                     entity_hash(&id, &body)
                 }
             };
-            digests.insert(content, Value::from(digest.as_str()));
+            if let Some(hashes) = &mut digests { hashes.insert(content, digest.clone()); }
             rows.insert(id, Row { key, outline, entity_hash: digest });
         }
         if generation != ctx.doc.generation() { return Err("document changed while indexing chat rows".into()); }
-        if decoded > 0 || previous.len() != digests.len() {
-            let _ = ctx.kv.set(HASHES, &crate::jsjson::to_vec(&Value::from(digests)));
+        if let Some(hashes) = digests.filter(|d| decoded > 0 || previous.len() != d.len()) {
+            let _ = ctx.kv.set(HASHES, &crate::jsjson::to_vec(&store::base_to_value(&hashes)));
         }
         log::debug!("[Sync] indexed {} chat rows, decoded {decoded}", rows.len());
-        Ok(Some(Self { generation, fingerprint: fp, source, rows, view }))
+        Ok(Some(Self { generation, fingerprint: fp, source, rows, recent: Mutex::new(None), view }))
     }
 
     pub(super) fn hash(&self, id: &str, v: &Value) -> Option<&str> {
@@ -113,18 +164,94 @@ impl Projection {
         row.outline.ptr_eq(v).then_some(row.entity_hash.as_str())
     }
 
+    pub(super) fn size(&self, id: &str) -> Option<usize> {
+        // The character row contains the body, the room order and every
+        // outline, so it also bounds either of the two metadata entities.
+        if let Some(cha) = id.strip_prefix("char:").or_else(|| id.strip_prefix("chats:")) {
+            return self.source.live_size(&doc_rows::row_key(&RowId::Character(cha.to_owned())));
+        }
+        self.source.live_size(&self.rows.get(id)?.key)
+    }
+
+    /// Advance a private snapshot using the receipt of exactly one committed
+    /// row patch. Re-read only the changed bodies, from their new content
+    /// hashes. On any mismatch the caller drops this snapshot and reindexes.
+    pub(super) fn advance_rooms(
+        &mut self, ctx: &DbCtx, delta: &doc_rows::RoomDelta, values: &mut Entities,
+    ) -> Option<Vec<(String, String)>> {
+        // This is the only mutation of the projection's verified row hashes.
+        *self.recent.lock_or_recover() = None;
+        if self.generation != delta.generation || !delta.advance(&mut self.source) { return None; }
+        let mut hashes = Vec::with_capacity(delta.rooms.len());
+        let chars = self.view.obj_mut()?.get_mut("characters")?.arr_mut()?;
+        for (cha, chat) in &delta.rooms {
+            let id = format!("chat:{cha}:{chat}");
+            let row = self.rows.get_mut(&id)?;
+            let slot = values.get_mut(&id)?;
+            if !row.outline.ptr_eq(slot) { return None; }
+            let bytes = self.source.verified_bytes(&ctx.kv.lock(), &row.key).ok()?;
+            let body = RowSource::decode(&row.key, &bytes, true).ok()?;
+            if body.get("id").as_str() != Some(chat) || !body.get("message").is_arr() { return None; }
+            let c = chars.iter_mut().find(|c| c.get("chaId").as_str() == Some(cha))?;
+            if let Some(at) = delta.interactions.get(cha) {
+                c.set("lastInteraction", Value::Num(*at));
+                let entity = values.get_mut(&format!("char:{cha}"))?;
+                entity.obj_mut()?.get_mut("body")?.set("lastInteraction", Value::Num(*at));
+            }
+            let rooms = c.obj_mut()?.get_mut("chats")?.arr_mut()?;
+            let outline = rooms.iter_mut().find(|v| v.get("id").as_str() == Some(chat))?;
+            if !row.outline.ptr_eq(outline) { return None; }
+            row.outline = doc_rows::view_chat(&body);
+            row.entity_hash = entity_hash(&id, &body);
+            if delta.rooms.len() == 1 {
+                *self.recent.lock_or_recover() = RecentRoom::new(&id, row, &body, bytes.len());
+            }
+            *outline = row.outline.clone();
+            *values.get_mut(&id)? = row.outline.clone();
+            hashes.push((id, row.entity_hash.clone()));
+        }
+        self.generation = ctx.doc.generation();
+        self.fingerprint = ctx.doc.fingerprint().ok()??;
+        Some(hashes)
+    }
+
     fn valid(&self, entities: &Entities) -> bool {
         self.rows.iter().all(|(id, row)| entities.get(id).is_some_and(|v| row.outline.ptr_eq(v)))
     }
 
-    fn hydrate(&self, ctx: &DbCtx, entities: &mut Entities, ids: &[String]) -> Result<(), String> {
+    pub(super) fn supports(&self, purpose: &ReadPurpose<'_>, edits: &mut RoomEdits) -> bool {
+        if !can_project(purpose) { return false; }
+        if let ReadPurpose::Apply(change) = purpose {
+            if let Some(stubs) = self.view.get(local_data::STUBS).as_arr().filter(|s| !s.is_empty()) {
+                let archived: HashSet<_> = stubs.iter().filter_map(|s| s.get("chaId").as_str()).collect();
+                if change.upserts.keys().chain(&change.removes).any(|id| {
+                    let Some((kind, rest)) = id.split_once(':') else { return true };
+                    matches!(kind, "char" | "chats" | "chat") && archived.contains(rest.split(':').next().unwrap_or(""))
+                }) { return false; }
+            }
+            edits.replacements.extend(change.upserts.keys().filter(|id| id.starts_with("chat:")).cloned());
+            edits.removals.extend(change.removes.iter().filter(|id| id.starts_with("chat:")).cloned());
+        }
+        true
+    }
+
+    pub(super) fn hydrate(&self, ctx: &DbCtx, entities: &mut Entities, ids: &[String]) -> Result<(), String> {
+        let mut recent = self.recent.lock_or_recover().take();
         for id in ids {
             if let Some(row) = self.rows.get(id) {
-                let body = self.source.read(&ctx.kv.lock(), &row.key, true).map_err(|e| e.to_string())?;
+                let bytes = self.source.verified_bytes(&ctx.kv.lock(), &row.key).map_err(|e| e.to_string())?;
+                if let Some(hit) = recent.take().filter(|r| r.id == *id && r.entity_hash == row.entity_hash && r.at.elapsed() < Duration::from_secs(5)) {
+                    entities.insert(id.clone(), hit.body);
+                    continue;
+                }
+                let body = RowSource::decode(&row.key, &bytes, true).map_err(|e| e.to_string())?;
                 if entity_hash(id, &body) != row.entity_hash {
                     // Repair a corrupt local digest cache on the next pass.
                     let _ = ctx.kv.del(HASHES);
                     return Err("chat row changed during sync".into());
+                }
+                if ids.len() == 1 {
+                    *self.recent.lock_or_recover() = RecentRoom::new(id, row, &body, bytes.len());
                 }
                 entities.insert(id.clone(), body);
             }
@@ -132,7 +259,25 @@ impl Projection {
         Ok(())
     }
 
-    pub(super) fn prepare(&self, gen: u64, db: &Value, edits: &HashSet<String>) -> Result<PreparedDoc, String> {
+    pub(super) fn chat_patch(&self, ctx: &DbCtx, change: &Change) -> Result<Option<doc_rows::ChatPatch>, String> {
+        if self.generation != ctx.doc.generation() || !change.removes.is_empty() || change.upserts.len() > 64 {
+            return Ok(None);
+        }
+        let mut edits = Vec::with_capacity(change.upserts.len());
+        let mut touched = HashSet::new();
+        for (id, upsert) in &change.upserts {
+            let Some((cha, chat)) = id.strip_prefix("chat:").and_then(|s| s.split_once(':')) else { return Ok(None) };
+            if !self.rows.contains_key(id) || cha.is_empty() || chat.contains(':') { return Ok(None); }
+            touched.insert(cha);
+            edits.push(doc_rows::RoomEdit {
+                cha: cha.to_owned(), chat: chat.to_owned(), body: upsert.v.clone(), last_interaction: change.last_interaction.get(cha).copied(),
+            });
+        }
+        if change.last_interaction.keys().any(|id| !touched.contains(id.as_str())) { return Ok(None); }
+        doc_rows::ChatPatch::prepare(&ctx.kv, &self.source, edits).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn prepare(&self, gen: u64, db: &Value, edits: &RoomEdits) -> Result<PreparedDoc, String> {
         if gen != self.generation { return Err("document changed during sync".into()); }
         let mut seen = HashSet::new();
         let mut retain = HashSet::new();
@@ -140,16 +285,19 @@ impl Projection {
             let cha = c.get("chaId").as_str().ok_or("missing character id")?;
             for v in c.get("chats").as_arr().into_iter().flatten() {
                 let id = format!("chat:{cha}:{}", v.get("id").as_str().ok_or("missing chat id")?);
-                let row = self.rows.get(&id).ok_or("unexpected chat during projected sync")?;
-                if row.outline.ptr_eq(v) {
+                if let Some(row) = self.rows.get(&id).filter(|r| r.outline.ptr_eq(v)) {
                     retain.insert(row.key.as_str());
-                } else if !edits.contains(&id) || !v.get("message").is_arr() {
+                } else if !edits.replacements.contains(&id) || !complete_room(v) {
                     return Err("unverified chat replacement during sync".into());
                 }
                 if !seen.insert(id) { return Err("duplicate chat during sync".into()); }
             }
         }
-        if seen.len() != self.rows.len() { return Err("chat missing during sync".into()); }
+        if self.rows.keys().any(|id| !seen.contains(id) && !edits.removals.contains(id))
+            || edits.replacements.iter().any(|id| !seen.contains(id))
+            || edits.removals.iter().any(|id| seen.contains(id)) {
+            return Err("chat membership changed during sync".into());
+        }
         let split = doc_rows::split(db, &|key| !retain.contains(key));
         if split.rows.iter().filter(|(_, enc)| enc.is_none()).count() != retain.len() {
             return Err("could not retain all untouched chat rows".into());
@@ -161,27 +309,23 @@ impl Projection {
 impl ServerHost<'_> {
     pub(super) fn entities_for(&mut self, purpose: ReadPurpose<'_>) -> Result<Entities, String> {
         self.projected = None;
-        self.edits.clear();
+        self.edits = RoomEdits::default();
         if self.ctx.doc.kind() == DocKind::Rows(doc_rows::FORMAT) && !self.ctx.doc.verifies_writes() && can_project(&purpose) {
             self.ctx.refuse_if_locked().map_err(|e| e.message)?;
             self.ctx.flush_pending(self.st).map_err(|e| e.message)?;
             self.ctx.migrate_remote_blocks(self.st).map_err(|e| e.message)?;
             if let Some(fp) = self.ctx.doc.fingerprint().map_err(|e| e.to_string())? {
-                let cached = self.sync.cache.lock_or_reset().projected.clone()
-                    .filter(|p| p.generation == self.ctx.doc.generation() && p.fingerprint == fp);
-                let projected = match cached {
+                let old = self.sync.cache.lock_or_reset().projected.clone();
+                let projected = match old.clone().filter(|p| p.generation == self.ctx.doc.generation() && p.fingerprint == fp) {
                     Some(p) => Some(p),
                     None => {
-                        let next = Projection::make(self.ctx, fp)?.map(Arc::new);
+                        let next = Projection::make(self.ctx, fp, old.as_deref())?.map(Arc::new);
                         self.sync.cache.lock_or_reset().projected = next.clone();
                         next
                     }
                 };
                 if let Some(p) = projected {
-                    if let ReadPurpose::Apply(change) = &purpose {
-                        self.edits.extend(change.upserts.keys().filter(|id| id.starts_with("chat:")).cloned());
-                    }
-                    if self.edits.iter().all(|id| p.rows.contains_key(id)) {
+                    if p.supports(&purpose, &mut self.edits) {
                         self.projected = Some(p.clone());
                         let mut entities = decompose(&self.read_full_db()?);
                         if p.valid(&entities) {

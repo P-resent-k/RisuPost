@@ -6,6 +6,7 @@
     import { connectedDeviceCount, deviceSyncState, openQuestions, openSyncQuestion, refreshDeviceSync, standbyReason, summarizeDeviceSync } from "src/ts/sync/deviceSyncStatus.svelte";
     import { ChevronRightIcon, MoonIcon, RefreshCwIcon } from "@lucide/svelte";
     import HomeContinueElsewhere from "./HomeContinueElsewhere.svelte";
+    import { showSyncActivity } from "src/ts/sync/transferActivity.svelte";
     import { inPhoneWindow } from "src/ts/sync/connectionMode";
 
     const text = language.risuHome;
@@ -49,7 +50,8 @@
   <button
     type="button"
     class="mt-3 flex w-full min-w-0 items-center gap-3 rounded-md border border-borderc/10 bg-darkbg px-3 py-2.5 text-left transition-colors hover:border-borderc/30 hover:bg-selected/50"
-    onclick={() => summary.tone === 'attention' ? openSyncQuestion() : openSettings(SettingsRoute.DeviceSync)}
+    onclick={() => summary.tone === 'attention' ? openSyncQuestion()
+        : status?.syncing || status?.progress || status?.transferActive ? showSyncActivity() : openSettings(SettingsRoute.DeviceSync)}
   >
     <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
       <RefreshCwIcon size={16} />
@@ -79,6 +81,9 @@
   <!-- Transfer editing while leaving replication enabled. -->
   {#if phoneWindow || summary.tone !== 'none' || status.paused || status.activeDevice || status.otherScreens}
     <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-xs" data-testid="home-sync-actions">
+      {#if summary.tone !== 'none'}
+        <button type="button" class="font-semibold text-textcolor2 hover:underline" onclick={showSyncActivity}>{language.deviceSync.activity.button}</button>
+      {/if}
       {#if status.paused}
         <span class="flex items-center gap-1 text-yellow-400"><MoonIcon size={12} />{language.deviceSync.pausedTitle}</span>
       {:else}

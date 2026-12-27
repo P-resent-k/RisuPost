@@ -36,6 +36,7 @@ impl Sync {
     pub(super) fn remote_for(&self, peer: &Value, url: &str) -> Remote {
         Remote {
             local: None,
+            activity: Arc::downgrade(&self.me()),
             peer_id: peer.get("id").as_str().map(str::to_string),
             hold: self.update_hold.subscribe(),
             client: self.client.clone(),
@@ -157,6 +158,7 @@ impl Sync {
             vol.settled.remove(pid);
             vol.files_settled.remove(pid);
             vol.status.remove(pid);
+            vol.activity.forget(pid);
             vol.verified.remove(pid);
         }
         self.resume_offline_search();
@@ -391,84 +393,35 @@ impl Sync {
             return Ok(None);
         }
         // Files first, so data that arrives next never points at a file this device lacks.
-        // Key `files_settled` by the two devices' blob summaries (after the final `|...:`
-        // separator in `sync_version()`) when both sides expose them, so chat-only edits
-        // skip full asset/inlay scans on both devices.
-        let blob_pair = |local_sv: &str, remote_sv: &str| -> String {
-            let lb = local_sv.rsplit_once('|').and_then(|(_, tail)| tail.split_once(':')).map(|(_, b)| b);
-            let rb = remote_sv.rsplit_once('|').and_then(|(_, tail)| tail.split_once(':')).map(|(_, b)| b);
-            match (lb, rb) {
-                (Some(l), Some(r)) if !l.is_empty() && !r.is_empty() => format!("blob:{l}|{r}"),
-                _ => format!("{local_sv}|{remote_sv}"),
-            }
+        let t_files = Instant::now();
+        let sampled = files::Versions { here: dv.clone(), there: crate::jsjson::to_js_string(&answer.version) };
+        let (files, verified) = if settled_now {
+            (blobs::Counts::default(), sampled)
+        } else {
+            self.exchange_files(id, &remote, sampled).await?
         };
-        let remote_v_str = crate::jsjson::to_js_string(&answer.version);
-        let files_key = blob_pair(&dv, &remote_v_str);
-        let local_blobs = LocalBlobs { kv: self.state.kv.clone(), save_dir: self.state.cfg.save_dir() };
-        let sync_files = || async {
-            self.set_progress(id, "files", 0.0, 0.0, None);
-            let me = self.me();
-            let pid = id.to_string();
-            blobs::sync_blobs(&local_blobs, &remote, &move |p: blobs::Progress| me.set_progress(&pid, "files", p.bytes as f64, p.total_bytes as f64, Some((p.files, p.total_files)))).await
-        };
+        let versions = verified.all();
+        log::debug!("[Sync] files {} ms", t_files.elapsed().as_millis());
         // Automatic: data changes only while both devices' screens are all on
         // the home or sync screen; until then only files go across.
         let auto = !first_sync.truthy() && !asking;
         let here = if available { "ready" } else { screen };
         let there = if answer.can_sync { "ready" } else { answer.screen };
         if standby || (auto && blocked) {
-            let files_due = !settled_now && self.vol.lock_or_recover().files_settled.get(id) != Some(&files_key);
-            let mut files = blobs::Counts::default();
             let screens = jsobj! {"here" => here, "there" => there};
-            if files_due {
-                files = sync_files().await?;
-                if !files.incomplete {
-                    let next_fk = if files.pulled > 0 || files.pushed > 0 {
-                        let local_sv = self.blocking(|s| s.sync_version()).await;
-                        let remote_sv = remote.version(PROBE_TIMEOUT).await.ok().map(|v| crate::jsjson::to_js_string(&v.version)).unwrap_or_else(|| remote_v_str.clone());
-                        blob_pair(&local_sv, &remote_sv)
-                    } else {
-                        files_key.clone()
-                    };
-                    self.vol.lock_or_recover().files_settled.insert(id.to_string(), next_fk);
-                }
-                if files.pulled > 0 || files.pushed > 0 {
-                    let entry = jsobj! {
-                        "at" => started, "durationMs" => now_ms() - started, "peerId" => id, "peerName" => reached.get("name").clone(), "direction" => "outgoing",
-                        "url" => reached.get("url").clone(), "ok" => true, "error" => Value::Null, "pulled" => 0.0, "pushed" => 0.0, "removedHere" => 0.0, "removedThere" => 0.0,
-                        "files" => files.to_value(), "conflictCount" => 0.0, "conflicts" => Value::new_arr(), "changed" => true, "standby" => screens.clone(),
-                    };
-                    self.blocking(move |s| s.record_history(entry)).await;
-                }
+            if files.pulled > 0 || files.pushed > 0 {
+                let entry = jsobj! {
+                    "at" => started, "durationMs" => now_ms() - started, "peerId" => id, "peerName" => reached.get("name").clone(), "direction" => "outgoing",
+                    "url" => reached.get("url").clone(), "ok" => true, "error" => Value::Null, "pulled" => 0.0, "pushed" => 0.0, "removedHere" => 0.0, "removedThere" => 0.0,
+                    "files" => files.to_value(), "conflictCount" => 0.0, "conflicts" => Value::new_arr(), "changed" => true, "standby" => screens.clone(),
+                };
+                self.blocking(move |s| s.record_history(entry)).await;
             }
             self.vol.lock_or_recover().status.insert(id.to_string(), merged(before, jsobj! {"state" => "standby", "screens" => screens.clone(), "lastError" => Value::Null}));
             self.standby_wake.notify_one();
             self.tell_standby(&remote, id, Some((here, there))).await;
             return Ok(Some(jsobj! {"standby" => true, "screens" => screens, "files" => files.to_value()}));
         }
-        let t_files = Instant::now();
-        // Skip full asset/inlay listing when neither device's blob summary changed
-        // since the last completed file exchange.
-        let files_due = self.vol.lock_or_recover().files_settled.get(id) != Some(&files_key);
-        let files = if files_due { sync_files().await? } else { blobs::Counts::default() };
-        if files_due && !files.incomplete {
-            let next_fk = if files.pulled > 0 || files.pushed > 0 {
-                let local_sv = self.blocking(|s| s.sync_version()).await;
-                let remote_sv = remote.version(PROBE_TIMEOUT).await.ok().map(|v| crate::jsjson::to_js_string(&v.version)).unwrap_or_else(|| remote_v_str.clone());
-                blob_pair(&local_sv, &remote_sv)
-            } else {
-                files_key.clone()
-            };
-            self.vol.lock_or_recover().files_settled.insert(id.to_string(), next_fk);
-        }
-        let versions = if files.pulled > 0 || files.pushed > 0 {
-            let local_sv = self.blocking(|s| s.sync_version()).await;
-            let remote_sv = remote.version(PROBE_TIMEOUT).await.ok().map(|v| crate::jsjson::to_js_string(&v.version)).unwrap_or_else(|| remote_v_str.clone());
-            format!("{local_sv}|{remote_sv}")
-        } else {
-            versions
-        };
-        log::debug!("[Sync] files {} ms", t_files.elapsed().as_millis());
         let mut device_names = IndexMap::new();
         device_names.insert(self.device_id.clone(), self.device_name.clone());
         device_names.insert(id.to_string(), reached.get("name").as_str().unwrap_or("").to_string());
@@ -476,6 +429,8 @@ impl Sync {
         let me2 = self.me();
         let me3 = self.me();
         let pid = id.to_string();
+        let paired_id = pid.clone();
+        let paired_token = remote.token.clone();
         let opts = SyncOpts {
             first_sync: first_sync.as_str().map(str::to_string),
             copy_label: Box::new(move || me.copy_label()),
@@ -484,7 +439,9 @@ impl Sync {
             on_progress: Box::new(move |phase, done, total| me2.set_progress(&pid, phase, done, total, None)),
             ask: asking,
             decision: decision.as_ref().map(|(d, _)| d.clone()),
-            stopped: Box::new(move || me3.updating() || me3.paused_since().is_some()),
+            stopped: Arc::new(move || {
+                !me3.writes_allowed() || me3.get_peers().get(&paired_id).get("token").as_str() != Some(&paired_token)
+            }),
             auto: if auto { Some(self.change_margin()) } else { None },
             ready: if auto {
                 let me4 = self.me();
@@ -494,9 +451,10 @@ impl Sync {
             },
             clock: Some(answer.clock),
         };
-        let local = ServerLocal(self.me());
+        let local = ServerLocal(self.me(), Some(id.to_owned()));
         let t_once = Instant::now();
         let result = session::sync_once(&local, &remote, &opts).await?;
+        if (opts.stopped)() { return Err(SyncError::coded("Sync stopped before completion", "SYNC_PAUSED")); }
         log::debug!("[Sync] sync_once {} ms", t_once.elapsed().as_millis());
         drop(opts);
         match result {
@@ -560,9 +518,15 @@ impl Sync {
                             }
                         }
                     }
-                    let settled = format!("{here}|{there}");
-                    self.vol.lock_or_recover().settled.insert(id.to_string(), settled);
-                    self.confirm_pass(id, &remote, &answer).await;
+                    if verified.covers(here, &there) {
+                        self.vol.lock_or_recover().settled.insert(id.to_string(), format!("{here}|{there}"));
+                        self.confirm_pass(id, &remote, &answer).await;
+                    } else {
+                        // The entity snapshots include files that arrived
+                        // after our listings. Wake a pass before handoff.
+                        self.vol.lock_or_recover().settled.remove(id);
+                        self.pass_wake.notify_one();
+                    }
                 } else {
                     self.vol.lock_or_recover().settled.remove(id);
                 }

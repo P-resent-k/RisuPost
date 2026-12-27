@@ -1,6 +1,7 @@
 // A device is safe to merge when all visible screens have finished saving
 // on home/sync, or every one explicitly confirmed a background checkpoint.
 import { dataEpoch } from './dataEpoch'
+import { restoreSyncTarget, syncReloadTarget } from './transferActivity.svelte'
 import { toolsBusy } from '../postTools/activity'
 import { postPanel } from '../postTools/panel'
 import { screenRest, SCREEN_REST_EVENT, editingTurns, pendingAttachments } from './screenRest.svelte'
@@ -128,7 +129,7 @@ async function report(screen: ScreenKind | 'hidden', flushed: boolean, resume = 
             const known = deviceSyncState.status?.dataEpoch
             const knownRows = deviceSyncState.status?.devicesEpoch
             if (typeof known !== 'number' || data.dataEpoch > known
-                || (typeof knownRows === 'number' && typeof data.devicesEpoch === 'number' && data.devicesEpoch !== knownRows)) void refreshDeviceSync()
+                || (typeof knownRows === 'number' && typeof data.devicesEpoch === 'number' && data.devicesEpoch !== knownRows)) void refreshDeviceSync({ afterChange: true })
         }
     } catch { /* the next report tries again */ }
 }
@@ -267,8 +268,9 @@ export function startScreenPresence() {
     started = true
     // A reload made to show data that arrived on the sync page reopens it.
     try {
-        if (sessionStorage.getItem(RELOAD_MARK) === 'sync') openSettings(SettingsRoute.DeviceSync)
+        const target = sessionStorage.getItem(RELOAD_MARK)
         sessionStorage.removeItem(RELOAD_MARK)
+        if (restoreSyncTarget(target) === 'sync') openSettings(SettingsRoute.DeviceSync)
     } catch { /* nothing to reopen */ }
     unsubscribers.push($effect.root(() => {
         $effect(() => {
@@ -319,5 +321,5 @@ export function restingScreen(): 'home' | 'sync' | null {
 
 /** Before reloading to show arrived data: come back to the same screen. */
 export function markSilentReload(screen: 'home' | 'sync') {
-    try { sessionStorage.setItem(RELOAD_MARK, screen) } catch { /* the page opens on home */ }
+    try { sessionStorage.setItem(RELOAD_MARK, syncReloadTarget(screen)) } catch { /* the page opens on home */ }
 }

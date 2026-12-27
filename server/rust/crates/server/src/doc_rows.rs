@@ -43,6 +43,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod chat_patch;
+pub use chat_patch::ChatPatch;
+pub(crate) use chat_patch::{RoomDelta, RoomEdit};
+
 /// `doc/meta.format` written by this build.
 pub const FORMAT: u32 = 2;
 /// The pre-migration document, kept (renamed) when a migration commits.
@@ -306,21 +310,25 @@ pub(crate) fn chat_size(c: &Connection, cha: &str, chat: &str) -> KvResult<Optio
 
 /// Where a compose reads rows from: the live map or a snapshot's.
 pub(crate) struct RowSource {
-    map: HashMap<String, String>,
+    map: HashMap<String, (String, usize)>,
     /// Sum of the row sizes (about the legacy encoding's size).
     size: u64,
 }
 
 impl RowSource {
     pub(crate) fn live(c: &Connection) -> KvResult<RowSource> {
-        let map = c.prepare_cached("SELECT id, hash FROM doc_rows")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<KvResult<_>>()?;
-        let size: i64 = c.prepare_cached("SELECT COALESCE(SUM(size), 0) FROM doc_rows")?.query_row([], |r| r.get(0))?;
-        Ok(RowSource { map, size: size.max(0) as u64 })
+        let mut size = 0u64;
+        let map = c.prepare_cached("SELECT id, hash, size FROM doc_rows")?.query_map([], |r| {
+            let bytes: usize = r.get(2)?;
+            size = size.saturating_add(bytes as u64);
+            Ok((r.get(0)?, (r.get(1)?, bytes)))
+        })?.collect::<KvResult<_>>()?;
+        Ok(RowSource { map, size })
     }
     fn snapshot(c: &Connection, snap: &str) -> KvResult<RowSource> {
         let map = c
             .prepare_cached("SELECT id, hash FROM doc_snapshot_rows WHERE snap = ?")?
-            .query_map([snap], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([snap], |r| Ok((r.get(0)?, (r.get(1)?, 0))))?
             .collect::<KvResult<_>>()?;
         let size: i64 = c
             .prepare_cached("SELECT COALESCE(SUM(b.size), 0) FROM doc_snapshot_rows s JOIN doc_blobs b ON b.hash = s.hash WHERE s.snap = ?")?
@@ -328,12 +336,24 @@ impl RowSource {
         Ok(RowSource { map, size: size.max(0) as u64 })
     }
     pub(crate) fn hash(&self, id: &str) -> Option<&str> {
-        self.map.get(id).map(String::as_str)
+        self.map.get(id).map(|(hash, _)| hash.as_str())
+    }
+    /// A transfer hint for live rows only. Snapshots do not need sizes.
+    pub(crate) fn live_size(&self, id: &str) -> Option<usize> {
+        self.map.get(id).map(|(_, size)| *size).filter(|n| *n > 0)
+    }
+    /// Copies a row out of SQLite and verifies the complete stored bytes
+    /// (including every chunk). Decoding can then run without the DB lock.
+    pub(crate) fn verified_bytes(&self, c: &Connection, id: &str) -> KvResult<Bytes> {
+        let Some(h) = self.hash(id) else { return Err(kerr(format!("document row {id} is missing"))) };
+        let b = read_blob(c, h)?.ok_or_else(|| kerr(format!("document row {id}: content {h} is missing")))?;
+        Ok(Bytes::from(b))
+    }
+    pub(crate) fn decode(id: &str, bytes: &Bytes, normalize: bool) -> KvResult<Value> {
+        risusave::unpack_with(bytes, normalize, !normalize).map_err(|e| kerr(format!("document row {id} does not decode: {}", e.0)))
     }
     pub(crate) fn read(&self, c: &Connection, id: &str, normalize: bool) -> KvResult<Value> {
-        let Some(h) = self.map.get(id) else { return Err(kerr(format!("document row {id} is missing"))) };
-        let b = read_blob(c, h)?.ok_or_else(|| kerr(format!("document row {id}: content {h} is missing")))?;
-        risusave::unpack_with(&Bytes::from(b), normalize, !normalize).map_err(|e| kerr(format!("document row {id} does not decode: {}", e.0)))
+        Self::decode(id, &self.verified_bytes(c, id)?, normalize)
     }
 }
 
@@ -349,6 +369,17 @@ pub enum Shape {
 /// Rebuilds the document from `src`. `normalize`: decode like
 /// `risusave::decode(.., normalize: true)` (minus `ensureBotPresetIds`).
 pub(crate) fn compose(c: &Connection, src: &RowSource, normalize: bool, shape: Shape) -> KvResult<Value> {
+    compose_with_previous(c, src, normalize, shape, None)
+}
+
+/// Reuse decoded character outlines only from a previously normalized view
+/// of the same content-addressed rows. Root order and row slots always
+/// come from the live document, including after reorder, import or deletion.
+pub(crate) fn refreshed_view(c: &Connection, src: &RowSource, previous: Option<(&RowSource, &Value)>) -> KvResult<Value> {
+    compose_with_previous(c, src, true, Shape::View, previous)
+}
+
+fn compose_with_previous(c: &Connection, src: &RowSource, normalize: bool, shape: Shape, previous: Option<(&RowSource, &Value)>) -> KvResult<Value> {
     let root = src.read(c, ROOT_ROW, normalize)?;
     if root.at(0).as_f64() != Some(LAYOUT) {
         return Err(kerr("document root row has an unknown layout"));
@@ -364,9 +395,33 @@ pub(crate) fn compose(c: &Connection, src: &RowSource, normalize: bool, shape: S
     for k in keys.iter() {
         let Some(k) = k.as_jsstr() else { return Err(kerr("document root row: a key is not a string")) };
         let v = if extracted.contains(k.as_str()) {
-            src.read(c, &row_key(&RowId::RootKey(k.to_string())), normalize)?
+            let key = row_key(&RowId::RootKey(k.to_string()));
+            match previous {
+                Some((old, view)) if view.has(k.as_str()) && src.hash(&key).is_some() && src.hash(&key) == old.hash(&key) => view.get(k.as_str()).clone(),
+                _ => src.read(c, &key, normalize)?,
+            }
         } else if k.as_str() == "characters" && chars.is_arr() {
-            compose_chars(c, src, chars.as_arr().unwrap(), normalize, shape)?
+            let slots = chars.as_arr().unwrap();
+            if let Some((old, view)) = previous {
+                let by_id: HashMap<&str, &Value> = view.get("characters").as_arr().into_iter().flatten()
+                    .filter_map(|ch| Some((ch.get("chaId").as_str()?, ch))).collect();
+                let mut values = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    if let Some(id) = slot.as_str() {
+                        let key = row_key(&RowId::Character(id.to_owned()));
+                        if src.hash(&key).is_some() && src.hash(&key) == old.hash(&key) {
+                            if let Some(&ch) = by_id.get(id) {
+                                values.push(ch.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    values.push(compose_chars(c, src, std::slice::from_ref(slot), normalize, shape)?.at(0).clone());
+                }
+                Value::from(values)
+            } else {
+                compose_chars(c, src, slots, normalize, shape)?
+            }
         } else {
             match rest.as_obj().and_then(|o| o.get(k)) {
                 Some(v) => v.clone(),
@@ -890,6 +945,11 @@ impl DocStore for RowsDoc {
             }
         }
     }
+    fn write_chat_patch_in(&self, c: &Connection, patch: &ChatPatch) -> KvResult<()> {
+        patch.write_in(c, self.kv.threshold())?;
+        self.bump();
+        Ok(())
+    }
     fn write_value_in(&self, c: &Connection, full: &Value) -> KvResult<()> {
         self.bump();
         ensure_tables(c)?;
@@ -926,8 +986,16 @@ impl DocStore for RowsDoc {
         }
         c.prepare_cached("DELETE FROM manifest_chunks WHERE manifest_key = ?")?.execute([key])?;
         c.prepare_cached("INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)")?.execute(params![key, SNAP_MARKER, now_ms()])?;
-        c.prepare_cached("DELETE FROM doc_snapshot_rows WHERE snap = ?")?.execute([key])?;
-        c.prepare_cached("INSERT INTO doc_snapshot_rows (snap, id, hash) SELECT ?, id, hash FROM doc_rows")?.execute([key])?;
+        // Replacing a recurring snapshot (notably sync undo) must preserve
+        // every prior local edit. Diff the two primary-key sets in SQLite
+        // so that editing one room doesn't rewrite every snapshot row and
+        // its hash index into the WAL. Both statements share the caller's tx.
+        c.prepare_cached("DELETE FROM doc_snapshot_rows WHERE snap = ? AND NOT EXISTS
+            (SELECT 1 FROM doc_rows d WHERE d.id = doc_snapshot_rows.id)")?.execute([key])?;
+        c.prepare_cached("INSERT INTO doc_snapshot_rows (snap, id, hash)
+            SELECT ?, id, hash FROM doc_rows WHERE true
+            ON CONFLICT(snap, id) DO UPDATE SET hash = excluded.hash
+            WHERE doc_snapshot_rows.hash <> excluded.hash")?.execute([key])?;
         Ok(())
     }
     fn restore_from_in(&self, c: &Connection, key: &str) -> KvResult<()> {

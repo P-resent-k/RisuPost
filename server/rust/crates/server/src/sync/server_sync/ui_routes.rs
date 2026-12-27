@@ -156,6 +156,8 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         "otherScreens" => other_screens as f64,
         "questions" => Value::from(questions),
         "progress" => vol.progress.clone().unwrap_or(Value::Null),
+        "transferActive" => vol.activity.active(),
+        "transferRevision" => vol.activity.version as f64,
         "dataEpoch" => epoch,
         "devices" => devices,
         "devicesEpoch" => devices_epoch,
@@ -327,9 +329,11 @@ pub(super) async fn peers_delete(Extension(r): Extension<SyncRef>, Path(id): Pat
             peers.as_obj().map(|o| o.len()).unwrap_or(0)
         })
         .await;
+    s.cache.lock_or_reset().exchange.forget(&id);
     let mut vol = s.vol.lock_or_recover();
     if let Some((_, _, task)) = vol.watching.remove(&id) { task.abort(); }
     vol.verified.remove(&id);
+    vol.activity.forget(&id);
     vol.files_settled.remove(&id);
     vol.status.remove(&id);
     vol.settled.remove(&id);
@@ -430,16 +434,26 @@ pub(super) async fn run_route(Extension(r): Extension<SyncRef>, req: Request) ->
     let previous = match running { Some(r) => r.await, None => Value::Null };
     let reports = s.sync_all().await;
     let mut out = Obj::new();
+    let mut failures = Obj::new();
     if let Some(o) = reports.as_obj() {
         let vol = s.vol.lock_or_recover();
         for (k, v) in o.iter() {
+            // A failed retry must never be replaced by a successful report
+            // from the background pass the user happened to interrupt.
+            if let Some(status) = vol.status.get(k.as_str()).filter(|_| !v.truthy()) {
+                if let Some(state @ ("offline" | "error")) = status.get("state").as_str() {
+                    failures.insert(k.clone(), jsobj! {"state" => state, "error" => status.get("lastError").clone()});
+                    out.insert(k.clone(), Value::Null);
+                    continue;
+                }
+            }
             let prior = previous.get(k);
             let stale_question = prior.get("question").truthy() && !vol.questions.contains_key(k.as_str());
             let keep = prior.truthy() && !prior.get("standby").truthy() && !stale_question;
             out.insert(k.clone(), if v.truthy() { summarize(v) } else if keep { summarize(prior) } else { Value::Null });
         }
     }
-    json_resp(200, jsobj! {"ok" => true, "reports" => Value::from(out)})
+    json_resp(200, jsobj! {"ok" => failures.is_empty(), "reports" => Value::from(out), "failures" => Value::from(failures)})
 }
 
 pub(super) async fn answer(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
@@ -733,6 +747,7 @@ pub(super) async fn lan_post(Extension(r): Extension<SyncRef>, req: Request) -> 
         Value::Num(n) if n.fract() == 0.0 && n.is_finite() => *n,
         _ => lan::DEFAULT_SYNC_PORT as f64,
     };
+    let change = s.lan.reconfigure.lock().await;
     // Pairing proves knowledge of the password; without one, any device could pair.
     if enabled && !s.state.auth.has_password() {
         return json_resp(409, jsobj! {"error" => "Set a password before accepting devices on the local network.", "code" => "PASSWORD_REQUIRED"});
@@ -745,12 +760,13 @@ pub(super) async fn lan_post(Extension(r): Extension<SyncRef>, req: Request) -> 
         }
     } else {
         s.lan.disable();
-        Ok(s.lan.state())
+        Ok(s.blocking(|s| s.lan.state()).await)
     };
     match result {
         Ok(st) => {
             let saved = jsobj! {"enabled" => enabled, "port" => st.port.map(|p| p as f64).unwrap_or(port)};
             s.blocking(move |s| s.set_meta("lan", &saved)).await;
+            drop(change);
             let body = st.to_json_async().await;
             express::json(200, &body)
         }

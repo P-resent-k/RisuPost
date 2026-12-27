@@ -3,12 +3,17 @@
 //! be an in-memory store in tests and an HTTP client in the server.
 
 use super::decide;
+use super::entities::{entity_hash, Entities};
 use super::index::Index;
 use super::reconcile::{find_shape_mismatches, merge_orders, reconcile, Base, Conflict, Opts, Pick, Side};
 use super::store::{ApplyResult, Change, IndexResult, Upsert};
 use crate::value::{Obj, Value};
 use indexmap::{IndexMap, IndexSet};
 use std::future::Future;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+mod plan;
 
 pub const MAX_ATTEMPTS: u32 = 4;
 pub const FIRST_SYNC_MODES: [&str; 4] = ["adopt-remote", "adopt-local", "merge-local", "merge-remote"];
@@ -57,12 +62,12 @@ pub trait SyncSide: Sync {
     }
     fn entities(&self, ids: Vec<String>) -> impl Future<Output = Result<IndexMap<String, Value>, SyncError>> + Send;
     fn apply(&self, change: Change) -> impl Future<Output = Result<ApplyResult, SyncError>> + Send;
-    fn set_base(&self, peer: &str, base: Base) -> impl Future<Output = Result<(), SyncError>> + Send;
+    fn set_base(&self, peer: &str, base: Arc<Base>) -> impl Future<Output = Result<(), SyncError>> + Send;
 }
 
 /// The local side also keeps the bases.
 pub trait LocalSide: SyncSide {
-    fn get_base(&self, peer: &str) -> impl Future<Output = Option<Base>> + Send;
+    fn get_base(&self, peer: &str) -> impl Future<Output = Result<Option<Arc<Base>>, SyncError>> + Send;
 }
 
 pub struct SyncOpts<'a> {
@@ -73,7 +78,7 @@ pub struct SyncOpts<'a> {
     pub on_progress: Box<dyn Fn(&str, f64, f64) + Send + Sync + 'a>,
     pub ask: bool,
     pub decision: Option<Value>,
-    pub stopped: Box<dyn Fn() -> bool + Send + Sync + 'a>,
+    pub stopped: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Automatic sync (0.6.0): Some(margin) — where both changed, the side
     /// that changed it later wins (decide::change_order).
     pub auto: Option<f64>,
@@ -95,7 +100,7 @@ impl<'a> Default for SyncOpts<'a> {
             on_progress: Box::new(|_, _, _| {}),
             ask: false,
             decision: None,
-            stopped: Box::new(|| false),
+            stopped: Arc::new(|| false),
             auto: None,
             ready: None,
             clock: None,
@@ -163,13 +168,30 @@ fn expectation(index: &Index, upserts: &IndexMap<String, Upsert>, removes: &[Str
     expect
 }
 
+/// Compare and fetch are separate HTTP requests. A source edit, deletion,
+/// or a missing chunk invalidates the entire plan, including a question the
+/// user has not yet seen. Never apply an unreviewed newer value under an
+/// earlier choice. Check reconstructed block transfers here too.
+async fn read_planned(side: &impl SyncSide, index: &IndexResult, mut ids: Vec<String>) -> Result<Option<Entities>, SyncError> {
+    ids.retain(|id| index.entries.get(id).is_some_and(|e| e.h.is_some()));
+    if ids.is_empty() { return Ok(Some(Entities::new())); }
+    let values = side.entities(ids.clone()).await?;
+    if values.len() != ids.len() { return Ok(None); }
+    let entries = index.entries.clone();
+    tokio::task::spawn_blocking(move || {
+        for id in ids {
+            let v = values.get(&id)?;
+            if entries.get(&id)?.h.as_deref()? != entity_hash(&id, v) { return None; }
+        }
+        Some(values)
+    }).await.map_err(|e| SyncError::new(e.to_string()))
+}
+
 async fn ask<L: LocalSide, R: SyncSide>(diff: &decide::Diff, li: &IndexResult, ri: &IndexResult, local: &L, remote: &R, stale: bool) -> Result<Option<Outcome>, SyncError> {
     let (lw, rw) = decide::question_wants(diff);
-    let (lv, rv) = tokio::join!(
-        async { if lw.is_empty() { Ok(IndexMap::new()) } else { local.entities(lw).await } },
-        async { if rw.is_empty() { Ok(IndexMap::new()) } else { remote.entities(rw).await } }
-    );
-    let question = decide::build_question(diff, &li.entries, &ri.entries, &lv?, &rv?);
+    let (lv, rv) = tokio::join!(read_planned(local, li, lw), read_planned(remote, ri, rw));
+    let (Some(lv), Some(rv)) = (lv?, rv?) else { return Ok(None) };
+    let question = decide::build_question(diff, &li.entries, &ri.entries, &lv, &rv);
     Ok(Some(Outcome::Question { peer: ri.device_id.clone(), question, stale, attempts: 0 }))
 }
 
@@ -178,119 +200,28 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     progress("compare", 0.0, 1.0);
     let (li, ri) = tokio::join!(local.index(), remote.index());
     let (li, ri) = (li?, ri?);
-    let mut base = local.get_base(&ri.device_id).await;
-    let base_existed = base.is_some();
-    let original_base = base.clone();
-    let mut prefer: Option<Side> = None;
-    let mut picks: IndexMap<String, Pick> = IndexMap::new();
-    let mut decided_prefer: Option<Side> = None;
-    if let Some(b) = base.as_ref().filter(|_| opts.ask || opts.decision.is_some()) {
-        let skipped = find_shape_mismatches(&li.entries, &ri.entries);
-        let diff = decide::classify(&li.entries, &ri.entries, b, &skipped);
-        if !diff.items.is_empty() {
-            let Some(decision) = opts.decision.as_ref() else { return ask(&diff, &li, &ri, local, remote, false).await };
-            if decision.get("signature").as_str() != Some(diff.signature.as_str()) {
-                return ask(&diff, &li, &ri, local, remote, true).await;
-            }
-            match decision.get("choice").as_str() {
-                Some(c @ ("merge-local" | "merge-remote")) => {
-                    decided_prefer = Some(if c == "merge-local" { Side::Local } else { Side::Remote });
-                    if let Some(p) = decision.get("picks").as_obj() {
-                        for (id, pick) in p.iter() {
-                            if let Some(pk) = pick.as_str().and_then(Pick::parse) {
-                                picks.insert(id.to_string(), pk);
-                            }
-                        }
-                    }
-                }
-                Some("take-remote") => base = Some(decide::adopt_base(&li.entries, b)),
-                Some("take-local") => base = Some(decide::adopt_base(&ri.entries, b)),
-                _ => return ask(&diff, &li, &ri, local, remote, false).await,
-            }
-        } else if !diff.quiet.is_empty() && opts.decision.is_none() {
-            return Ok(Some(Outcome::Quiet { peer: ri.device_id.clone(), attempts: 0 }));
-        }
-    }
-    let base = match base {
-        Some(b) => b,
-        None => {
-            let mode = opts.first_sync.as_deref().filter(|m| FIRST_SYNC_MODES.contains(m));
-            match mode {
-                None => return Err(SyncError::coded("These devices have never synced; choose how to combine their data.", "FIRST_SYNC_CHOICE_REQUIRED")),
-                Some("adopt-remote") => live_hashes(&li.entries),
-                Some("adopt-local") => live_hashes(&ri.entries),
-                Some(m) => {
-                    prefer = Some(if m == "merge-local" { Side::Local } else { Side::Remote });
-                    Base::new()
-                }
-            }
-        }
+    // Re-pairing after explicitly forgetting a device can leave the old
+    // base on disk. A pending first-sync choice always starts a new pairing.
+    let original_base = if opts.first_sync.is_some() { None } else { local.get_base(&ri.device_id).await? };
+    let policy = plan::Policy::from(opts);
+    let action = {
+        let (left, right, previous) = (li.clone(), ri.clone(), original_base.clone());
+        tokio::task::spawn_blocking(move || plan::compare(&left, &right, previous.as_deref(), &policy))
+            .await.map_err(|e| SyncError::new(e.to_string()))??
     };
-
-    // First sync merge: the preferred side's entries all read as newer.
-    let stamped = |index: &Index, side: Side| -> Index {
-        match prefer {
-            Some(p) => index
-                .iter()
-                .map(|(id, e)| {
-                    let mut e = e.clone();
-                    e.t = Some(if side == p { 1.0 } else { 0.0 });
-                    (id.clone(), e)
-                })
-                .collect(),
-            None => index.clone(),
-        }
+    let plan::Transfer { plan, need_local, need_remote, clock } = match action {
+        plan::Action::Ask { diff, stale } => return ask(&diff, &li, &ri, local, remote, stale).await,
+        plan::Action::Quiet => return Ok(Some(Outcome::Quiet { peer: ri.device_id.clone(), attempts: 0 })),
+        plan::Action::Transfer(transfer) => *transfer,
     };
-    let clock: Option<decide::Clock> = match opts.clock {
-        None => Some(decide::Clock { offset: 0.0, uncertainty: 0.0 }),
-        Some(c) => c,
-    };
-    let order: Option<super::reconcile::OrderFn> = match opts.auto {
-        Some(margin) if prefer.is_none() => {
-            let lm: IndexMap<String, f64> = li.entries.iter().filter_map(|(id, e)| e.m.map(|m| (id.clone(), m))).collect();
-            let rm: IndexMap<String, f64> = ri.entries.iter().filter_map(|(id, e)| e.m.map(|m| (id.clone(), m))).collect();
-            Some(std::sync::Arc::new(move |id: &str| decide::change_order(lm.get(id).copied(), rm.get(id).copied(), clock, margin)))
-        }
-        _ => None,
-    };
-    let ropts = Opts { local_id: li.device_id.clone(), remote_id: ri.device_id.clone(), prefer: decided_prefer, picks, order };
-    let plan = if prefer.is_some() {
-        reconcile(&stamped(&li.entries, Side::Local), &stamped(&ri.entries, Side::Remote), &base, &ropts)
-    } else {
-        reconcile(&li.entries, &ri.entries, &base, &ropts)
-    };
-
-    let mut need_local: IndexSet<String> = plan.to_remote.upsert.clone();
-    let mut need_remote: IndexSet<String> = plan.to_local.upsert.clone();
-    for (id, _) in &plan.merges {
-        need_local.insert(id.clone());
-        need_remote.insert(id.clone());
-    }
-    for (id, loser) in &plan.copies {
-        match loser {
-            Side::Local => need_local.insert(id.clone()),
-            Side::Remote => need_remote.insert(id.clone()),
-        };
-    }
     progress("compare", 1.0, 1.0);
     let wanted = (need_local.len() + need_remote.len()) as f64;
     progress("transfer", 0.0, wanted);
-    let lf = async {
-        if need_local.is_empty() {
-            Ok(IndexMap::new())
-        } else {
-            local.entities(need_local.iter().cloned().collect()).await
-        }
-    };
-    let rf = async {
-        if need_remote.is_empty() {
-            Ok(IndexMap::new())
-        } else {
-            remote.entities(need_remote.iter().cloned().collect()).await
-        }
-    };
-    let (local_values, remote_values) = tokio::join!(lf, rf);
-    let (local_values, remote_values) = (local_values?, remote_values?);
+    let (local_values, remote_values) = tokio::join!(
+        read_planned(local, &li, need_local),
+        read_planned(remote, &ri, need_remote)
+    );
+    let (Some(local_values), Some(remote_values)) = (local_values?, remote_values?) else { return Ok(None) };
     progress("transfer", wanted, wanted);
 
     let time_of = |index: &IndexResult, id: &str| index.entries.get(id).and_then(|e| e.t);
@@ -455,7 +386,8 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     progress("apply", 1.0, 2.0);
     stop_if_resting()?;
     if local_wrote {
-        let guard: Option<super::store::Guard> = opts.ready.clone().map(|r| Box::new(move || r()) as super::store::Guard);
+        let (ready, stopped) = (opts.ready.clone(), opts.stopped.clone());
+        let guard: Option<super::store::Guard> = Some(Box::new(move || !stopped() && ready.as_ref().is_none_or(|r| r())));
         let local_change = Change {
             expect: expectation(&li.entries, &to_local, &remove_local),
             upserts: to_local,
@@ -485,43 +417,21 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     };
     let after = updated_local.as_ref().unwrap_or(&li);
     let remote_after = updated_remote.as_ref().unwrap_or(&ri);
-    // An unrelated edit can land between the initial index and apply. Forgetting
-    // a divergent key's base would turn a deletion into an insertion next pass.
-    // Only a hash observed on both sides (or their previous base) is evidence
-    // of agreement. Never use the synthetic base from a first-sync choice.
-    let carry_divergence = |id: &str, agreed: &mut Base| {
-        let l = li.entries.get(id).and_then(|e| e.h.as_ref());
-        let r = ri.entries.get(id).and_then(|e| e.h.as_ref());
-        let common = if l == r { l } else { original_base.as_ref().and_then(|base| base.get(id)) };
-        if let Some(h) = common {
-            agreed.insert(id.to_string(), h.clone());
-        }
+    let (agreed, diverged, base_unchanged) = {
+        let (left, right, updated, remote_updated) = (li.clone(), ri.clone(), after.clone(), remote_after.clone());
+        tokio::task::spawn_blocking(move || {
+            let (agreed, diverged) = plan::agreement(&left, &right, &updated, &remote_updated, original_base.as_deref());
+            let unchanged = !local_wrote && !remote_wrote && original_base.as_deref() == Some(&agreed);
+            (Arc::new(agreed), diverged, unchanged)
+        }).await.map_err(|e| SyncError::new(e.to_string()))?
     };
-    let mut agreed = Base::new();
-    let mut diverged = 0;
-    for (id, e) in after.entries.iter() {
-        let Some(h) = &e.h else { continue };
-        if remote_after.entries.get(id.as_str()).and_then(|r| r.h.as_ref()) == Some(h) {
-            agreed.insert(id.clone(), h.clone());
-        } else {
-            carry_divergence(id, &mut agreed);
-            diverged += 1;
-        }
-    }
-    for (id, e) in remote_after.entries.iter() {
-        if e.h.is_some() && after.entries.get(id.as_str()).and_then(|x| x.h.as_ref()).is_none() {
-            carry_divergence(id, &mut agreed);
-            diverged += 1;
-        }
-    }
-    let base_unchanged = base_existed && !local_wrote && !remote_wrote && original_base.as_ref() == Some(&agreed);
     if !base_unchanged {
-        let (lb, rb) = tokio::join!(
-            local.set_base(&remote_after.device_id, agreed.clone()),
-            remote.set_base(&after.device_id, agreed),
-        );
-        lb?;
-        rb?;
+        // A lost remote acknowledgement must leave the initiating device's
+        // old base intact, so the next pass retries even after both writes.
+        stop_if_resting()?;
+        remote.set_base(&after.device_id, agreed.clone()).await?;
+        stop_if_resting()?;
+        local.set_base(&remote_after.device_id, agreed).await?;
     }
 
     // Names for the history: what was settled which way, in words.

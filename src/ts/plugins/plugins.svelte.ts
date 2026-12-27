@@ -10,7 +10,8 @@ import { runBatchImport } from "../batchImport";
 import type { OpenAIChat } from "../process/index.svelte";
 import { fetchNative, globalFetch, readImage, requestImmediateSave, saveAsset, toGetter } from "../globalApi.svelte";
 import { downloadFile } from "../storage/fileIO";
-import { DBState, hotReloading, pluginAlertModalStore } from "../stores.svelte";
+import { DBState, hotReloading, pluginAlertModalStore, SafeModeStore } from "../stores.svelte";
+import { commitPluginUpdate, compareVersions, keepPluginSettings, runPluginUpdates, type PluginUpgrade, type UpdateProgress, type UpdateReport } from './pluginUpdates'
 import type { ScriptMode } from "../process/scripts";
 import { checkCodeSafety } from "./pluginSafety";
 import { SafeDocument, SafeIdbFactory, SafeLocalStorage } from "./pluginSafeClass";
@@ -69,98 +70,88 @@ Risuai.log("Hello from New Plugin!");
     )
 }
 
-const compareVersions = (v1: string, v2: string): 0|1|-1 => {
-    const v1parts = v1.split('.').map(Number);
-    const v2parts = v2.split('.').map(Number);
-    const len = Math.max(v1parts.length, v2parts.length);
-    for (let i = 0; i < len; i++) {
-        const part1 = v1parts[i] || 0;
-        const part2 = v2parts[i] || 0;
-        if (part1 > part2) return 1;
-        if (part1 < part2) return -1;
-    }
-    return 0;
-}
+export { checkPluginUpdate } from './pluginUpdates'
 
-const updateCache = new Map<string, { version: string, updateURL: string } | undefined>();
+export const pluginUpdateState = $state<{ progress: UpdateProgress | null, report: UpdateReport | null }>({
+    progress: null, report: null,
+})
 
-export const checkPluginUpdate = async (plugin: RisuPlugin) => {
+export async function updatePlugins(
+    installed: readonly RisuPlugin[], confirm: (updates: PluginUpgrade[]) => Promise<boolean>,
+): Promise<UpdateReport | undefined> {
+    if (pluginUpdateState.progress) return
+    pluginUpdateState.report = null
+    const reload = new Set<string>()
+    let fullReload = false
     try {
-        if(!plugin.updateURL){
-            return
-        }
-
-        if(updateCache.has(plugin.name)){
-            const cached = updateCache.get(plugin.name)
-            if(compareVersions(cached.version, plugin.versionOfPlugin || '0.0.0') === 1){
-                return cached
-            }
-        }
-
-        const response = (await fetch(plugin.updateURL, {
-            method: 'GET',
-            headers: {
-                'Range': 'bytes=0-512'
-            }
-        }))
-
-        if(response.status >= 200 && response.status < 300){
-            const text = await response.text()
-            const versioRegex = /\/\/@version\s+([^\s]+)/;
-            const match = text.match(versioRegex);
-            if(match && match[1]){
-                const latestVersion = match[1].trim()
-                if(compareVersions(latestVersion, plugin.versionOfPlugin || '0.0.0') === 1){
-                    updateCache.set(plugin.name, {
-                        version: latestVersion,
-                        updateURL: plugin.updateURL
-                    })
-                    return {
-                        version: latestVersion,
-                        updateURL: plugin.updateURL
-                    }
+        const report = await runPluginUpdates(installed, {
+            confirm,
+            progress: p => { pluginUpdateState.progress = p },
+            async prepare({ target }, code) {
+                let candidate: RisuPlugin | undefined
+                let error = ''
+                const result = await importPlugin(code, {
+                    isUpdate: true, originalPluginName: target.name,
+                    isTypescript: /\.ts$/i.test(new URL(target.updateURL).pathname),
+                    prepareUpdate: p => { candidate = p },
+                    onError: reason => { error = reason },
+                })
+                if (error) throw Error(error)
+                if (result === 'skipped') return
+                if (!candidate || result !== true) throw Error('Plugin validation failed')
+                return candidate
+            },
+            commit(target, candidate) {
+                const plugins = getDatabase().plugins ?? []
+                const previous = plugins.find(p => p.name === target.name)
+                if (!commitPluginUpdate(plugins, target, candidate)) return false
+                if (candidate.enabled) {
+                    reload.add(candidate.name)
+                    if (previous?.version !== '3.0' || candidate.version !== '3.0') fullReload = true
                 }
-            }
-        }
-    } catch (error) {
-        console.warn('Failed to check plugin update:', error)
+                return true
+            },
+            async activate(result) {
+                setDatabaseLite(getDatabase())
+                void requestImmediateSave()
+                if (!reload.size || get(SafeModeStore)) return
+                const defer = () => {
+                    result.deferred = true
+                    void loadPlugins().catch(error => console.error('Deferred plugin reload failed', error))
+                }
+                if (liveGenerationRunning()) return defer()
+                if (fullReload) {
+                    try { await loadPlugins() }
+                    catch { result.reloadFailed.push(...reload) }
+                    return
+                }
+                for (const name of reload) {
+                    if (liveGenerationRunning()) return defer()
+                    const current = getDatabase().plugins?.find(p => p.name === name)
+                    if (!current?.enabled || current.version !== '3.0') continue
+                    try { await reloadV3Plugin(current) }
+                    catch { result.reloadFailed.push(name) }
+                }
+            },
+        })
+        if (!report.cancelled) pluginUpdateState.report = report
+        return report
+    } finally {
+        pluginUpdateState.progress = null
     }
 }
 
 export async function updatePlugin(plugin: RisuPlugin) {
-    try {
-        if(!plugin.updateURL){
-            return false
-        }
-        const response = await fetch(plugin.updateURL)
-        if(response.status >= 200 && response.status < 300){
-            const jsFile = await response.text()
-            await importPlugin(jsFile, {
-                isUpdate: true,
-                originalPluginName: plugin.name
-            })
-            return true
-        }
-        alertError(`Plugin update failed (${plugin.name}): HTTP ${response.status} ${response.statusText || ''}`.trim())
-    } catch (error) {
-        console.error('Failed to update plugin:', error)
-        const detail = error instanceof Error ? error.message : String(error)
-        alertError(`Plugin update failed (${plugin.name}): ${detail}`)
-    }
-    return false
-}
-
-// Argument declarations are 'int' | 'string' | string[] (option lists written
-// by plugin managers); two option lists are the same type when they list the
-// same options in the same order.
-function sameArgType(a: unknown, b: unknown): boolean {
-    if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => v === b[i])
-    return a === b
+    const report = await updatePlugins([plugin], async () => true)
+    if (report?.failed.length) alertError(`Plugin update failed (${plugin.name})\n${report.failed[0].reason}`)
+    return report?.updated.includes(plugin.name) ?? false
 }
 
 export async function importPlugin(code:string|null = null, argu:{
     isUpdate?: boolean
     originalPluginName?: string
+    prepareUpdate?: (plugin: RisuPlugin) => void
+    onError?: (reason: string) => void
     isHotReload?: boolean
     isTypescript?: boolean
 } = {}) {
@@ -193,6 +184,7 @@ export async function importPlugin(code:string|null = null, argu:{
         }
 
         const showError = (msg: string) => {
+            if (argu.onError) return argu.onError(msg)
             if(argu.isHotReload){
                 console.error(`Hot-reload plugin "${name}" error: ${msg}`)
             }
@@ -309,7 +301,7 @@ export async function importPlugin(code:string|null = null, argu:{
             }
 
             if(line.startsWith('//@update-url')){
-                updateURL = line.split(' ')[1]
+                updateURL = line.trim().split(/\s+/)[1]
 
                 try {
                     const url = new URL(updateURL)
@@ -324,7 +316,7 @@ export async function importPlugin(code:string|null = null, argu:{
             }
 
             if(line.startsWith('//@version')){
-                versionOfPlugin = line.split(' ').slice(1).join(' ').trim()
+                versionOfPlugin = line.slice('//@version'.length).trim()
 
                 const versionLocation = jsFile.indexOf('//@version')
                 const numberOfBytesBefore = new TextEncoder().encode(jsFile.slice(0, versionLocation) + line).length
@@ -399,7 +391,7 @@ export async function importPlugin(code:string|null = null, argu:{
                 }
 
                 if(pluginAlertModalStore.errors.length > 0){
-                    return
+                    return 'skipped' as const
                 }
             }
             apiInternalVersion = '2.1'
@@ -435,6 +427,14 @@ export async function importPlugin(code:string|null = null, argu:{
             enabled: true
         }
 
+        if (argu.prepareUpdate) {
+            if (originalPluginName !== pluginData.name) {
+                showError('Plugin name changed during update')
+                return
+            }
+            argu.prepareUpdate(pluginData)
+            return true
+        }
         db.plugins ??= []
 
         const oldPluginIndex = db.plugins.findIndex((p: RisuPlugin) => p.name === pluginData.name);
@@ -454,19 +454,7 @@ export async function importPlugin(code:string|null = null, argu:{
         }
 
         if(oldPluginIndex !== -1){
-            // User-owned settings on the entry survive an update/reinstall.
-            pluginData.folderId = oldPlugin.folderId
-            pluginData.nodeOnlyFullStorageAccess = oldPlugin.nodeOnlyFullStorageAccess
-            // Argument values too (plugins keep presets/API keys in them via
-            // setArgument): every key the new code still declares with the
-            // same type keeps its value; new or retyped keys start at default.
-            for (const key of Object.keys(arg)) {
-                if (sameArgType(oldPlugin.arguments?.[key], arg[key]) && oldPlugin.realArg && key in oldPlugin.realArg) {
-                    realArg[key] = oldPlugin.realArg[key]
-                }
-            }
-            // An automatic update must not flip a plugin the user turned off.
-            if (isUpdate) pluginData.enabled = oldPlugin.enabled ?? true
+            keepPluginSettings(oldPlugin, pluginData, isUpdate)
             db.plugins[oldPluginIndex] = pluginData;
         }
         else if(!isUpdate || argu.isHotReload){
@@ -492,7 +480,8 @@ export async function importPlugin(code:string|null = null, argu:{
     } catch (error) {
         console.error(error)
         const detail = error instanceof Error ? error.message : String(error)
-        alertError(detail ? `${language.errors.noData}\n${detail}` : language.errors.noData)
+        if (argu.onError) argu.onError(detail || language.errors.noData)
+        else alertError(detail ? `${language.errors.noData}\n${detail}` : language.errors.noData)
     }
 }
 

@@ -97,7 +97,7 @@ impl Entry {
 pub fn index_to_value(index: &Index) -> Value {
     let mut o = Obj::with_capacity(index.len());
     for (id, e) in index.iter() {
-        o.insert(id.as_str(), e.to_value());
+        o.push_new(id.as_str().into(), e.to_value());
     }
     Value::from(o)
 }
@@ -106,13 +106,13 @@ pub fn index_to_value(index: &Index) -> Value {
 pub fn index_to_stored_value(index: &Index) -> Value {
     let mut o = Obj::with_capacity(index.len());
     for (id, e) in index.iter() {
-        o.insert(id.as_str(), e.to_stored_value());
+        o.push_new(id.as_str().into(), e.to_stored_value());
     }
     Value::from(o)
 }
 
 pub fn index_from_value(v: &Value) -> Result<Index, String> {
-    let mut out = Index::new();
+    let mut out = Index::with_capacity(v.as_obj().map_or(0, Obj::len));
     match v {
         Value::Obj(o) => {
             for (id, e) in o.iter() {

@@ -5,7 +5,7 @@
 
 use crate::jshash::calculate_hash;
 use crate::jsjson;
-use crate::kv::Kv;
+use crate::kv::{raw, Kv, KvResult};
 use crate::risusave;
 use crate::value::{Obj, Value};
 use bytes::Bytes;
@@ -61,12 +61,16 @@ pub fn has_any_payload(kv: &Kv, cha: &str) -> bool {
 pub fn decode_payload(kv: &Kv, cha: &str, at: i64) -> Result<Option<(Value, usize)>, String> {
     let Some(raw) = kv.get(&row_key(cha, at)).map_err(|e| e.to_string())? else { return Ok(None) };
     let len = raw.len();
+    Ok(Some((decode_row(raw, cha, at)?, len)))
+}
+
+fn decode_row(raw: Vec<u8>, cha: &str, at: i64) -> Result<Value, String> {
     let payload = risusave::decode(&Bytes::from(raw), &risusave::DecodeOptions { normalize: true, ..Default::default() }).map_err(|e| e.to_string())?;
     let c = payload.get("character");
     if !c.is_obj() || c.get("chaId").as_str() != Some(cha) || payload.get("archivedAt").as_f64() != Some(at as f64) || !c.get("chats").is_arr() {
         return Err(format!("archive payload malformed: {cha}/{at}"));
     }
-    Ok(Some((payload, len)))
+    Ok(payload)
 }
 
 fn patch_touches_character_lists(patch: Option<&[Value]>) -> bool {
@@ -383,25 +387,51 @@ pub fn deep_inlay_refs(v: &Value) -> Vec<String> {
 
 /// storeArchiveRow: write + verify + index row. Returns the stub.
 pub fn store_row(kv: &Kv, cha: &str, full: &Value) -> Result<Value, (u16, &'static str, String)> {
+    let row = prepare_row(kv, cha, full).map_err(|e| (500, "ARCHIVE_FAILED", e))?;
+    kv.tx(|c| row.write_in(c, kv.threshold())).map_err(|e| {
+        let code = if e.to_string().contains("Archive verification failed") { "ARCHIVE_VERIFY_FAILED" } else { "ARCHIVE_FAILED" };
+        (500, code, e.to_string())
+    })?;
+    Ok(row.stub)
+}
+
+/// A peer apply stages both records before publication. The archive, its
+/// references and the new database stub must commit or roll back together.
+pub(crate) struct PreparedRow {
+    pub(crate) stub: Value,
+    cha: String,
+    at: i64,
+    encoded: Vec<u8>,
+    expected: f64,
+    meta: Vec<u8>,
+}
+
+impl PreparedRow {
+    pub(crate) fn write_in(&self, c: &rusqlite::Connection, threshold: usize) -> KvResult<()> {
+        let key = row_key(&self.cha, self.at);
+        let meta = meta_key(&self.cha, self.at);
+        if c.prepare_cached("SELECT 1 FROM kv WHERE key IN (?, ?)")?.exists([&key, &meta])? {
+            return Err(crate::doc_rows::kerr("archive changed before commit"));
+        }
+        raw::set(c, &key, &self.encoded, threshold)?;
+        let bytes = raw::get(c, &key)?.ok_or_else(|| crate::doc_rows::kerr("archive row missing after write"))?;
+        let payload = decode_row(bytes, &self.cha, self.at).map_err(crate::doc_rows::kerr)?;
+        if calculate_hash(payload.get("character")) != self.expected {
+            return Err(crate::doc_rows::kerr("Archive verification failed: read-back does not match"));
+        }
+        raw::set(c, &meta, &self.meta, threshold)
+    }
+}
+
+pub(crate) fn prepare_row(kv: &Kv, cha: &str, full: &Value) -> Result<PreparedRow, String> {
     let mut full = full.clone();
     full.delete("trashTime");
     let mut at = crate::auth::now_ms();
-    while kv.size(&row_key(cha, at)).ok().flatten().unwrap_or(0) > 0 || kv.get(&meta_key(cha, at)).ok().flatten().is_some() {
+    while kv.size(&row_key(cha, at)).map_err(|e| e.to_string())?.is_some() || kv.size(&meta_key(cha, at)).map_err(|e| e.to_string())?.is_some() {
         at += 1;
     }
     let payload = crate::jsobj! {"v" => 1.0, "chaId" => cha, "archivedAt" => at as f64, "character" => full.clone()};
     let encoded = risusave::encode_legacy(&payload);
-    kv.set(&row_key(cha, at), &encoded).map_err(|e| (500, "ARCHIVE_FAILED", e.to_string()))?;
-    let verified = match decode_payload(kv, cha, at) {
-        Ok(Some((p, _))) if calculate_hash(p.get("character")) == calculate_hash(&full) => Ok(()),
-        Ok(_) => Err("read-back does not match".to_string()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = verified {
-        let _ = kv.del(&row_key(cha, at));
-        log::error!("[Archive] verification failed for {cha}: {e}");
-        return Err((500, "ARCHIVE_VERIFY_FAILED", format!("Archive verification failed: {e}")));
-    }
     let chats = full.get("chats").clone();
     let mut card = full.clone();
     card.delete("chats");
@@ -422,10 +452,10 @@ pub fn store_row(kv: &Kv, cha: &str, full: &Value) -> Result<Value, (u16, &'stat
     meta.insert("inlayRefs", Value::from(chat_inlay_ref_counts(&chats)));
     meta.insert("inlayRefsAll", Value::from(deep_inlay_refs(&full).into_iter().map(Value::from).collect::<Vec<_>>()));
     meta.insert("inlayRefsVersion", Value::Num(2.0));
-    let ref_count = meta.get("assetRefs").and_then(|v| v.as_arr()).map(|a| a.len()).unwrap_or(0);
-    kv.set(&meta_key(cha, at), &jsjson::to_vec(&Value::from(meta))).map_err(|e| (500, "ARCHIVE_FAILED", e.to_string()))?;
-    log::info!("[Archive] deactivated {cha}@{at} ({} bytes, {} chats, {ref_count} asset refs)", encoded.len(), chat_list.len());
-    Ok(build_stub(&full, at, encoded.len()))
+    Ok(PreparedRow {
+        stub: build_stub(&full, at, encoded.len()),
+        cha: cha.to_owned(), at, encoded, expected: calculate_hash(&full), meta: jsjson::to_vec(&Value::from(meta)),
+    })
 }
 
 #[cfg(test)]

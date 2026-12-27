@@ -30,6 +30,7 @@ pub(super) fn peer_routes(r: Router<AppState>) -> Router<AppState> {
         .route("/api/sync/blobs/read", post(blobs_read))
         .route("/api/sync/blobs/write", post(blobs_write))
         .route("/api/sync/base", post(base_route))
+        .route("/api/sync/base/confirm", post(confirm_base))
 }
 
 
@@ -143,7 +144,7 @@ pub(super) async fn pair(Extension(r): Extension<SyncRef>, req: Request) -> Resp
     let name = if body.get("name").is_nullish() { String::new() } else { crate::jsjson::to_js_string(body.get("name")) };
     let token = crate::auth::random_hex(32);
     let t2 = token.clone();
-    s.blocking(move |s| {
+    let addresses = s.blocking(move |s| {
         let _g = s.meta_lock.lock_or_recover();
         let mut tokens = s.meta("tokens").filter(|t| t.is_obj()).unwrap_or_else(Value::new_obj);
         if let Some(o) = tokens.obj_mut() {
@@ -151,9 +152,12 @@ pub(super) async fn pair(Extension(r): Extension<SyncRef>, req: Request) -> Resp
             o.insert(sha256_hex(&t2), jsobj! {"deviceId" => peer_id.as_str(), "name" => name.as_str(), "pairedAt" => now_ms()});
         }
         s.set_meta("tokens", &tokens);
+        drop(_g);
+        s.vol.lock_or_recover().activity.forget(&peer_id);
+        s.lan.own_addresses()
     })
     .await;
-    json_resp(200, jsobj! {"token" => token.as_str(), "deviceId" => s.device_id.as_str(), "name" => s.device_name.as_str(), "addresses" => Value::from(str_vals(&s.lan.own_addresses()))})
+    json_resp(200, jsobj! {"token" => token.as_str(), "deviceId" => s.device_id.as_str(), "name" => s.device_name.as_str(), "addresses" => Value::from(str_vals(&addresses))})
 }
 
 async fn watch(Extension(r): Extension<SyncRef>, Path(last): Path<u64>, req: Request) -> Resp {
@@ -189,10 +193,14 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
         response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
         return response;
     }
-    let (paused, dv, mode, last_used, active) = s
+    let (paused, dv, mode, last_used, active, addresses) = s
         .blocking(|s| {
             let paused = s.updating() || s.paused_since().is_some();
-            (paused, s.sync_version(), s.sync_mode(), if paused { None } else { s.last_used_at() }, s.meta("activeDevice").unwrap_or(Value::Null))
+            let version = s.sync_version();
+            let mode = s.sync_mode();
+            let last_used = if paused { None } else { s.last_used_at() };
+            let active = s.meta("activeDevice").unwrap_or(Value::Null);
+            (paused, version, mode, last_used, active, s.lan.own_addresses())
         })
         .await;
     let ask = mode == "ask";
@@ -200,7 +208,7 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
     let received = s.received(&active);
     let drafts = header_str(req.headers(), "x-risu-handoff-draft") == Some("1");
     let offered = drafts && can_sync && !paused && s.draft_offered(&did, &active);
-    let addresses = Value::from(str_vals(&s.lan.own_addresses()));
+    let addresses = Value::from(str_vals(&addresses));
     if paused {
         return json_resp(200, jsobj! {"protocol" => PROTOCOL as f64, "paused" => true, "addresses" => addresses, "watchRevision" => revision as f64});
     }
@@ -298,26 +306,31 @@ async fn question_in(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
 
 /// Peer data routes run the store inside the storage queue.
 async fn with_store<T: Send + 'static>(s: &Arc<Sync>, f: impl FnOnce(&mut ServerHost) -> Result<T, String> + Send + 'static) -> Result<T, Resp> {
-    let local = ServerLocal(s.clone());
+    let local = ServerLocal(s.clone(), None);
     local.run(f).await.map_err(|e| err_resp(e.message))
 }
 
 async fn index_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
-    if let Err(e) = peer_gate(&s, req.headers(), true).await {
-        return e;
-    }
-    match with_store(&s, |h| h.index_snapshot()).await {
-        Ok(ix) => packed(&jsobj! {"deviceId" => ix.device_id.as_str(), "rev" => ix.rev.as_str(), "entries" => index_to_value(&ix.entries), "snapshot" => ix.snapshot.as_deref().map(Value::from).unwrap_or(Value::Null)}),
-        Err(e) => e,
-    }
+    let device = match peer_gate(&s, req.headers(), true).await {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let peer = device.get("deviceId").as_str().unwrap_or("").to_owned();
+    let since = header_str(req.headers(), wire::HEADER).map(str::to_owned);
+    let (index, projection) = match with_store(&s, |h| Ok((h.index_snapshot()?, h.projected.clone()))).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let frames = since.map(|cursor| s.cache.lock_or_reset().exchange.issue(&peer, &cursor, &index));
+    let mut response = s.blocking(move |_| packed(&wire::encode(&index, frames, projection.as_deref()))).await;
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
-    if let Err(e) = peer_gate(&s, req.headers(), true).await {
-        return e;
-    }
+    let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
@@ -339,6 +352,7 @@ async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp 
         Ok(v) => v,
         Err(e) => return e,
     };
+    let ticket = s.track(device.get("deviceId").as_str().unwrap_or(""), activity::Flow::Send, activity::Batch::values(&values), false);
     let known = body.get("blockBases").clone();
     let response = s.blocking(move |_| {
         let mut full = Obj::with_capacity(values.len());
@@ -350,41 +364,81 @@ async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp 
                     continue;
                 }
             }
-            full.insert(k, v);
+            full.push_new(k.into(), v);
         }
         let mut reply = jsobj! {"values" => Value::from(full)};
         if !deltas.is_empty() { reply.set("chatBlocks", Value::from(deltas)); }
         reply
     }).await;
-    packed(&response)
+    let reply = packed(&response);
+    ticket.finish("provided");
+    reply
 }
 
 /// `{expect, upserts, removes}` as sent; anything malformed is refused whole.
-fn parse_change(body: &Value) -> Result<Change, String> {
+/// Decoding a large request can take seconds. Recheck the exact pairing
+/// that authorized it at the point where a worker can actually write.
+struct PeerPermit {
+    token_key: String,
+    device_id: String,
+}
+
+impl PeerPermit {
+    fn new(headers: &axum::http::HeaderMap, device: &Value) -> Self {
+        Self {
+            token_key: sha256_hex(header_str(headers, TOKEN_HEADER).unwrap_or("")),
+            device_id: device.get("deviceId").as_str().unwrap_or("").to_owned(),
+        }
+    }
+
+    fn paired(&self, s: &Sync) -> bool {
+        !self.device_id.is_empty() && s.meta("tokens").is_some_and(|tokens| {
+            tokens.get(&self.token_key).get("deviceId").as_str() == Some(self.device_id.as_str())
+        })
+    }
+}
+
+fn parse_change(body: &Value, partial: bool) -> Result<Change, String> {
+    if !body.as_obj().is_some_and(|o| !o.has_duplicate_keys()) {
+        return Err("Malformed sync change".into());
+    }
     let mut change = Change::default();
     if let Some(o) = body.get("expect").as_obj() {
+        if o.has_duplicate_keys() { return Err("Duplicate sync expectation".into()); }
         for (id, h) in o.iter() {
             let h = match h {
                 Value::Str(s) => Some(s.to_string()),
                 Value::Null => None,
-                // `undefined !== null` in Node: never matches, so the apply is refused.
-                _ => Some("\u{0}unmatchable".to_string()),
+                _ => return Err("Invalid expected hash".into()),
             };
             change.expect.insert(id.to_string(), h);
         }
+    } else if !body.get("expect").is_nullish() {
+        return Err("expect is not an object".into());
     }
     if let Some(o) = body.get("upserts").as_obj() {
+        if o.has_duplicate_keys() { return Err("Duplicate sync upsert".into()); }
         for (id, u) in o.iter() {
-            if !u.is_object_like() {
-                return Err(format!("upsert {id} is not an object"));
+            if !u.as_obj().is_some_and(|o| !o.has_duplicate_keys()) || !change.expect.contains_key(id.as_str())
+                || (u.get("v").is_undefined() && !(partial && body.get("chatBlocks").has(id.as_str()))) {
+                return Err(format!("Incomplete sync upsert {id}"));
             }
-            change.upserts.insert(id.to_string(), Upsert { v: u.get("v").clone(), t: u.get("t").as_f64(), m: u.get("m").as_f64().filter(|m| m.is_finite()) });
+            change.upserts.insert(id.to_string(), Upsert { v: u.get("v").clone(), t: u.get("t").as_f64().filter(|t| t.is_finite()), m: u.get("m").as_f64().filter(|m| m.is_finite()) });
         }
     } else if !body.get("upserts").is_nullish() {
         return Err("upserts is not an object".into());
     }
     if let Some(a) = body.get("removes").as_arr() {
-        change.removes = a.iter().map(crate::jsjson::to_js_string).collect();
+        let mut seen = HashSet::with_capacity(a.len());
+        for item in a {
+            let id = item.as_str().ok_or("Invalid sync deletion")?;
+            if !change.expect.contains_key(id) || change.upserts.contains_key(id) || !seen.insert(id) {
+                return Err(format!("Conflicting or unguarded sync deletion {id}"));
+            }
+            change.removes.push(id.to_owned());
+        }
+    } else if !body.get("removes").is_nullish() {
+        return Err("removes is not an array".into());
     }
     change.require_ready = matches!(body.get("requireReady"), Value::Bool(true));
     if let Some(o) = body.get("lastInteraction").as_obj() {
@@ -406,34 +460,58 @@ async fn apply_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Ok(d) => d,
         Err(e) => return e,
     };
+    let permit = PeerPermit::new(req.headers(), &device);
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
     };
     // Separate endpoint: an older peer must never interpret a missing
     // upsert value as an ordinary replacement.
-    let mut change = match parse_change(&body) {
+    let mut change = match parse_change(&body, partial) {
         Ok(c) => c,
-        Err(e) => return err_resp(e),
+        Err(e) => return json_resp(400, jsobj! {"error" => e}),
     };
     let deltas = body.get("chatBlocks").clone();
     if !partial && !deltas.is_undefined() { return err_resp("chat blocks on legacy endpoint"); }
     drop(body);
+    if partial {
+        let ids = match chat_blocks::basis_ids(&change, &deltas) {
+            Ok(ids) => ids,
+            Err(e) => return json_resp(400, jsobj! {"error" => e}),
+        };
+        let wanted = ids.clone();
+        let bases = match with_store(&s, move |h| Ok(chat_blocks::bases(h, &wanted))).await {
+            Ok(bases) => bases,
+            Err(e) => return e,
+        };
+        // Reassemble and verify long histories off the storage queue. Apply
+        // still checks the expected hashes, device and screen at commit.
+        let Some(decoded) = s.blocking(move |_| chat_blocks::unpack(&bases, &deltas)).await else {
+            return json_resp(200, ApplyResult { ok: false, rev: String::new(), changed: Some(ids), refused: None }.to_value());
+        };
+        for (id, room) in decoded {
+            let Some(upsert) = change.upserts.get_mut(&id) else { return err_resp("unbound chat block") };
+            upsert.v = room;
+        }
+        if change.upserts.values().any(|u| u.v.is_undefined()) { return err_resp("incomplete chat blocks"); }
+    }
     // Automatic sync: written only while this device's screens all still are
     // on the home or sync screen, checked with no save in between.
-    if change.require_ready {
-        let me = s.clone();
-        change.guard = Some(Box::new(move || me.can_exchange() && !me.ask_every_time()));
-    }
+    let require_ready = change.require_ready;
+    let me = s.clone();
+    change.guard = Some(Box::new(move || {
+        permit.paired(&me) && me.writes_allowed()
+            && (!require_ready || (me.can_exchange() && !me.ask_every_time()))
+    }));
     let (n_up, n_rm) = (change.upserts.len(), change.removes.len());
+    let ticket = s.track(device.get("deviceId").as_str().unwrap_or(""), activity::Flow::Receive, activity::Batch::change(&change), false);
     // Only other devices' open-chat rows: nothing on screen changed here.
     let rows_only = n_rm == 0 && is_other_devices_rows(change.upserts.keys(), &s.device_id);
-    let result = match with_store(&s, move |h| {
-        if partial { chat_blocks::apply(h, change, deltas) } else { store::apply(h, change) }
-    }).await {
+    let result = match with_store(&s, move |h| store::apply(h, change)).await {
         Ok(r) => r,
         Err(e) => return e,
     };
+    ticket.applied(result.ok);
     if result.ok && (n_up > 0 || n_rm > 0) {
         let did = device.get("deviceId").as_str().unwrap_or("").to_string();
         let files = s.vol.lock_or_recover().inbound_files.remove(&did).unwrap_or(0.0);
@@ -464,9 +542,7 @@ async fn blobs_list(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
 
 async fn blobs_read(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
-    if let Err(e) = peer_gate(&s, req.headers(), true).await {
-        return e;
-    }
+    let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
@@ -490,6 +566,8 @@ async fn blobs_read(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
             Err(e) => return err_resp(e),
         }
     };
+    let batch = activity::Batch::files(&[(Kind::Assets, &assets), (Kind::Inlays, &inlays)]);
+    let ticket = s.track(device.get("deviceId").as_str().unwrap_or(""), activity::Flow::Send, batch, false);
     let mut ao = Obj::new();
     for (k, b) in assets {
         ao.insert(k, Value::Bin(b));
@@ -499,9 +577,11 @@ async fn blobs_read(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         io.insert(k, Value::Bin(b));
     }
     let payload = jsobj! {"assets" => Value::from(ao), "inlays" => Value::from(io)};
-    let bytes = tokio::task::spawn_blocking(move || crate::risusave::pack(&payload))
-        .await
-        .unwrap_or_default();
+    let bytes = match tokio::task::spawn_blocking(move || crate::risusave::pack(&payload)).await {
+        Ok(bytes) => bytes,
+        Err(e) => return err_resp(e.to_string()),
+    };
+    ticket.finish("provided");
     let mut resp = express::bytes(200, "application/octet-stream", bytes);
     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-transform"));
     resp
@@ -513,32 +593,68 @@ async fn blobs_write(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Ok(d) => d,
         Err(e) => return e,
     };
+    let permit = PeerPermit::new(req.headers(), &device);
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let items = |k: &str| -> Payload { body.get(k).as_obj().map(|o| o.iter().filter_map(|(n, b)| blobs::bytes_of(b).map(|b| (n.to_string(), b))).collect()).unwrap_or_default() };
-    let lb = local_blobs(&s);
-    let (a, i) = (items("assets"), items("inlays"));
+    let (Ok(a), Ok(i)) = (blobs::payload_of(&body, Kind::Assets), blobs::payload_of(&body, Kind::Inlays)) else {
+        return json_resp(400, jsobj! {"error" => "Malformed sync file payload"});
+    };
     drop(body);
-    let mut written = 0;
-    if !a.is_empty() {
-        match lb.write(Kind::Assets, a).await {
-            Ok(n) => written += n,
-            Err(e) => return err_resp(e),
+    let batch = activity::Batch::files(&[(Kind::Assets, &a), (Kind::Inlays, &i)]);
+    let ticket = s.track(device.get("deviceId").as_str().unwrap_or(""), activity::Flow::Receive, batch, false);
+    let result = s.blocking(move |s| {
+        let lb = local_blobs(s);
+        let mut written = 0;
+        for (kind, items) in [(Kind::Assets, a), (Kind::Inlays, i)] {
+            if items.is_empty() { continue; }
+            if !permit.paired(s) {
+                return Err(json_resp(401, jsobj! {"error" => "Pairing removed", "code" => "SYNC_UNAUTHORIZED"}));
+            }
+            if !s.writes_allowed() {
+                return Err(json_resp(409, jsobj! {"error" => "Sync paused before file write", "code" => "SYNC_PAUSED"}));
+            }
+            written += lb.write_sync(kind, items).map_err(err_resp)?;
         }
-    }
-    if !i.is_empty() {
-        match lb.write(Kind::Inlays, i).await {
-            Ok(n) => written += n,
-            Err(e) => return err_resp(e),
-        }
-    }
+        Ok(written)
+    }).await;
+    let written = match result {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    ticket.files(written);
     if written > 0 {
         let did = device.get("deviceId").as_str().unwrap_or("").to_string();
         *s.vol.lock_or_recover().inbound_files.entry(did).or_insert(0.0) += written as f64;
     }
     json_resp(200, jsobj! {"written" => written as f64})
+}
+
+/// Confirm the exact frame we served. Reconstructing it from the current
+/// local state instead could swallow an edit made after the index read.
+async fn confirm_base(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
+    let s = sync_or_resp!(r);
+    let device = match peer_gate(&s, req.headers(), false).await {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let permit = PeerPermit::new(req.headers(), &device);
+    let (_, body) = match read_json(req).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let peer = device.get("deviceId").as_str().unwrap_or("").to_string();
+    let Some(frame) = s.cache.lock_or_reset().exchange.confirmed(&peer, &body) else {
+        return json_resp(200, jsobj! {"ok" => false});
+    };
+    match s.blocking(move |s| {
+        if !permit.paired(s) { return Err("Pairing removed before confirmation".into()); }
+        s.save_agreement(&peer, Arc::new(frame.base()))
+    }).await {
+        Ok(()) => json_resp(200, jsobj! {"ok" => true}),
+        Err(e) => err_resp(e),
+    }
 }
 
 async fn base_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
@@ -548,21 +664,47 @@ async fn base_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Ok(d) => d,
         Err(e) => return e,
     };
+    let permit = PeerPermit::new(req.headers(), &device);
     let (_, body) = match read_json(req).await {
         Ok(v) => v,
         Err(e) => return e,
     };
     let did = device.get("deviceId").as_str().unwrap_or("").to_string();
     let base = body.get("base").clone();
-    s.blocking(move |s| {
-        let mut o = Obj::new();
-        if let Some(b) = base.as_obj() {
-            for (k, v) in b.iter() {
-                o.insert(k.clone(), v.clone());
-            }
+    if !base.as_obj().is_some_and(|b| !b.has_duplicate_keys() && b.values().all(|v| v.as_str().is_some())) {
+        return json_resp(400, jsobj! {"error" => "Malformed sync base"});
+    }
+    match s.blocking(move |s| {
+        if !permit.paired(s) { return Err("Pairing removed before confirmation".into()); }
+        save_meta(s.kv(), &format!("base/{did}"), &base)
+    }).await {
+        Ok(()) => json_resp(200, jsobj! {"ok" => true}),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_values_unguarded_or_conflicting_changes() {
+        for json in [
+            r#"{"upserts":{"root:x":{"v":2}}}"#,
+            r#"{"expect":{"root:x":null},"upserts":{"root:x":{}}}"#,
+            r#"{"expect":{"root:x":1},"upserts":{"root:x":{"v":2}}}"#,
+            r#"{"expect":{},"removes":["root:x"]}"#,
+            r#"{"expect":{"root:x":"a"},"removes":["root:x","root:x"]}"#,
+            r#"{"expect":{"root:x":"a"},"upserts":{"root:x":{"v":3}},"removes":["root:x"]}"#,
+            r#"{"removes":"root:x"}"#,
+        ] {
+            let body = crate::jsjson::parse(json.as_bytes()).unwrap();
+            assert!(parse_change(&body, false).is_err(), "{json}");
         }
-        meta_set(s.kv(), &format!("base/{did}"), &Value::from(o));
-    })
-    .await;
-    json_resp(200, jsobj! {"ok" => true})
+        let full = crate::jsjson::parse(br#"{"expect":{"root:a":null,"root:b":"b"},"upserts":{"root:a":{"v":null}},"removes":["root:b"]}"#).unwrap();
+        assert!(parse_change(&full, false).is_ok());
+        let delta = crate::jsjson::parse(br#"{"expect":{"chat:c:r":"a"},"upserts":{"chat:c:r":{}},"chatBlocks":{"chat:c:r":{}}}"#).unwrap();
+        assert!(parse_change(&delta, false).is_err());
+        assert!(parse_change(&delta, true).is_ok());
+    }
 }

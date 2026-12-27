@@ -8,6 +8,7 @@ use super::*;
 pub(super) struct Remote {
     /// Set only after a positive capability response from the paired server.
     pub(super) local: Option<Weak<Sync>>,
+    pub(super) activity: Weak<Sync>,
     pub(super) peer_id: Option<String>,
     pub(super) hold: tokio::sync::watch::Receiver<Option<Instant>>,
     pub(super) client: reqwest::Client,
@@ -17,6 +18,7 @@ pub(super) struct Remote {
 
 enum Body {
     None,
+    Index(String),
     Packed(Value),
     Json(Value),
 }
@@ -66,6 +68,19 @@ pub(super) struct VersionAnswer {
 }
 
 impl Remote {
+    fn track(&self, flow: activity::Flow, batch: activity::Batch, pending: bool) -> activity::Ticket {
+        match (self.activity.upgrade(), self.peer_id.as_deref()) {
+            (Some(s), Some(id)) => s.track(id, flow, batch, pending),
+            _ => activity::Ticket::default(),
+        }
+    }
+
+    fn previous_frame(&self) -> Option<wire::Frame> {
+        let sync = self.local.as_ref()?.upgrade()?;
+        let cache = sync.cache.lock_or_reset();
+        cache.exchange.received.get(self.peer_id.as_deref()?).cloned()
+    }
+
     async fn call(&self, path: &str, method: reqwest::Method, body: Body, timeout: Duration) -> Result<Value, SyncError> {
         let mut hold = self.hold.clone();
         let paused = || SyncError::coded("Sync paused for update", "SYNC_PAUSED");
@@ -99,6 +114,7 @@ impl Remote {
         let mut sent = 0usize;
         req = match body {
             Body::None => req,
+            Body::Index(cursor) => req.header(wire::HEADER, cursor),
             Body::Packed(v) => {
                 // Compress large apply payloads (both Rust and Node body-parser inflate gzip);
                 // already-compressed media blobs stay raw.
@@ -252,9 +268,11 @@ impl Remote {
     async fn fetch_entity_chunk_with_timeout(&self, chunk: &[String], timeout: Duration, retry_delays_ms: &[u64]) -> Result<IndexMap<String, Value>, SyncError> {
         let mut request = jsobj! {"ids" => Value::from(str_vals(chunk))};
         let mut bases = IndexMap::new();
-        if let Some(sync) = self.local.as_ref().and_then(Weak::upgrade).filter(|_| chunk.iter().any(|s| s.starts_with("chat:"))) {
-            let wanted = chunk.to_vec();
-            bases = ServerLocal(sync.clone()).run(move |h| Ok(chat_blocks::bases(h, &wanted))).await?;
+        let frame = self.previous_frame();
+        let wanted: Vec<String> = chunk.iter().filter(|id| id.starts_with("chat:") &&
+            frame.as_ref().and_then(|f| f.sizes.get(*id)).is_none_or(|n| *n >= chat_blocks::MIN)).cloned().collect();
+        if let Some(sync) = self.local.as_ref().and_then(Weak::upgrade).filter(|_| !wanted.is_empty()) {
+            bases = ServerLocal(sync.clone(), None).run(move |h| Ok(chat_blocks::bases(h, &wanted))).await?;
             if !bases.is_empty() {
                 let shared = bases.clone();
                 request.set("blockBases", sync.blocking(move |_| chat_blocks::signatures(&shared)).await);
@@ -290,15 +308,17 @@ impl Remote {
             return Ok(IndexMap::new());
         }
         let total = ids.len() as f64;
-        let mut queue: std::collections::VecDeque<Vec<String>> = entity_chunks(&ids).into();
+        let mut queue: std::collections::VecDeque<Vec<String>> = entity_chunks(&ids, self.previous_frame().as_ref().map(|f| f.sizes.as_ref())).into();
         let mut all = IndexMap::with_capacity(ids.len());
         let mut done = 0usize;
         let mut consecutive_timeout_splits = 0usize;
         let mut consecutive_size_splits = 0usize;
         let mut total_timeout_splits = 0usize;
         while let Some(chunk) = queue.pop_front() {
+            let fetching = self.track(activity::Flow::Receive, activity::Batch::requested(&chunk), true);
             match self.fetch_entity_chunk_with_timeout(&chunk, timeout, retry_delays_ms).await {
                 Ok(part) => {
+                    fetching.dismiss();
                     consecutive_timeout_splits = 0;
                     consecutive_size_splits = 0;
                     let chunk_len = chunk.len();
@@ -311,6 +331,7 @@ impl Remote {
                     }
                 }
                 Err(e) if chunk.len() > 1 && is_size_error(&e) && consecutive_size_splits < MAX_CONSECUTIVE_SIZE_SPLITS => {
+                    fetching.dismiss();
                     consecutive_size_splits += 1;
                     let mid = chunk.len() / 2;
                     let right = chunk[mid..].to_vec();
@@ -325,6 +346,7 @@ impl Remote {
                         && consecutive_timeout_splits < MAX_CONSECUTIVE_TIMEOUT_SPLITS
                         && total_timeout_splits < MAX_TOTAL_TIMEOUT_SPLITS =>
                 {
+                    fetching.dismiss();
                     consecutive_timeout_splits += 1;
                     total_timeout_splits += 1;
                     let mid = chunk.len() / 2;
@@ -341,30 +363,73 @@ impl Remote {
     }
 }
 
-/// Partition entity IDs into right-sized chunks so huge first syncs never
-/// exceed a single HTTP request timeout and report steady transfer progress.
-fn entity_chunks(ids: &[String]) -> Vec<Vec<String>> {
-    const MAX_CHAT_PER_CHUNK: usize = 8;
-    const MAX_OTHER_PER_CHUNK: usize = 64;
+/// Bound both bytes and item count. Unnegotiated peers keep the original
+/// 8-chat / 64-item limit. Hints only affect scheduling; the payload and
+/// reconstructed entity are checked independently before either side writes.
+fn entity_chunks(ids: &[String], sizes: Option<&HashMap<String, usize>>) -> Vec<Vec<String>> {
+    const TARGET: usize = 2 * 1024 * 1024;
+    const MAX_IDS: usize = 1024;
     let mut chunks = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    let mut chats = 0usize;
+    let mut cur = Vec::new();
+    let (mut bytes, mut unknown, mut unmeasured_chats) = (0usize, 0, 0);
     for id in ids {
-        let is_chat = id.starts_with("chat:");
-        let full = !cur.is_empty() && (cur.len() >= MAX_OTHER_PER_CHUNK || (is_chat && chats >= MAX_CHAT_PER_CHUNK));
-        if full {
+        let hint = sizes.and_then(|m| m.get(id)).copied();
+        let unknown_chat = hint.is_none() && id.starts_with("chat:");
+        let size = hint.unwrap_or(if unknown_chat { TARGET / 8 } else { TARGET / 64 });
+        if !cur.is_empty() && (cur.len() >= MAX_IDS || bytes.saturating_add(size) > TARGET ||
+            (unknown_chat && unmeasured_chats >= 8) || (hint.is_none() && unknown >= 64)) {
             chunks.push(std::mem::take(&mut cur));
-            chats = 0;
+            (bytes, unknown, unmeasured_chats) = (0, 0, 0);
         }
-        if is_chat {
-            chats += 1;
-        }
+        bytes = bytes.saturating_add(size);
+        unknown += usize::from(hint.is_none());
+        unmeasured_chats += usize::from(unknown_chat);
         cur.push(id.clone());
     }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
+    if !cur.is_empty() { chunks.push(cur); }
     chunks
+}
+
+// Hashing message blocks and serializing a large change must not occupy
+// the async HTTP worker needed by interactive reads and status updates.
+fn apply_message(change: Change, known: Value) -> (&'static str, Value) {
+    let mut expect = Obj::with_capacity(change.expect.len());
+    for (id, h) in &change.expect {
+        expect.push_new(id.as_str().into(), h.as_deref().map(Value::from).unwrap_or(Value::Null));
+    }
+    let mut upserts = Obj::with_capacity(change.upserts.len());
+    let mut deltas = Obj::new();
+    for (id, u) in change.upserts {
+        let mut o = Obj::with_capacity(3);
+        if let Some(delta) = chat_blocks::split(&id, &u.v, known.get(&id)) {
+            deltas.insert(id.as_str(), delta);
+        } else {
+            o.insert("v", u.v);
+        }
+        o.insert("t", u.t.map(Value::Num).unwrap_or(Value::Undefined));
+        if let Some(m) = u.m {
+            o.insert("m", Value::Num(m));
+        }
+        upserts.push_new(id.as_str().into(), Value::from(o));
+    }
+    let mut body = jsobj! {"expect" => Value::from(expect), "upserts" => Value::from(upserts), "removes" => Value::from(str_vals(&change.removes))};
+    if !change.last_interaction.is_empty() {
+        let mut o = Obj::new();
+        for (cha, at) in &change.last_interaction {
+            o.insert(cha.as_str(), Value::Num(*at));
+        }
+        body.set("lastInteraction", Value::from(o));
+    }
+    if change.require_ready {
+        body.set("requireReady", Value::Bool(true));
+    }
+    let path = if deltas.is_empty() {
+        "/api/sync/apply"
+    } else {
+        body.set("chatBlocks", Value::from(deltas));
+        "/api/sync/apply-blocks"
+    };
+    (path, body)
 }
 
 impl SyncSide for Remote {
@@ -390,25 +455,44 @@ impl SyncSide for Remote {
     }
 
     async fn index(&self) -> Result<IndexResult, SyncError> {
-        let v = match self.call("/api/sync/index", reqwest::Method::GET, Body::None, HEAVY_REQUEST_TIMEOUT).await {
-            Ok(v) => v,
-            Err(e) if e.offline => {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                self.call("/api/sync/index", reqwest::Method::GET, Body::None, HEAVY_REQUEST_TIMEOUT).await?
+        let mut previous = self.previous_frame();
+        let mut retry = true;
+        loop {
+            let cursor = previous.as_ref().map_or("full", |f| f.cursor.as_str()).to_owned();
+            let value = match self.call("/api/sync/index", reqwest::Method::GET, Body::Index(cursor), HEAVY_REQUEST_TIMEOUT).await {
+                Ok(v) => v,
+                Err(e) if retry && e.offline => {
+                    retry = false;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let peer = self.peer_id.clone();
+            let old = previous.take();
+            let can_refetch = old.is_some() && value.has("from");
+            let decoded = tokio::task::spawn_blocking(move || wire::decode(&value, peer.as_deref(), old))
+                .await.map_err(|e| SyncError::new(e.to_string()))?;
+            match decoded {
+                Ok((index, frame)) => {
+                    if let Some(sync) = self.local.as_ref().and_then(Weak::upgrade) {
+                        sync.cache.lock_or_reset().exchange.receive(&index.device_id, frame);
+                        sync.touch_cache();
+                    }
+                    return Ok(index);
+                }
+                // Re-read once without a cursor. A missing full index must
+                // never become a valid empty index and trigger deletions.
+                Err(_) if can_refetch => continue,
+                Err(e) => return Err(SyncError::new(e)),
             }
-            Err(e) => return Err(e),
-        };
-        let entries = index_from_value(v.get("entries")).map_err(SyncError::new)?;
-        Ok(IndexResult { snapshot: v.get("snapshot").as_str().map(str::to_owned), device_id: crate::jsjson::to_js_string(v.get("deviceId")), rev: crate::jsjson::to_js_string(v.get("rev")), entries })
+        }
     }
     async fn entities(&self, ids: Vec<String>) -> Result<IndexMap<String, Value>, SyncError> {
         self.entities_with_timeout(ids, REQUEST_TIMEOUT, &[350, 1_000]).await
     }
     async fn apply(&self, change: Change) -> Result<ApplyResult, SyncError> {
-        let mut expect = Obj::new();
-        for (id, h) in &change.expect {
-            expect.insert(id.as_str(), h.as_deref().map(Value::from).unwrap_or(Value::Null));
-        }
+        let ticket = self.track(activity::Flow::Send, activity::Batch::change(&change), false);
         let mut known = Value::Undefined;
         if self.local.is_some() {
             let requested = chat_blocks::requested(&change);
@@ -418,45 +502,19 @@ impl SyncSide for Remote {
                 known = answer.get("blockBases").clone();
             }
         }
-        let mut upserts = Obj::new();
-        let mut deltas = Obj::new();
-        for (id, u) in &change.upserts {
-            let mut o = Obj::with_capacity(3);
-            if let Some(delta) = chat_blocks::split(id, &u.v, known.get(id)) {
-                deltas.insert(id.as_str(), delta);
-            } else {
-                o.insert("v", u.v.clone());
-            }
-            o.insert("t", u.t.map(Value::Num).unwrap_or(Value::Undefined));
-            if let Some(m) = u.m {
-                o.insert("m", Value::Num(m));
-            }
-            upserts.insert(id.as_str(), Value::from(o));
-        }
-        let mut body = jsobj! {"expect" => Value::from(expect), "upserts" => Value::from(upserts), "removes" => Value::from(str_vals(&change.removes))};
-        if !change.last_interaction.is_empty() {
-            let mut o = Obj::new();
-            for (cha, at) in &change.last_interaction {
-                o.insert(cha.as_str(), Value::Num(*at));
-            }
-            body.set("lastInteraction", Value::from(o));
-        }
-        if change.require_ready {
-            body.set("requireReady", Value::Bool(true));
-        }
-        let path = if deltas.is_empty() {
-            "/api/sync/apply"
-        } else {
-            body.set("chatBlocks", Value::from(deltas));
-            "/api/sync/apply-blocks"
-        };
         // Large initial sync pushes can take >5 min on slow Wi-Fi / Tailscale / Android flash.
         let apply_timeout = if change.upserts.len() >= 50 {
             Duration::from_secs(600)
         } else {
             HEAVY_REQUEST_TIMEOUT
         };
+        let (path, body) = if known.is_obj() || change.upserts.len() + change.removes.len() >= 50 {
+            tokio::task::spawn_blocking(move || apply_message(change, known)).await.map_err(|e| SyncError::new(e.to_string()))?
+        } else {
+            apply_message(change, known)
+        };
         let v = self.call(path, reqwest::Method::POST, Body::Packed(body), apply_timeout).await?;
+        ticket.applied(v.get("ok").truthy());
         Ok(ApplyResult {
             ok: v.get("ok").truthy(),
             rev: crate::jsjson::to_js_string(v.get("rev")),
@@ -464,23 +522,39 @@ impl SyncSide for Remote {
             refused: v.get("refused").as_str().map(str::to_string),
         })
     }
-    async fn set_base(&self, _peer: &str, base: Base) -> Result<(), SyncError> {
-        self.call("/api/sync/base", reqwest::Method::POST, Body::Json(jsobj! {"base" => store::base_to_value(&base)}), REQUEST_TIMEOUT).await.map(|_| ())
+    async fn set_base(&self, _peer: &str, base: Arc<Base>) -> Result<(), SyncError> {
+        if let Some(frame) = self.previous_frame().filter(|frame| frame.matches(&base)) {
+            let confirm = jsobj! {"cursor" => frame.cursor.as_str(), "rev" => frame.rev.as_str()};
+            match self.call("/api/sync/base/confirm", reqwest::Method::POST, Body::Json(confirm), REQUEST_TIMEOUT).await {
+                Ok(v) if v.get("ok").truthy() => return Ok(()),
+                Ok(_) => {} // cache expired
+                Err(e) if matches!(e.status, Some(404 | 405)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let reply = self.call("/api/sync/base", reqwest::Method::POST, Body::Json(jsobj! {"base" => store::base_to_value(&base)}), REQUEST_TIMEOUT).await?;
+        if !reply.get("ok").truthy() { return Err(SyncError::new("sync base not acknowledged")); }
+        Ok(())
     }
 }
 
 impl BlobSide for Remote {
     async fn list(&self) -> Result<blobs::Listing, SyncError> {
         let v = self.call("/api/sync/blobs", reqwest::Method::GET, Body::None, REQUEST_TIMEOUT).await?;
-        Ok(blobs::Listing::from_value(&v))
+        blobs::Listing::from_value(&v)
     }
     async fn read(&self, kind: Kind, names: Vec<String>) -> Result<Payload, SyncError> {
+        let fetching = self.track(activity::Flow::Receive, activity::Batch::file_request(kind, &names), true);
         let mut o = Obj::new();
         o.insert(kind.name(), Value::from(str_vals(&names)));
         let v = self.call("/api/sync/blobs/read", reqwest::Method::POST, Body::Packed(Value::from(o)), HEAVY_REQUEST_TIMEOUT).await?;
-        Ok(v.get(kind.name()).as_obj().map(|o| o.iter().filter_map(|(k, b)| blobs::bytes_of(b).map(|b| (k.to_string(), b))).collect()).unwrap_or_default())
+        let data = blobs::payload_of(&v, kind)?;
+        fetching.dismiss();
+        Ok(data)
     }
     async fn write(&self, kind: Kind, items: Payload) -> Result<u64, SyncError> {
+        let ticket = self.track(activity::Flow::Send, activity::Batch::files(&[(kind, &items)]), false);
+        let count = items.len();
         let total_bytes: usize = items.iter().map(|(_, b)| b.len()).sum();
         let timeout = if total_bytes >= 4 * 1024 * 1024 { HEAVY_REQUEST_TIMEOUT } else { REQUEST_TIMEOUT };
         let mut inner = Obj::new();
@@ -490,7 +564,10 @@ impl BlobSide for Remote {
         let mut o = Obj::new();
         o.insert(kind.name(), Value::from(inner));
         let v = self.call("/api/sync/blobs/write", reqwest::Method::POST, Body::Packed(Value::from(o)), timeout).await?;
-        Ok(v.get("written").as_f64().unwrap_or(0.0).max(0.0) as u64)
+        let n = v.get("written").as_f64().filter(|n| n.fract() == 0.0 && (0.0..=count as f64).contains(n))
+            .map(|n| n as u64).ok_or_else(|| SyncError::new("invalid sync file acknowledgement"))?;
+        ticket.files(n);
+        Ok(n)
     }
 }
 
@@ -504,6 +581,7 @@ mod update_tests {
         let (tx, hold) = tokio::sync::watch::channel(None);
         let remote = Remote {
             local: None,
+            activity: Weak::new(),
             peer_id: None,
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             url: format!("http://{}", listener.local_addr().unwrap()),
@@ -528,7 +606,7 @@ mod update_tests {
     fn entity_chunks_caps_chats_and_other_entities() {
         let mut ids: Vec<String> = (0..40).map(|i| format!("chat:c1:m{i}")).collect();
         ids.extend((0..140).map(|i| format!("char:c{i}")));
-        let chunks = entity_chunks(&ids);
+        let chunks = entity_chunks(&ids, None);
         assert!(chunks.len() >= 5);
         for chunk in &chunks {
             assert!(chunk.len() <= 64);
@@ -545,6 +623,7 @@ mod update_tests {
             tx,
             Remote {
                 local: None,
+                activity: Weak::new(),
                 peer_id: None,
                 client: reqwest::Client::builder().no_proxy().build().unwrap(),
                 url,
@@ -575,7 +654,10 @@ mod update_tests {
                         match mode {
                             "413" => return express::error(413, "request entity too large"),
                             "timeout" => {
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                // Only these requests should time out. A busy Windows
+                                // runner can take >60 ms even for a successful local
+                                // response, spuriously splitting the small batches.
+                                std::future::pending::<()>().await;
                             }
                             "500" => return express::error(500, "boom"),
                             _ => {}
@@ -646,7 +728,7 @@ mod update_tests {
         let seen_to = Arc::new(Mutex::new(Vec::new()));
         let (url, h) = spawn_entities_mock("timeout", 2, seen_to.clone()).await;
         let (_t2, r2) = test_remote(url);
-        let got = r2.entities_with_timeout(ids8.clone(), Duration::from_millis(60), &[5, 5]).await.unwrap();
+        let got = r2.entities_with_timeout(ids8.clone(), Duration::from_millis(500), &[5, 5]).await.unwrap();
         h.abort();
         assert_eq!(got.len(), 8);
         assert_eq!(*seen_to.lock_or_recover(), vec![8, 4, 2, 2, 4, 2, 2]);
@@ -656,7 +738,7 @@ mod update_tests {
         let seen_hang = Arc::new(Mutex::new(Vec::new()));
         let (url, h) = spawn_entities_mock("timeout", 0, seen_hang.clone()).await;
         let (_t3, r3) = test_remote(url);
-        let err = r3.entities_with_timeout(ids64, Duration::from_millis(50), &[5, 5]).await.unwrap_err();
+        let err = r3.entities_with_timeout(ids64, Duration::from_millis(500), &[5, 5]).await.unwrap_err();
         h.abort();
         assert!(err.offline);
         assert_eq!(*seen_hang.lock_or_recover(), vec![64, 32, 16, 8]);

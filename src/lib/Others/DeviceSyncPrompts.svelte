@@ -11,6 +11,8 @@
     import { loadedStore } from "src/ts/stores.svelte";
     import { notifyError, notifyInfo } from "src/ts/alert";
     import ShDialog from "src/lib/UI/GUI/ShDialog.svelte";
+    import DeviceSyncActivity from "./DeviceSyncActivity.svelte";
+    import { syncActivity } from "src/ts/sync/transferActivity.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import {
         deviceSyncState, openQuestions, refreshDeviceSync, startDeviceSyncPolling, syncApi, syncPrompt,
@@ -38,6 +40,11 @@
         const open = openQuestions(deviceSyncState.status);
         if (syncPrompt.forced) return open.find(q => q.signature === syncPrompt.forced) ?? null;
         return open.find(q => !q.snoozed) ?? null;
+    });
+
+    const showPrompt = $derived(!!question || (screenRest.resting && !screenRest.browsing) || screenRest.switching);
+    $effect(() => {
+        if (showPrompt && syncActivity.open) syncActivity.open = false;
     });
 
     let picks = $state<Record<string, Pick>>({});
@@ -130,6 +137,10 @@
         if (!open && question && !busy) void answer('later');
     }
 </script>
+
+{#if syncActivity.open && !showPrompt}
+    <DeviceSyncActivity />
+{/if}
 
 {#if question}
     {@const q = question}

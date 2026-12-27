@@ -4,6 +4,7 @@
     import { language } from 'src/lang'
     import { deviceSyncState, openQuestions, openSyncQuestion, standbyReason, startDeviceSyncPolling, summarizeDeviceSync } from 'src/ts/sync/deviceSyncStatus.svelte'
     import { currentRole } from 'src/ts/sync/screenRest.svelte'
+    import { showSyncActivity } from 'src/ts/sync/transferActivity.svelte'
     import { inPhoneWindow } from 'src/ts/sync/connectionMode'
     import { openSettings, SettingsRoute } from 'src/ts/routing'
     import { makeAgoText } from 'src/ts/util'
@@ -37,7 +38,8 @@
 
 {#if compact}
     <button class="nu-btn nu-btn-sm nu-status" data-state={summary} title={description} aria-label={description}
-        onclick={() => summary === 'question' ? openSyncQuestion() : openSettings(SettingsRoute.DeviceSync)}>
+        onclick={() => summary === 'question' ? openSyncQuestion()
+            : summary === 'syncing' || status?.progress || status?.transferActive ? showSyncActivity() : openSettings(SettingsRoute.DeviceSync)}>
         <span class="nu-status-dot" aria-hidden="true"></span>
         <span class="nu-status-label">{summary === 'standby' ? language.newUi.syncStandby : label}</span>
         {#if active}<span aria-hidden="true">✓</span>{/if}
@@ -55,6 +57,9 @@
     <!-- Resting and the question (server/node/sync); same as the classic home card. -->
     {#if status && (phoneWindow || summary !== 'none' || status.paused || status.activeDevice || status.otherScreens)}
         <div class="nu-section-head" style="gap:12px;flex-wrap:wrap" data-testid="home-sync-actions">
+            {#if summary !== 'none'}
+                <button class="nu-link" onclick={showSyncActivity}>{language.deviceSync.activity.button}</button>
+            {/if}
             {#if status.paused}
                 <span>{language.deviceSync.pausedTitle}</span>
             {:else}

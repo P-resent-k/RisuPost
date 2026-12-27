@@ -111,7 +111,25 @@ Records are reviewed like code: a changed record is a changed HTTP answer.
 - `guard-e2e.mjs --bin <exe> [--expect guard|none] [--ports ..]`: 0.8.x guard
   against folders in the 0.9.0 row format (`--bin` is a 0.8.x build: 0.8.6
   with `--expect guard`, 0.8.5 with `--expect none`).
-- `bench-*.mjs`: measurements on synthetic data; `--ref-bin` adds a second build.
+- `bench-sync-live.mjs --bin <exe> --chars 320 --chats 32 --msgs 2 --rounds 8 --restart`
+  pairs two isolated servers and alternates appending a message on either
+  device. Each round checks the received edit. `--restart` also compares
+  the complete message lists in every edited room on both disks. `--peer`
+  selects another build for the home side. Use separate runs with matching
+  builds on both sides to compare performance. `--rtt 15` adds 15 ms per
+  peer request, excluding watches. `--trace` includes debug timings.
+  `--lan` opens the home test server's password-protected sync listener
+  on a temporary port and sends loopback requests through its route filter.
+  The proxy removes alternate address hints from pair and version replies
+  to keep this test on loopback and include all requests in the counts.
+  Without this flag the test only uses loopback listeners.
+  The first JSON line covers pairing and initial sync. Subsequent samples
+  time the pass after the sender's write, count peer request and response
+  body bytes after compression (excluding watches), and measure the slowest
+  concurrent read of an unrelated room. The last line reports medians.
+  These read timings do not measure rendering frame time.
+- Other `bench-*.mjs` scripts measure synthetic workloads. Some also accept
+  `--ref-bin` to compare against a second build.
 - `spa-boot.mjs`, `spa-flow.mjs`, `gen-abort/`: the SPA in headless Chromium
   against the Rust server.
 - `test/compat/` (repo root, `pnpm test:compat`): black-box tests through

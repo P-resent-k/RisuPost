@@ -3,6 +3,7 @@
     import { CloudCheckIcon, CloudOffIcon, CloudIcon, MoonIcon, RefreshCwIcon } from "@lucide/svelte";
     import { language } from "src/lang";
     import { tooltipRight } from "src/ts/gui/tooltip";
+    import { showSyncActivity } from "src/ts/sync/transferActivity.svelte";
     import { leftBarCollapsed, settingsOpen, SettingsMenuIndex } from "src/ts/stores.svelte";
     import { deviceSyncState, openSyncQuestion, startDeviceSyncPolling, summarizeDeviceSync } from "src/ts/sync/deviceSyncStatus.svelte";
 
@@ -37,6 +38,10 @@
         onclick={() => {
             if (summary === 'question') {
                 openSyncQuestion();
+                return;
+            }
+            if (summary === 'syncing' || progress || deviceSyncState.status?.transferActive) {
+                showSyncActivity();
                 return;
             }
             SettingsMenuIndex.set(DEVICE_SYNC_MENU);

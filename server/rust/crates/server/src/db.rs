@@ -88,6 +88,7 @@ pub struct DbState {
     /// rows the next one must write (None: write them all).
     rows_base: Option<RowsBase>,
     lazy_rows: Option<LazyRows>,
+    pub(crate) last_room_delta: Option<crate::doc_rows::RoomDelta>,
     /// Where that background decode leaves its result: `ensure_chat_store`
     /// waits for it instead of decoding the same blob a second time.
     warm_slot: Option<Arc<WarmSlot>>,
@@ -556,6 +557,11 @@ impl DbCtx {
         let view = self.strip_for_client(&db, true)?;
         let full = self.hydrate_for_disk(st, &view)?;
         self.doc.write(&self.doc.prepare(&full))?;
+        // A post arriving before the client has read its view starts out
+        // unlisted. Once the cold merge actually persisted it, do not
+        // block subsequent peer writes until the unlisted-post TTL. Keep
+        // any genuinely new room still waiting for its list entry.
+        self.forget_listed_posts(st, &full);
         Ok(())
     }
 
@@ -951,7 +957,13 @@ impl DbCtx {
         if plugin_storage::has_reserved_keys(storage) || storage.as_obj().map(|o| !o.is_empty()).unwrap_or(false) {
             return false;
         }
-        let leaked = plugin_storage::RESERVED_KEYS.iter().any(|k| self.kv.tx(|c| plugin_storage::get(c, k)).ok().flatten().map(|v| !v.is_nullish()).unwrap_or(false));
+        let leaked = {
+            let c = self.kv.lock();
+            plugin_storage::RESERVED_KEYS.iter().any(|k| match plugin_storage::get(&c, k) {
+                Ok(value) => value.is_some_and(|v| !v.is_nullish()),
+                Err(_) => true,
+            })
+        };
         if leaked {
             return false;
         }
@@ -1029,6 +1041,7 @@ impl DbCtx {
 
     /// invalidateDbCache.
     pub fn invalidate(&self, st: &mut DbState) {
+        st.last_room_delta = None;
         st.cache = None;
         st.hashes = None;
         st.view_bytes = None;
@@ -1077,6 +1090,7 @@ impl DbCtx {
         if self.persist_pending() {
             return Err("cannot release caches while a database persist is still pending".into());
         }
+        st.last_room_delta = None;
         let now = crate::auth::now_ms();
         st.unlisted_posts.retain(|_, at| now - *at <= UNLISTED_POST_TTL_MS);
         if let Some(store) = st.chat_store.take() {
@@ -2353,6 +2367,90 @@ mod release_cache_tests {
         kv.set(REMOTE_MIGRATION_MARKER, b"done").unwrap();
         let opts = DocOptions { want_rows: rows, ..Default::default() };
         DbCtx::with_options(kv, None, 300_000, 30_000, opts).unwrap()
+    }
+
+    #[test]
+    fn full_save_rebinds_large_writes_before_the_first_room_edit() {
+        let ctx = make_ctx(true);
+        let mut st = DbState::default();
+        let mut full = base_db(vec![character("c", (0..20).map(|n| chat(&n.to_string(), "original")).collect())]);
+        ctx.doc.write(&ctx.doc.prepare(&full)).unwrap();
+        let written = full.clone();
+        ctx.init_chat_store(&mut st, &mut full);
+        let view = ctx.strip_for_client(&full, true).unwrap().normalized();
+        assert!(ctx.bind_written_rooms(&mut st, &written, &full, &view));
+        ctx.set_cache(&mut st, view, None);
+        assert!(st.chat_store.is_none());
+        for n in ["0", "7", "19"] {
+            let before = ctx.doc.generation();
+            ctx.stage_chat(&mut st, "c".into(), n.into(), chat(n, "edited"));
+            ctx.record_chat_post(&mut st, "c", n);
+            ctx.persist_cache_with_chats(&mut st).unwrap();
+            let receipt = st.last_room_delta.as_ref().unwrap();
+            assert_eq!(receipt.generation, before);
+            assert_eq!(receipt.rooms, vec![("c".to_owned(), n.to_owned())]);
+            assert!(st.chat_store.is_none());
+        }
+        ctx.ensure_chat_store(&mut st).unwrap();
+        ctx.persist_cache_with_chats(&mut st).unwrap();
+        // Explicitly materialized stores are still needed after an internal
+        // persist, e.g. by an export, archive or an ongoing structural edit.
+        assert!(st.chat_store.is_some());
+        let disk = ctx.doc.load_full_value(true).unwrap().unwrap();
+        for n in 0..20 {
+            let room = disk.get("characters").at(0).get("chats").at(n);
+            assert_eq!(room.get("message").at(0).get("data").as_str(), Some(if matches!(n, 0 | 7 | 19) { "edited" } else { "original" }));
+        }
+    }
+
+    #[test]
+    fn rebind_refuses_legacy_pending_and_changed_rooms() {
+        for rows in [false, true] {
+            let ctx = make_ctx(rows);
+            let mut st = DbState::default();
+            let mut full = base_db(vec![character("c", (0..20).map(|n| chat(&n.to_string(), "original")).collect())]);
+            ctx.doc.write(&ctx.doc.prepare(&full)).unwrap();
+            ctx.init_chat_store(&mut st, &mut full);
+            let view = ctx.strip_for_client(&full, true).unwrap().normalized();
+            let mut changed = full.clone();
+            changed.set("language", "en".into());
+            assert!(!ctx.bind_written_rooms(&mut st, &full, &changed, &view));
+            if !rows {
+                assert!(!ctx.bind_written_rooms(&mut st, &full, &full, &view));
+            }
+            st.pending_activations.insert("empty".into(), 1.0);
+            assert!(!ctx.bind_written_rooms(&mut st, &full, &full, &view));
+            st.pending_activations.clear();
+            ctx.stage_chat(&mut st, "c".into(), "new".into(), chat("new", "unlisted"));
+            ctx.record_chat_post(&mut st, "c", "new");
+            assert!(!ctx.bind_written_rooms(&mut st, &full, &full, &view));
+            assert!(st.chat_store.as_ref().unwrap()["c"].contains_key("new"));
+        }
+    }
+
+    #[test]
+    fn cold_persist_clears_only_posts_proven_to_be_on_disk() {
+        for rows in [false, true] {
+            let ctx = make_ctx(rows);
+            let before = base_db(vec![character("c", vec![chat("known", "before")])]);
+            ctx.doc.write(&ctx.doc.prepare(&before)).unwrap();
+            let mut st = DbState::default();
+            ctx.ensure_chat_store(&mut st).unwrap();
+            assert!(st.cache.is_none());
+            for id in ["known", "new"] {
+                ctx.stage_chat(&mut st, "c".into(), id.into(), chat(id, "posted"));
+                ctx.record_chat_post(&mut st, "c", id);
+            }
+            assert_eq!(st.unlisted_posts.len(), 2);
+            ctx.cold_merge_persist(&mut st).unwrap();
+            assert_eq!(st.unlisted_posts.len(), 1);
+            assert!(st.unlisted_posts.contains_key(&("c".into(), "new".into())));
+            let stored = ctx.doc.load_full_value(true).unwrap().unwrap();
+            assert_eq!(stored.get("characters").at(0).get("chats").at(0).get("message").at(0).get("data").as_str(), Some("posted"));
+            assert!(st.has_uncommitted_chats());
+            st.unlisted_posts.clear();
+            assert!(!st.has_uncommitted_chats());
+        }
     }
 
     #[test]

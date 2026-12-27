@@ -69,18 +69,44 @@ impl Listing {
         o.insert("inlays", pairs(&self.inlays));
         Value::from(o)
     }
-    pub fn from_value(v: &Value) -> Listing {
-        let pairs = |l: &Value| -> Vec<(String, u64)> {
-            l.as_arr()
-                .map(|a| a.iter().filter_map(|p| Some((p.at(0).as_str()?.to_string(), p.at(1).as_f64().filter(|n| *n >= 0.0).unwrap_or(0.0) as u64))).collect())
-                .unwrap_or_default()
+    pub fn from_value(v: &Value) -> Result<Listing, SyncError> {
+        if !v.as_obj().is_some_and(|o| !o.has_duplicate_keys()) {
+            return Err(SyncError::new("invalid sync file listing"));
+        }
+        let pairs = |kind: Kind| -> Result<Vec<(String, u64)>, SyncError> {
+            let rows = v.get(kind.name()).as_arr().ok_or_else(|| SyncError::new("missing file listing"))?;
+            let mut seen = std::collections::HashSet::with_capacity(rows.len());
+            rows.iter().map(|p| {
+                if !p.as_arr().is_some_and(|pair| pair.len() == 2) { return Err(SyncError::new("invalid file listing row")); }
+                let name = p.at(0).as_str().ok_or_else(|| SyncError::new("invalid file name"))?;
+                let valid = match kind { Kind::Assets => is_asset_key(name), Kind::Inlays => is_inlay_name(name) };
+                if !valid || !seen.insert(name) { return Err(SyncError::new("invalid or duplicate sync file")); }
+                let size = p.at(1).as_f64().filter(|n| n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(n))
+                    .ok_or_else(|| SyncError::new("invalid file length"))?;
+                Ok((name.to_owned(), size as u64))
+            }).collect()
         };
-        Listing { repairs_empty: v.get("repairsEmpty").as_bool() == Some(true), assets: pairs(v.get("assets")), inlays: pairs(v.get("inlays")) }
+        Ok(Listing { repairs_empty: v.get("repairsEmpty").as_bool() == Some(true), assets: pairs(Kind::Assets)?, inlays: pairs(Kind::Inlays)? })
     }
 }
 
 /// `{assets: {key: bytes}, inlays: {name: bytes}}` (one kind per batch).
 pub type Payload = Vec<(String, Bytes)>;
+
+pub(super) fn payload_of(body: &Value, kind: Kind) -> Result<Payload, SyncError> {
+    if !body.as_obj().is_some_and(|o| !o.has_duplicate_keys()) { return Err(SyncError::new("invalid sync file envelope")); }
+    let data = body.get(kind.name());
+    if data.is_undefined() { return Ok(Vec::new()); }
+    let obj = data.as_obj().filter(|o| !o.has_duplicate_keys())
+        .ok_or_else(|| SyncError::new("invalid sync file payload"))?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (name, data) in obj.iter() {
+        let valid = match kind { Kind::Assets => is_asset_key(name.as_str()), Kind::Inlays => is_inlay_name(name.as_str()) };
+        if !valid { return Err(SyncError::new("invalid sync file name")); }
+        out.push((name.to_string(), bytes_of(data).ok_or_else(|| SyncError::new("invalid sync file body"))?));
+    }
+    Ok(out)
+}
 
 pub fn payload_to_value(kind: Kind, items: &Payload) -> Value {
     let mut inner = Obj::new();
@@ -98,7 +124,8 @@ pub fn bytes_of(v: &Value) -> Option<Bytes> {
     match v {
         Value::Bin(b) => Some(b.clone()),
         Value::Str(s) => Some(Bytes::copy_from_slice(s.as_bytes())),
-        Value::Arr(a) => Some(Bytes::from(a.iter().map(|x| x.as_f64().unwrap_or(0.0) as i64 as u8).collect::<Vec<u8>>())),
+        Value::Arr(a) => a.iter().map(|x| x.as_f64().filter(|n| n.fract() == 0.0 && (0.0..=255.0).contains(n)).map(|n| n as u8))
+            .collect::<Option<Vec<u8>>>().map(Bytes::from),
         _ => None,
     }
 }
@@ -184,12 +211,12 @@ pub fn batches(items: &[(String, u64)]) -> Vec<Vec<String>> {
     let mut current: Vec<String> = Vec::new();
     let mut bytes = 0u64;
     for (name, size) in items {
-        if !current.is_empty() && (bytes + size > MAX_BATCH_BYTES || current.len() >= MAX_BATCH_ITEMS) {
+        if !current.is_empty() && (bytes.saturating_add(*size) > MAX_BATCH_BYTES || current.len() >= MAX_BATCH_ITEMS) {
             result.push(std::mem::take(&mut current));
             bytes = 0;
         }
         current.push(name.clone());
-        bytes += size;
+        bytes = bytes.saturating_add(*size);
     }
     if !current.is_empty() {
         result.push(current);
@@ -272,7 +299,7 @@ pub async fn sync_blobs<L: BlobSide, R: BlobSide>(local: &L, remote: &R, on_prog
     let mut progress = Progress::default();
     for (_, _, items) in &plan {
         for (_, s) in items {
-            progress.total_bytes += s;
+            progress.total_bytes = progress.total_bytes.saturating_add(*s);
             progress.total_files += 1;
         }
     }
@@ -296,9 +323,15 @@ pub async fn sync_blobs<L: BlobSide, R: BlobSide>(local: &L, remote: &R, on_prog
             let mut payload = pending.take().unwrap_or_default();
             // A source truncated since listing must not create a new empty
             // target. Retry in the next pass, when we have a fresh listing.
-            payload.retain(|(name, bytes)| sizes.get(name.as_str()).is_some_and(|&size| size == 0 || !bytes.is_empty()));
+            // Accept only one exact-size response for each name in *this*
+            // request. A truncated nonempty write cannot be repaired later
+            // by the missing-only protocol.
+            let mut requested: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+            let received = payload.len();
+            payload.retain(|(name, bytes)| requested.remove(name.as_str())
+                && sizes.get(name.as_str()) == Some(&(bytes.len() as u64)));
             let payload_len = payload.len() as u64;
-            if payload.len() < names.len() {
+            if received != payload.len() || payload.len() != names.len() {
                 counts.incomplete = true;
             }
             let write = async {
@@ -319,14 +352,15 @@ pub async fn sync_blobs<L: BlobSide, R: BlobSide>(local: &L, remote: &R, on_prog
                 None => (write.await?, None),
             };
             pending = next_payload;
-            counts.incomplete |= written < payload_len;
+            if written > payload_len { return Err(SyncError::new("invalid file write count")); }
+            counts.incomplete |= written != payload_len;
             if *pull {
                 counts.pulled += written;
             } else {
                 counts.pushed += written;
             }
             for n in names {
-                progress.bytes += sizes.get(n.as_str()).copied().unwrap_or(0);
+                progress.bytes = progress.bytes.saturating_add(sizes.get(n.as_str()).copied().unwrap_or(0));
             }
             progress.files += names.len() as u64;
             on_progress(progress);
@@ -339,6 +373,25 @@ pub async fn sync_blobs<L: BlobSide, R: BlobSide>(local: &L, remote: &R, on_prog
 mod retry_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn rejects_malformed_lengths_duplicate_rows_and_invalid_payloads() {
+        for json in [
+            r#"{}"#,
+            r#"{"assets":[["assets/a",-1]],"inlays":[]}"#,
+            r#"{"assets":[["assets/a",0.5]],"inlays":[]}"#,
+            r#"{"assets":[["assets/a",1],["assets/a",2]],"inlays":[]}"#,
+            r#"{"assets":[["assets/a",1,2]],"inlays":[]}"#,
+            r#"{"assets":[],"inlays":[["../file",2]]}"#,
+        ] {
+            let v = crate::jsjson::parse(json.as_bytes()).unwrap();
+            assert!(Listing::from_value(&v).is_err(), "{json}");
+        }
+        let invalid = crate::jsjson::parse(br#"{"assets":{"assets/x":null}}"#).unwrap();
+        assert!(payload_of(&invalid, Kind::Assets).is_err());
+        let invalid = crate::jsjson::parse(br#"{"inlays":42}"#).unwrap();
+        assert!(payload_of(&invalid, Kind::Inlays).is_err());
+    }
 
     #[tokio::test]
     async fn retries_transient_offline_errors_and_stops_on_fatal() {
@@ -417,6 +470,38 @@ mod retry_tests {
     }
 
     #[tokio::test]
+    async fn a_truncated_batch_never_leaves_a_nonempty_partial_file_behind() {
+        struct Interrupted;
+        impl BlobSide for Interrupted {
+            async fn list(&self) -> Result<Listing, SyncError> {
+                let items = |prefix: &str| ["cut", "missing", "valid"].iter().map(|n| (format!("{prefix}{n}.png"), 5)).collect();
+                Ok(Listing { repairs_empty: true, assets: items("assets/"), inlays: items("") })
+            }
+            async fn read(&self, kind: Kind, _: Vec<String>) -> Result<Payload, SyncError> {
+                let prefix = if kind == Kind::Assets { "assets/" } else { "" };
+                Ok(vec![
+                    (format!("{prefix}cut.png"), Bytes::from_static(b"sh")),
+                    (format!("{prefix}other.png"), Bytes::from_static(b"other")),
+                    (format!("{prefix}valid.png"), Bytes::from_static(b"valid")),
+                ])
+            }
+            async fn write(&self, _: Kind, _: Payload) -> Result<u64, SyncError> { panic!("unexpected push") }
+        }
+        let local = LocalBlobs { kv: Arc::new(Kv::open_in_memory(1 << 20).unwrap()), save_dir: temp_save_dir("cut") };
+        let result = sync_blobs(&local, &Interrupted, &|_| {}).await.unwrap();
+        assert!(result.incomplete);
+        assert_eq!(result.pulled, 2);
+        assert_eq!(local.kv.get("assets/valid.png").unwrap().unwrap(), b"valid");
+        let inlays = local.save_dir.join("inlays");
+        assert_eq!(std::fs::read(inlays.join("valid.png")).unwrap(), b"valid");
+        for n in ["cut", "missing", "other"] {
+            assert!(local.kv.get(&format!("assets/{n}.png")).unwrap().is_none());
+            assert!(!inlays.join(format!("{n}.png")).exists());
+        }
+        let _ = std::fs::remove_dir_all(local.save_dir);
+    }
+
+    #[tokio::test]
     async fn sync_blobs_avoids_endless_retry_on_legacy_151_peer_without_masking_incomplete() {
         use std::collections::HashMap;
         use std::sync::Mutex;
@@ -473,8 +558,8 @@ mod retry_tests {
         assert_eq!(batches[0], vec!["assets/new.png"]);
         let listing = peer_ok.list().await.unwrap().to_value();
         assert!(!listing.has("repairsEmpty"));
-        assert!(!Listing::from_value(&listing).repairs_empty);
-        assert!(Listing::from_value(&local.list().await.unwrap().to_value()).repairs_empty);
+        assert!(!Listing::from_value(&listing).unwrap().repairs_empty);
+        assert!(Listing::from_value(&local.list().await.unwrap().to_value()).unwrap().repairs_empty);
 
         // Case 2: Incomplete absent write must NOT be masked even alongside legacy 0-byte rows.
         let peer_drop = Legacy151Peer { assets: Mutex::new(init), write_batches: Mutex::new(Vec::new()), drop_absent_writes: true };
