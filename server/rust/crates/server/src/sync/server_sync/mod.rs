@@ -191,6 +191,11 @@ struct Vol {
     presence: handoff::Screens,
     /// The selected address, token, and cancellation handle for each pending long poll.
     watching: HashMap<String, (String, String, tokio::task::AbortHandle)>,
+    /// One bounded recovery task per previously live connection.
+    reconnecting: HashMap<String, tokio::task::AbortHandle>,
+    /// An OS network-online event may overtake a delayed retry.
+    network_restored: bool,
+    pending_chats: HashMap<String, Arc<session::PendingChats>>,
     /// Matching (owner, counter) only, never transferable to the next switch.
     received: Option<handoff::Ticket>,
     /// A proxy can accept a watch and buffer it beyond the switch deadline.
@@ -261,9 +266,11 @@ pub struct Sync {
 impl Drop for Sync {
     fn drop(&mut self) {
         self.lan.disable();
-        for (_, (_, _, task)) in self.vol.lock_or_recover().watching.drain() {
+        let mut vol = self.vol.lock_or_recover();
+        for (_, (_, _, task)) in vol.watching.drain() {
             task.abort();
         }
+        for (_, task) in vol.reconnecting.drain() { task.abort(); }
     }
 }
 
@@ -351,6 +358,7 @@ impl Sync {
             for (_, (_, _, task)) in vol.watching.drain() {
                 task.abort();
             }
+            for (_, task) in vol.reconnecting.drain() { task.abort(); }
             prev
         };
         {
@@ -493,7 +501,10 @@ impl Sync {
         drop(vol);
         if let Some(map) = peers.as_obj() {
             for (pid, peer) in map.iter() {
-                if !force && self.vol.lock_or_recover().watching.contains_key(pid.as_str()) { continue; }
+                if !force {
+                    let v = self.vol.lock_or_recover();
+                    if v.watching.contains_key(pid.as_str()) || v.reconnecting.contains_key(pid.as_str()) { continue; }
+                }
                 let peer = peer.clone();
                 let s = self.me();
                 tokio::spawn(async move {
@@ -753,6 +764,7 @@ mod chat_blocks;
 mod projected;
 mod remote;
 mod connect;
+mod reconnect;
 mod handoff;
 mod home_delta;
 mod draft;

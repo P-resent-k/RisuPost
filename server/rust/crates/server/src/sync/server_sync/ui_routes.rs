@@ -115,6 +115,9 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
                             e.set(k, v.clone());
                         }
                     }
+                    if paused.is_none() && vol.reconnecting.contains_key(pid) {
+                        e.set("reconnecting", Value::Bool(true));
+                    }
                     e
                 })
                 .collect()
@@ -332,6 +335,8 @@ pub(super) async fn peers_delete(Extension(r): Extension<SyncRef>, Path(id): Pat
     s.cache.lock_or_reset().exchange.forget(&id);
     let mut vol = s.vol.lock_or_recover();
     if let Some((_, _, task)) = vol.watching.remove(&id) { task.abort(); }
+    if let Some(task) = vol.reconnecting.remove(&id) { task.abort(); }
+    vol.pending_chats.remove(&id);
     vol.verified.remove(&id);
     vol.activity.forget(&id);
     vol.files_settled.remove(&id);
@@ -618,6 +623,7 @@ pub(super) async fn presence(Extension(r): Extension<SyncRef>, req: Request) -> 
     };
     if (network_online || retry) && !paused {
         s.resume_offline_search();
+        if network_online { s.vol.lock_or_recover().network_restored = true; }
     }
     let halted = s.is_offline_halted();
     let saved = flushed && body.get("saved").as_bool() == Some(true);

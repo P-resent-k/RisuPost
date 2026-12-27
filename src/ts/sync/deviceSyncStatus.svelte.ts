@@ -15,6 +15,7 @@ export type SyncPeer = {
     // paused: that device rests. waiting: a question about it waits for an answer.
     // standby: automatic sync waits until both devices are on home or sync (screens).
     state: 'idle' | 'offline' | 'error' | 'paused' | 'waiting' | 'standby',
+    reconnecting?: boolean,
     pendingFirstSync?: 'adopt-remote' | 'adopt-local' | 'merge-local' | 'merge-remote' | null,
     screens?: { here: ScreenState, there: ScreenState },
     lastSyncAt?: number, lastError?: string | null,
@@ -363,7 +364,8 @@ export function summarizeDeviceSync(status: SyncStatus | null, unreachable: bool
     }
     if (unreachable) return 'offline'
     if (status.peers.some(peer => peer.state === 'error' || peer.lastReport?.conflictCount || peer.lastReport?.diverged || peer.lastReport?.skipped?.length)) return 'problem'
-    // Retries against unreachable devices also count as syncing; they stay offline.
+    if (status.peers.some(peer => peer.reconnecting)) return 'syncing'
+    // Ordinary background checks against unreachable devices stay offline.
     if (status.peers.every(peer => peer.state === 'offline' || peer.state === 'paused')) return 'offline'
     if (status.syncing) return 'syncing'
     if (status.peers.some(peer => peer.state === 'standby') || status.inbound?.some(device => device.standby)) return 'standby'
@@ -376,7 +378,7 @@ export function summarizeDeviceSync(status: SyncStatus | null, unreachable: bool
  * device (there) or a screen of this one (here) is busy or not open.
  */
 export function standbyReason(status: SyncStatus | null): { peerName: string, side: 'here' | 'there', why: 'busy' | 'none' } | null {
-    const peer = status?.peers.find(p => p.state === 'standby')
+    const peer = status?.peers.find(p => p.state === 'standby' && !p.reconnecting)
     const inbound = peer ? undefined : status?.inbound?.find(device => device.standby)
     if (!peer && !inbound) return null
     const peerName = peer ? (peer.name || peer.url) : (inbound!.name || inbound!.id)

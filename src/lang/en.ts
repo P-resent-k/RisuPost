@@ -2350,6 +2350,7 @@ export const languageEnglish = {
         devices: "Paired devices",
         noDevices: "No devices are paired yet.",
         stateOffline: "Not reachable right now. Changes will sync when it is.",
+        stateReconnecting: "Connection interrupted. Reconnecting automatically. You can leave the chat open.",
         stateError: "Sync failed",
         stateWaiting: "Waiting for the first sync",
         stateSynced: "Synced",

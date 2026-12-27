@@ -2518,6 +2518,7 @@ export const languageKorean = {
     devices: "등록된 기기",
     noDevices: "아직 등록된 기기가 없습니다.",
     stateOffline: "지금은 연결되지 않습니다. 연결되면 변경 사항을 동기화합니다.",
+    stateReconnecting: "연결이 잠시 끊겨 다시 연결하고 있습니다. 대화방을 닫지 않아도 됩니다.",
     stateError: "동기화 실패",
     stateWaiting: "첫 동기화 대기 중",
     stateSynced: "동기화됨",

@@ -161,6 +161,8 @@ impl Sync {
             vol.status.remove(pid);
             vol.activity.forget(pid);
             vol.verified.remove(pid);
+            vol.pending_chats.remove(pid);
+            if let Some(task) = vol.reconnecting.remove(pid) { task.abort(); }
         }
         self.resume_offline_search();
         self.notify_ui();
@@ -452,6 +454,7 @@ impl Sync {
             }),
             auto: if auto { Some(self.change_margin()) } else { None },
             send_only,
+            pending_chats: Some(self.vol.lock_or_recover().pending_chats.entry(id.to_owned()).or_default().clone()),
             ready: if auto {
                 let me4 = self.me();
                 Some(Arc::new(move || {
@@ -600,6 +603,14 @@ impl Sync {
 
     /// One pass over every paired device; never fails. Concurrent callers share the pass.
     pub(super) fn sync_all(&self) -> Shared<BoxFuture<'static, Value>> {
+        self.start_pass(false)
+    }
+
+    pub(super) fn sync_background(&self) -> Shared<BoxFuture<'static, Value>> {
+        self.start_pass(true)
+    }
+
+    fn start_pass(&self, background: bool) -> Shared<BoxFuture<'static, Value>> {
         let mut running = self.running.lock_or_recover();
         if let Some(r) = running.as_ref() {
             return r.clone();
@@ -615,7 +626,12 @@ impl Sync {
                 if let Some(o) = peers.as_obj() {
                     // Overlap only the small GETs. The shared database, undo
                     // point, progress and merge bases still have one writer.
-                    let inputs: Vec<_> = o.iter().map(|(pid, peer)| (pid.clone(), peer.clone())).collect();
+                    let inputs: Vec<_> = {
+                        let mut v = me.vol.lock_or_recover();
+                        let restored = std::mem::take(&mut v.network_restored);
+                        o.iter().filter(|(pid, _)| !background || restored || !v.reconnecting.contains_key(pid.as_str()))
+                            .map(|(pid, peer)| (pid.clone(), peer.clone())).collect()
+                    };
                     let total_peers = inputs.len();
                     ran_any_peer = total_peers > 0;
                     let mut any_reachable = false;
@@ -632,6 +648,10 @@ impl Sync {
                             aborted_early = true;
                             break;
                         }
+                        if matches!(&probe, Err(e) if e.offline && e.code.as_deref() != Some("OTHER_DEVICE")) {
+                            let url = peer.get("url").as_str().unwrap_or("");
+                            me.retry_link(&pid, me.remote_for(&peer, url), None);
+                        }
                         let r = me.sync_connected(peer, false, Some(probe)).await;
                         match &r {
                             Ok(_) => any_reachable = true,
@@ -647,7 +667,7 @@ impl Sync {
                             // boot/Wi-Fi delays never permanently kill auto-sync.
                             let should_halt = {
                                 let mut vol = me.vol.lock_or_recover();
-                                if vol.resume_epoch == started_epoch {
+                                if vol.resume_epoch == started_epoch && vol.reconnecting.is_empty() {
                                     vol.offline_strikes = vol.offline_strikes.saturating_add(1);
                                     vol.offline_strikes >= 3
                                 } else {

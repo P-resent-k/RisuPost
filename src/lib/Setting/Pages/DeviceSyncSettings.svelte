@@ -212,7 +212,7 @@
             pendingAsyncPair = null;
             return;
         }
-        if (status.syncing || progress?.peerId === tracked.peerId) return;
+        if (status.syncing || peer.reconnecting || progress?.peerId === tracked.peerId) return;
         if (!peer.pendingFirstSync && peer.lastSyncAt && peer.state === "idle") {
             const localChanged =
                 (typeof status.dataEpoch === "number" && status.dataEpoch > tracked.initialEpoch) ||
@@ -710,6 +710,7 @@
 
     function describePeerState(peer: Peer) {
         if (progress?.peerId === peer.id) return describeProgress(progress);
+        if (peer.reconnecting) return text.stateReconnecting;
         if (peer.state === "offline") return text.stateOffline;
         if (peer.state === "paused") return text.statePaused;
         if (peer.state === "waiting") return text.stateAsking;
@@ -795,7 +796,7 @@
                             <div class="flex-1 basis-48 min-w-0">
                                 <div class="flex items-center gap-2">
                                     <span
-                                        class="inline-block w-2 h-2 rounded-full shrink-0 {activeProgress
+                                        class="inline-block w-2 h-2 rounded-full shrink-0 {activeProgress || peer.reconnecting
                                             ? 'bg-primary animate-pulse'
                                             : peer.state === 'error'
                                               ? 'bg-draculared'

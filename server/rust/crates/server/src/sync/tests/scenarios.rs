@@ -791,6 +791,66 @@ async fn saved_open_chat_is_one_way_on_either_side_and_never_resolves_conflicts(
 }
 
 #[tokio::test]
+async fn interrupted_open_chat_recovers_only_the_exact_received_content_on_either_side() {
+    use super::super::reconcile::Side;
+    struct LostReply<'a>(&'a Dev<MemoryHost>, bool);
+    impl SyncSide for LostReply<'_> {
+        async fn index(&self) -> Result<IndexResult, SyncError> { self.0.index().await }
+        async fn entities(&self, ids: Vec<String>) -> Result<IndexMap<String, Value>, SyncError> {
+            self.0.entities(ids).await
+        }
+        async fn apply(&self, change: Change) -> Result<ApplyResult, SyncError> {
+            let result = self.0.apply(change).await?;
+            if self.1 { return Err(SyncError::offline("apply reply was lost")); }
+            Ok(result)
+        }
+        async fn set_base(&self, _: &str, _: Arc<Base>) -> Result<(), SyncError> {
+            Err(SyncError::offline("missing receipt"))
+        }
+    }
+    for (source, lose_apply) in [(Side::Local, false), (Side::Local, true), (Side::Remote, false)] {
+        for edit_receiver in [false, true] {
+            let clock: Clock = Arc::new(AtomicI64::new(1000));
+            let (a, b) = paired(&clock).await;
+            let (sender, receiver) = if source == Side::Local { (&a, &b) } else { (&b, &a) };
+            let id = b.index().await.unwrap().device_id;
+            let original = a.get_base(&id).await.unwrap();
+            let opts = SyncOpts {
+                auto: Some(5000.), send_only: Some(source), pending_chats: Some(Arc::default()),
+                ready: Some(Arc::new(|| true)), ..Default::default()
+            };
+            let append = |d: &Dev<MemoryHost>, text: &str| {
+                d.edit(&["characters", "0", "chats", "0", "message"], |m| {
+                    push(m, jsobj! {"role" => "user", "data" => text})
+                });
+            };
+            clock.store(2000, Ordering::SeqCst);
+            append(sender, "first");
+            assert!(sync_once(&a, &LostReply(&b, lose_apply), &opts).await.unwrap_err().offline);
+            assert_eq!(a.get_base(&id).await.unwrap(), original, "never advance the durable base without a receipt");
+            assert!(same(&a, &b));
+            clock.store(3000, Ordering::SeqCst);
+            append(sender, "second");
+            if edit_receiver { append(receiver, "independent edit"); }
+            let before = (s(&sender.db()), s(&receiver.db()));
+            let retry = sync_once(&a, &b, &opts).await;
+            if edit_receiver {
+                assert_eq!(retry.unwrap_err().code.as_deref(), Some("SYNC_NOT_READY"));
+                assert_eq!((s(&sender.db()), s(&receiver.db())), before);
+                assert_eq!(a.get_base(&id).await.unwrap(), original);
+            } else {
+                let report = done(retry.unwrap());
+                assert!(report.conflicts.is_empty());
+                assert_eq!(report.pushed + report.pulled, 1);
+                assert_eq!(s(&sender.db()), before.0);
+                assert!(same(&a, &b));
+                assert_ne!(a.get_base(&id).await.unwrap(), original);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn refuses_to_write_when_the_screens_say_no() {
     let clock: Clock = Arc::new(AtomicI64::new(1000));
     let (a, b) = paired(&clock).await;

@@ -157,8 +157,9 @@ impl Sync {
     /// One cancellable watch per outgoing pairing. Never retain the server
     /// across a network wait. Resume via ordinary version checks on failure.
     pub(super) fn watch_peer(&self, id: &str, remote: &Remote, revision: Option<u64>) {
-        let Some(mut last) = revision else { return };
         let mut v = self.vol.lock_or_recover();
+        if let Some(task) = v.reconnecting.remove(id) { task.abort(); }
+        let Some(mut last) = revision else { return };
         if let Some((url, tok, task)) = v.watching.get(id) {
             if url == &remote.url && tok == &remote.token && !task.is_finished() { return; }
             task.abort();
@@ -173,6 +174,7 @@ impl Sync {
             #[derive(Clone, Copy)]
             enum Mode { Probe, Watch, Poll(Instant) }
             let mut mode = Mode::Probe;
+            let mut established = false;
             loop {
                 let start = Instant::now();
                 let was_probe = matches!(mode, Mode::Probe);
@@ -184,10 +186,18 @@ impl Sync {
                         .filter(|&n| n != last || start.elapsed() >= Duration::from_secs(1)),
                     Mode::Poll(_) => match other.revision().await {
                         Ok(n) => Some(n),
-                        Err(_) => break, // unreachable or unpaired, return to the normal reconnect interval
+                        Err(e) => {
+                            if established && e.offline {
+                                if let Some(s) = weak.upgrade() {
+                                    s.retry_link(&pid, other.clone(), Some(tokio::task::id()));
+                                }
+                            }
+                            break;
+                        }
                     },
                 };
                 if let Some(next) = update {
+                    established = true;
                     if next != last {
                         last = next;
                         let Some(s) = weak.upgrade() else { return };
@@ -212,7 +222,10 @@ impl Sync {
                 // The watch and the pass share the same bounded identity
                 // lease. A wake after each save need not repeat /hello.
                 if !was_probe && !other.url.starts_with("https://") && !s.warm_path(&pid, &other.url) {
-                    if other.identify(&pid).await.is_err() {
+                    if let Err(e) = other.identify(&pid).await {
+                        if established && e.offline && e.code.as_deref() != Some("OTHER_DEVICE") {
+                            s.retry_link(&pid, other.clone(), Some(tokio::task::id()));
+                        }
                         break;
                     }
                     s.vol.lock_or_recover().verified.insert(pid.clone(), (other.url.clone(), Instant::now()));

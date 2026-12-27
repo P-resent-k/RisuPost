@@ -129,7 +129,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
                 continue;
             }
             if has_peers {
-                let f = s.sync_all();
+                let f = s.sync_background();
                 drop(s);
                 f.await;
             }
@@ -161,7 +161,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
             // This pass starts after the queued signals. A new wake during
             // the pass still gets its own follow-up.
             let _ = wake.notified().now_or_never();
-            s.sync_all().await;
+            s.sync_background().await;
         }
     });
     // Entering standby must interrupt the long idle sleep. A blocked or
@@ -186,7 +186,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             let Some(s) = weak.upgrade() else { break };
             if s.poll_standby() {
-                let f = s.sync_all();
+                let f = s.sync_background();
                 drop(s);
                 f.await;
             }
@@ -213,7 +213,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
             tokio::time::sleep(Duration::from_millis(poll)).await;
             let Some(s) = weak.upgrade() else { break };
             if !s.is_offline_halted() && !s.vol.lock_or_recover().questions.is_empty() {
-                let f = s.sync_all();
+                let f = s.sync_background();
                 drop(s);
                 f.await;
             }
@@ -233,7 +233,7 @@ pub(super) fn start(sync: &Arc<Sync>) {
         // Let the initial cold-boot /api/read claim the storage queue first
         // before starting background peer synchronization.
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let f = s.sync_all();
+        let f = s.sync_background();
         drop(s);
         f.await;
     });

@@ -14,6 +14,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 mod plan;
+mod pending;
+pub use pending::PendingChats;
 
 pub const MAX_ATTEMPTS: u32 = 4;
 pub const FIRST_SYNC_MODES: [&str; 4] = ["adopt-remote", "adopt-local", "merge-local", "merge-remote"];
@@ -85,6 +87,7 @@ pub struct SyncOpts<'a> {
     /// An open chat offered a saved snapshot. Never write back to that side,
     /// even if a retry computes a different plan.
     pub send_only: Option<Side>,
+    pub pending_chats: Option<Arc<PendingChats>>,
     /// Asked right before each side writes (this side directly, the other
     /// through apply's requireReady); false aborts with SYNC_NOT_READY.
     pub ready: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -106,6 +109,7 @@ impl<'a> Default for SyncOpts<'a> {
             stopped: Arc::new(|| false),
             auto: None,
             send_only: None,
+            pending_chats: None,
             ready: None,
             clock: None,
         }
@@ -212,10 +216,20 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     // Re-pairing after explicitly forgetting a device can leave the old
     // base on disk. A pending first-sync choice always starts a new pairing.
     let original_base = if opts.first_sync.is_some() { None } else { local.get_base(&ri.device_id).await? };
+    let pending = opts.pending_chats.as_ref().filter(|_| {
+        opts.auto.is_some() && !opts.ask && opts.decision.is_none() && opts.first_sync.is_none()
+    });
     let policy = plan::Policy::from(opts);
     let action = {
-        let (left, right, previous) = (li.clone(), ri.clone(), original_base.clone());
-        tokio::task::spawn_blocking(move || plan::compare(&left, &right, previous.as_deref(), &policy))
+        let (left, right, mut previous) = (li.clone(), ri.clone(), original_base.clone());
+        let retry = pending.cloned().zip(opts.send_only);
+        tokio::task::spawn_blocking(move || {
+            if let (Some((receipts, source)), Some(base)) = (retry, previous.as_mut()) {
+                let (from, to) = if source == Side::Local { (&left, &right) } else { (&right, &left) };
+                receipts.compare_from(source, base, &from.entries, &to.entries);
+            }
+            plan::compare(&left, &right, previous.as_deref(), &policy)
+        })
             .await.map_err(|e| SyncError::new(e.to_string()))??
     };
     let plan::Transfer { plan, need_local, need_remote, clock } = match action {
@@ -391,6 +405,13 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
     }
     let mut remote_after_write = None;
     let mut local_after_write = None;
+    if let (Some(receipts), Some(source), Some(base)) = (pending, opts.send_only, original_base.as_deref()) {
+        if source == Side::Local && remote_wrote {
+            receipts.offered(source, base, &li.entries, &ri.entries, to_remote.keys());
+        } else if source == Side::Remote && local_wrote {
+            receipts.offered(source, base, &ri.entries, &li.entries, to_local.keys());
+        }
+    }
     if remote_wrote {
         let remote_change = Change {
             expect: expectation(&ri.entries, &to_remote, &remove_remote),
@@ -456,6 +477,7 @@ async fn attempt_sync<L: LocalSide, R: SyncSide>(local: &L, remote: &R, opts: &S
         stop_if_resting()?;
         local.set_base(&remote_after.device_id, agreed).await?;
     }
+    if let Some(receipts) = &opts.pending_chats { receipts.clear(); }
 
     // Names for the history: what was settled which way, in words.
     let mut names = IndexMap::new();
