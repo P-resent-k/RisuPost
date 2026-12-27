@@ -5,7 +5,7 @@ import json
 import unittest
 from zipfile import ZipFile
 
-from verify_web import check_apk, check_web
+from verify_web import check_apk, check_web, linux_web_arch
 
 
 def archive(entries):
@@ -24,6 +24,14 @@ def screen(version="1.0.0", prefix="dist/", code="const dependency = '1.0.0';"):
 
 
 class WebPackageTest(unittest.TestCase):
+    def test_linux_web_launcher_architecture(self):
+        elf = b'\x7fELF\x02\x01' + bytes(12)
+        self.assertEqual(linux_web_arch(elf + b'\xb7\0'), 'arm64')
+        self.assertEqual(linux_web_arch(elf + b'>\0'), 'x64')
+        for header in (b'MZ', elf, elf + b'\0\0', bytes(18) + b'\xb7\0'):
+            with self.assertRaises(ValueError):
+                linux_web_arch(header)
+
     def test_checks_identity_and_content_across_layouts(self):
         raw = screen()
         digest = hashlib.sha256(raw).hexdigest()[:16]

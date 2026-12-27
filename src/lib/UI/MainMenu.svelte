@@ -2,6 +2,8 @@
     import { standaloneWeb } from "src/ts/web/standalone"
     import WebGuide from "src/lib/Web/WebGuide.svelte"
     import WebStatus from "src/lib/Web/WebStatus.svelte"
+    import WebVersion from 'src/lib/Web/WebVersion.svelte'
+    import { webSession } from 'src/ts/web/personal.svelte'
     import AssistantButton from '../PostTools/AssistantButton.svelte'
     import { DBState } from 'src/ts/stores.svelte';
     import { openCharacterManager } from "src/ts/stores.svelte";
@@ -27,7 +29,11 @@
       <Title />
       <AssistantButton />
       <!-- RisuPost's own version; the PocketRisu base (package.json) small after it. -->
-      <h3 class="text-textcolor2 mt-1">v{risupostVer} <span class="text-xs opacity-70">· PocketRisu {getVersionString()}</span></h3>
+      {#if webSession.personal}
+        <WebVersion />
+      {:else}
+        <h3 class="text-textcolor2 mt-1">v{risupostVer} <span class="text-xs opacity-70">· PocketRisu {getVersionString()}</span></h3>
+      {/if}
       {#if appUpdate.status?.available}
         <!-- RisuPost in-app update (src/ts/native/appUpdate.svelte.ts). -->
         <button class="mt-1.5 px-3 py-1 rounded-full text-sm font-medium transition-colors bg-green-900/30 text-green-400 border border-green-800/50 hover:bg-green-900/50" data-app-update-badge onclick={openAppUpdateDialog}>{language.appUpdate.badge(appUpdate.status.available.version)}</button>

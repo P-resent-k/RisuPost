@@ -19,6 +19,7 @@ import {
     type GenerationPhase, type GenerationRecord,
 } from './generationSummary'
 import { notificationState, notify, patchNotification } from './center.svelte'
+import { notificationGroup } from './model'
 import { countReply, phaseFromCounts, ReplyCounter, type ReplyCounts } from './replyCounter'
 import { UpstreamReplyReader, type UpstreamCounts } from './upstreamReply'
 import { awaitedProviderGenerations, isInAwaitedPluginHook } from '../process/generationState'
@@ -209,11 +210,16 @@ export interface GenerationStartInfo {
     abortSignal?: AbortSignal
 }
 
+function needsReplyTracking(): boolean {
+    const { generationCard, kinds: { generation, generationError } } = notificationState.settings
+    return generationCard || generation.record || generation.toast || generationError.record || generationError.toast
+}
+
 /** sendChat began (before the prompt is built): the card says "preparing". */
 export function trackGenerationPrepare(info: Omit<GenerationStartInfo, 'model' | 'inputTokens'>): void {
     try {
         const mobileNotice = mobileShell() && replyAlerts(stores.DBState?.db, true)
-        if (!notificationState.settings.generationCard && !notificationState.settings.kinds.generation.record && !mobileNotice) return
+        if (!mobileNotice && !needsReplyTracking()) return
         if (mobileNotice) askReplyPermission()
         void startTracker()
         const now = Date.now()
@@ -263,7 +269,7 @@ export function trackGenerationReceived(generationId: string): void {
 export function trackGenerationStart(info: GenerationStartInfo): void {
     try {
         const mobileNotice = mobileShell() && replyAlerts(stores.DBState?.db, true)
-        if (!notificationState.settings.generationCard && !notificationState.settings.kinds.generation.record && !mobileNotice) return
+        if (!mobileNotice && !needsReplyTracking()) return
         void startTracker()
         const now = Date.now()
         const prev = live.get(info.generationId)
@@ -355,7 +361,15 @@ function finish(l: Live, phase: Extract<GenerationPhase, 'done' | 'failed' | 'ab
     if (!settings.generationCard) l.expireAt = now
     // A stopped reply is the user's own action: no notification.
     if (phase !== 'aborted') {
-        const row = notify(buildNotice(l.rec), { toast: !settings.generationCard })
+        const notice = buildNotice(l.rec)
+        // The live card normally becomes the completion toast. Respect
+        // each outcome's popup preference without hiding in-flight progress.
+        if (!settings.kinds[notificationGroup(notice)].toast) {
+            l.hidden = true
+            l.held = false
+            l.expireAt = now
+        }
+        const row = notify(notice, { toast: !settings.generationCard })
         l.notificationId = row?.id
     }
     publish()

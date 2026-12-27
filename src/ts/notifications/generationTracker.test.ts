@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { writable } from 'svelte/store'
 
 // The tracker's app wiring, reduced to what these tests drive.
-vi.mock('./center.svelte', () => ({
-    notificationState: { settings: { generationCard: true, generationDetail: 'brief', kinds: { generation: { record: true } } } },
-    notify: () => ({ id: 'n1' }),
+vi.mock('./center.svelte', async () => ({
+    notificationState: { settings: (await import('./model')).defaultNotificationSettings() },
+    notify: vi.fn(() => ({ id: 'n1' })),
     patchNotification: () => {},
 }))
 vi.mock('../../lang', () => ({ language: { notifications: new Proxy({}, { get: (_t, k) => k === 'genDone' ? '완료' : k === 'genWords' ? (n: string) => n + '단어' : (...a: unknown[]) => a.join(' ') }), risuHome: {} } }))
@@ -14,6 +14,8 @@ vi.mock('../tokenizer', () => ({ encodeWithTokenizer: async () => [] }))
 vi.mock('../model/usagePricingCatalog', () => ({ peekUsagePriceTable: async () => null }))
 
 import { generationStates, runAwaitedPluginHook } from '../process/generationState'
+import { notificationState, notify } from './center.svelte'
+import { defaultNotificationSettings } from './model'
 import {
     generationCards, noticeBody, startTracker, systemNoticeBody, tapProviderResponse, trackGenerationChunk, trackGenerationReceived, trackGenerationResponse, trackGenerationStart,
 } from './generationTracker.svelte'
@@ -27,6 +29,8 @@ beforeEach(async () => {
 afterEach(() => {
     generationStates.set(new Map())
     vi.advanceTimersByTime(20_000)
+    notificationState.settings = defaultNotificationSettings()
+    vi.mocked(notify).mockClear()
     vi.useRealTimers()
 })
 
@@ -42,6 +46,34 @@ function generationStatesValue(): Map<string, any> {
 }
 
 describe('generation card phases and words', () => {
+    it('hides a muted result but keeps live progress and independent error cards', () => {
+        notificationState.settings.kinds.generation.toast = false
+        begin('muted')
+        expect(card('muted')?.phase).toBe('waiting')
+        generationStates.set(new Map())
+        expect(card('muted')).toBeUndefined()
+        expect(notify).toHaveBeenCalledWith(expect.objectContaining({ event: 'generation.done' }), { toast: false })
+        begin('error')
+        trackGenerationResponse('error', { type: 'fail', result: 'failure' })
+        expect(card('error')?.phase).toBe('failed')
+    })
+
+    it('still tracks errors and toast-only replies when progress and successful reply history are off', () => {
+        const settings = notificationState.settings
+        settings.generationCard = false
+        settings.kinds.generation.record = false
+        settings.kinds.generation.toast = false
+        begin('error-only')
+        trackGenerationResponse('error-only', { type: 'fail', result: 'failure' })
+        expect(notify).toHaveBeenCalledWith(expect.objectContaining({ event: 'generation.failed' }), { toast: true })
+        settings.kinds.generationError.record = false
+        settings.kinds.generationError.toast = false
+        settings.kinds.generation.toast = true
+        begin('toast-only')
+        generationStates.set(new Map())
+        expect(notify).toHaveBeenCalledWith(expect.objectContaining({ event: 'generation.done' }), { toast: true })
+    })
+
     it('streaming with thinking: waiting -> thinking -> responding -> done', () => {
         begin('g1')
         expect(card('g1')?.phase).toBe('waiting')

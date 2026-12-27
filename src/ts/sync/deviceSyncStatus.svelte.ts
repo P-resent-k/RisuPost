@@ -1,4 +1,5 @@
 import { standaloneWeb } from '../web/standalone'
+import { webHostInfo, webSession } from '../web/personal.svelte'
 // One shared reader of /api/sync/status for the whole page: the sidebar icon,
 // the device sync settings page and the "changes arrived" handling in
 // globalApi all read from here instead of polling on their own.
@@ -96,7 +97,7 @@ export type SyncSummary = 'none' | 'synced' | 'syncing' | 'offline' | 'problem' 
 /** Fired on window when a sync changed this device's data after this page loaded. */
 export { SYNC_DATA_ARRIVED_EVENT } from './dataEpoch'
 
-export const webSession = $state({ personal: false })
+export { webSession }
 const POLL_MS = 10_000
 const IDLE_POLL_MS = 60_000
 const QUESTION_POLL_MS = 3_000
@@ -177,7 +178,7 @@ export async function syncApi(path: string, body?: unknown, method = body === un
             || data.peers.some((peer: unknown) => !peer || typeof peer !== 'object')
             || (data.questions != null && !Array.isArray(data.questions))
             || (data.inbound != null && !Array.isArray(data.inbound))) throw Error('Invalid device status')
-        return { ok: true, status: res.status, data, raw, personal: res.headers?.get?.('x-risupost-web') === '1' }
+        return { ok: true, status: res.status, data, raw, host: webHostInfo(res.headers) }
     }
     const data = await res.json().catch(() => ({}))
     // A successful mutation invalidates a concurrent read. All waiters share
@@ -226,7 +227,7 @@ export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: n
                 }
                 if (!result.ok || !('raw' in result)) throw Error('Device server unavailable')
                 const status = result.data as SyncStatus
-                webSession.personal = result.personal
+                Object.assign(webSession, result.host)
                 lastStatusBody = result.raw
                 lastSuccess = Date.now()
                 deviceSyncState.status = status

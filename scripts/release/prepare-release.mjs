@@ -23,6 +23,7 @@
 //   node scripts/release/prepare-release.mjs --version 0.7.0 --notes notes.md
 //     [--win <setup.exe>] [--sig <setup.exe.sig>] [--apk-arm64 <apk>] [--apk-x86_64 <apk>]
 //     [--linux <artifact directory>] [--macos <artifact directory>] [--web-windows <zip>]
+//     [--web-linux-arm64 <tar.gz>]
 //     [--ios <artifact directory>] [--previous-apk <published ARM APK>]
 //     [--out <dir>] [--repo owner/name] [--allow-version-mismatch]
 //     [--desktop-zip src-tauri/bundle-root/app/dist.zip]
@@ -197,9 +198,9 @@ function main() {
         version, apkArm, apkX86, ...(a['desktop-zip'] ? ['--desktop-zip', a['desktop-zip']] : [])], { stdio: 'inherit' })
 
     const packages = new Map()
-    if (a.linux || a.macos || a['web-windows']) {
+    if (a.linux || a.macos || a['web-windows'] || a['web-linux-arm64']) {
         execFileSync(python, ['-B', path.join(repoRoot, 'scripts/release/verify_packages.py'), version,
-            ...['linux', 'macos', 'web-windows', 'desktop-zip'].flatMap(k => a[k] ? ['--' + k, a[k]] : [])], { stdio: 'inherit' })
+            ...['linux', 'macos', 'web-windows', 'web-linux-arm64', 'desktop-zip'].flatMap(k => a[k] ? ['--' + k, a[k]] : [])], { stdio: 'inherit' })
         if (a.macos) {
             const name = `RisuPost_${publicVersion}_macos_universal.dmg`
             packages.set(name, path.join(a.macos, name))
@@ -211,6 +212,7 @@ function main() {
             }
         }
         if (a['web-windows']) packages.set('RisuPost_' + publicVersion + '_web_windows_x64.zip', a['web-windows'])
+        if (a['web-linux-arm64']) packages.set('RisuPost_' + publicVersion + '_web_linux_arm64.tar.gz', a['web-linux-arm64'])
     }
 
     const ios = []

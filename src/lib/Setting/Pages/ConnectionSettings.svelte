@@ -13,6 +13,7 @@
     import BrowserServer from './BrowserServer.svelte'
     import PhoneConnection from './PhoneConnection.svelte'
     import ConnectionWizard from './ConnectionWizard.svelte'
+    import WebUpdateSettings from 'src/lib/Web/WebUpdateSettings.svelte'
 
     let { legacyPhone = false }: { legacyPhone?: boolean } = $props()
     const shell = appShellKind()
@@ -89,6 +90,7 @@
                 <strong>RisuPost Web</strong>
                 <button type="button" data-testid="web-logout" disabled={busy} onclick={logout}>{ko ? '로그아웃' : 'Sign out'}</button>
             </div>
+            <WebUpdateSettings />
         {/if}
         <ActiveDevice detail/>
         <ConnectionWizard onChooseMode={(m) => choose(m)} />

@@ -292,8 +292,29 @@ export function sanitizeNotifications(raw: unknown, limit = NOTIFICATION_LIMIT):
 
 export type GenerationCardDetail = 'brief' | 'detailed'
 
+// Keep the three original keys as the defaults for the more specific rules.
+// Filters in the panel still group related events together.
+export const NOTIFICATION_GROUPS = ['generation', 'generationError', 'sync', 'syncAlert', 'update', 'systemAlert', 'system'] as const
+export type NotificationGroup = typeof NOTIFICATION_GROUPS[number]
+export const RETENTION_MINUTES = [0, 1, 5, 30, 60, 1440, 10080] as const
+export interface NotificationRule {
+    record: boolean
+    badge: boolean
+    toast: boolean
+    /** Zero keeps the row until cleared or evicted by the list limit. */
+    retentionMinutes: number
+}
+
+export function notificationGroup(n: Pick<NotificationInput, 'kind' | 'event' | 'level'>): NotificationGroup {
+    const problem = n.level === 'warning' || n.level === 'error'
+    if (n.kind === 'generation') return problem || n.event === 'generation.failed' ? 'generationError' : 'generation'
+    if (n.kind === 'sync') return problem || n.event === 'sync.question' ? 'syncAlert' : 'sync'
+    if (n.event === 'system.appUpdate' || n.event === 'system.webUpdate') return 'update'
+    return problem ? 'systemAlert' : 'system'
+}
+
 export interface NotificationSettings {
-    kinds: Record<NotificationKind, { record: boolean, toast: boolean }>
+    kinds: Record<NotificationGroup, NotificationRule>
     /** How long a notice toast stays, in seconds. */
     toastSeconds: number
     /** Live "generating" card for every model. */
@@ -305,11 +326,12 @@ export const TOAST_SECONDS_MIN = 2
 export const TOAST_SECONDS_MAX = 30
 
 export function defaultNotificationSettings(): NotificationSettings {
+    const rule = (): NotificationRule => ({ record: true, badge: true, toast: true, retentionMinutes: 0 })
     return {
         kinds: {
-            generation: { record: true, toast: true },
-            sync: { record: true, toast: true },
-            system: { record: true, toast: true },
+            generation: rule(), generationError: rule(),
+            sync: rule(), syncAlert: rule(),
+            system: rule(), systemAlert: rule(), update: rule(),
         },
         toastSeconds: 5,
         generationCard: true,
@@ -323,11 +345,21 @@ export function sanitizeNotificationSettings(raw: unknown): NotificationSettings
     const r = raw as Record<string, unknown>
     const kinds = r.kinds as Record<string, unknown> | undefined
     if (kinds && typeof kinds === 'object') {
-        for (const kind of NOTIFICATION_KINDS) {
-            const k = kinds[kind] as Record<string, unknown> | undefined
-            if (!k || typeof k !== 'object') continue
-            if (typeof k.record === 'boolean') out.kinds[kind].record = k.record
-            if (typeof k.toast === 'boolean') out.kinds[kind].toast = k.toast
+        const legacy: Partial<Record<NotificationGroup, NotificationKind>> = {
+            generationError: 'generation', syncAlert: 'sync', systemAlert: 'system', update: 'system',
+        }
+        for (const group of NOTIFICATION_GROUPS) {
+            const original = kinds[legacy[group] ?? group] as Partial<NotificationRule> | undefined
+            const value = kinds[group] as Partial<NotificationRule> | undefined
+            const rule = out.kinds[group]
+            for (const key of ['record', 'toast'] as const) {
+                const saved = value?.[key] ?? original?.[key]
+                if (typeof saved === 'boolean') rule[key] = saved
+            }
+            // Never inherit a destructive timer from a different group.
+            if (typeof value?.badge === 'boolean') rule.badge = value.badge
+            const minutes = RETENTION_MINUTES.find(n => n === value?.retentionMinutes)
+            if (minutes !== undefined) rule.retentionMinutes = minutes
         }
     }
     if (typeof r.toastSeconds === 'number' && Number.isFinite(r.toastSeconds)) {
@@ -336,4 +368,34 @@ export function sanitizeNotificationSettings(raw: unknown): NotificationSettings
     if (typeof r.generationCard === 'boolean') out.generationCard = r.generationCard
     if (r.generationDetail === 'brief' || r.generationDetail === 'detailed') out.generationDetail = r.generationDetail
     return out
+}
+
+/** The bell can be quiet while the panel still offers all unread rows. */
+export function countBadge(list: AppNotification[], settings: NotificationSettings): number {
+    let count = 0
+    for (const n of list) {
+        if (n.read) continue
+        const rule = settings.kinds[notificationGroup(n)]
+        if (rule.record && rule.badge) count++
+    }
+    return count
+}
+
+/** A merged row ages from its latest event. A pending sync decision must
+ * remain actionable even when ordinary sync warnings expire. */
+export function expireNotifications(list: AppNotification[], settings: NotificationSettings, now: number) {
+    let nextAt = Infinity
+    if (!list.length || !NOTIFICATION_GROUPS.some(group => settings.kinds[group].retentionMinutes)) {
+        return { list, nextAt }
+    }
+    const kept = list.filter(n => {
+        if (n.event === 'sync.question' || n.target?.type === 'syncQuestion') return true
+        const minutes = settings.kinds[notificationGroup(n)].retentionMinutes
+        if (minutes === 0) return true
+        const at = n.at + minutes * 60_000
+        if (at <= now) return false
+        nextAt = Math.min(nextAt, at)
+        return true
+    })
+    return { list: kept.length === list.length ? list : kept, nextAt }
 }

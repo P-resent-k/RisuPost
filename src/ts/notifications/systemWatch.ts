@@ -1,7 +1,8 @@
 // System notices worth a second look, from places that otherwise show them
 // only once (a banner on a settings page, a toast that slides away).
 import { language } from '../../lang'
-import { notify } from './center.svelte'
+import { notificationState, notify } from './center.svelte'
+import { notificationGroup } from './model'
 import { setNotificationSink, type ForwardedNotice } from './bridge'
 
 const SEEN_KEY = 'risupost-notifications-system-v1'
@@ -85,8 +86,7 @@ export function noteImportFailures(ok: number, failed: { name: string, reason: s
     } catch { /* best effort */ }
 }
 
-// Error toasts that slide away but matter later. Recorded only: the toast
-// itself is already on screen.
+// The caller owns the toast. Record it here without showing a second one.
 const FORWARDED: Record<string, { kind: 'system' | 'generation', title: () => string }> = {
     'persist-failure': { kind: 'system', title: () => language.notifications.noticeSaveFailed },
     'chat-guard': { kind: 'system', title: () => language.notifications.noticeChatGuard },
@@ -96,16 +96,19 @@ const FORWARDED: Record<string, { kind: 'system' | 'generation', title: () => st
     tts: { kind: 'system', title: () => language.notifications.noticeTts },
 }
 
-function onForwarded(notice: ForwardedNotice): void {
+function onForwarded(notice: ForwardedNotice): boolean {
     const rule = notice.source ? FORWARDED[notice.source] : undefined
-    if (!rule) return
-    notify({
+    if (!rule) return true
+    const row = notify({
         kind: rule.kind, event: `notice.${notice.source}`, level: notice.level,
         title: rule.title(),
         // A stack trace is not worth keeping in the list.
         body: notice.description && !/\n\s*at\s/.test(notice.description) ? `${notice.message} — ${notice.description}` : notice.message,
         mergeKey: `notice.${notice.source}:${notice.message}`,
     }, { toast: false })
+    // Always surface possible data loss, even if routine popups are off.
+    if (!row || notice.source === 'persist-failure' || notice.source === 'chat-guard') return true
+    return notificationState.settings.kinds[notificationGroup(row)].toast
 }
 
 let started = false

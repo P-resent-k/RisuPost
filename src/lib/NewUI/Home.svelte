@@ -2,6 +2,7 @@
     import { standaloneWeb } from "src/ts/web/standalone"
     import WebGuide from "src/lib/Web/WebGuide.svelte"
     import WebStatus from "src/lib/Web/WebStatus.svelte"
+    import WebVersion from 'src/lib/Web/WebVersion.svelte'
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
     import { language } from 'src/lang'
     import { DBState, openCharacterManager } from 'src/ts/stores.svelte'
@@ -114,6 +115,7 @@
 
         <!-- RisuPost in-app update (src/ts/native/appUpdate.svelte.ts); only with an updating app shell. -->
         <UpdateCard />
+        <WebVersion />
 
         {#if !compact}
             <div class="nu-actions">

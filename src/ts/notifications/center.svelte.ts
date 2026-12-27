@@ -2,9 +2,10 @@
 // the device-local settings, the panel state and the notice toasts.
 // All list changes go through the pure functions in model.ts.
 import {
-    addNotification, countUnread, defaultNotificationSettings, removeAll, removeNotification, removeRead,
+    addNotification, countBadge, defaultNotificationSettings, expireNotifications, notificationGroup, NOTIFICATION_GROUPS,
+    removeAll, removeNotification, removeRead,
     sanitizeNotificationSettings, sanitizeNotifications, setRead, updateNotification,
-    type AppNotification, type NotificationFilter, type NotificationInput, type NotificationKind, type NotificationSettings,
+    type AppNotification, type NotificationFilter, type NotificationInput, type NotificationGroup, type NotificationRule, type NotificationSettings,
 } from './model'
 
 const LIST_KEY = 'risupost-notifications-v1'
@@ -18,8 +19,8 @@ function readJson(key: string): unknown {
         return null
     }
 }
-function writeJson(key: string, value: unknown): void {
-    try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* full or blocked: keep in memory */ }
+function writeJson(key: string, value: unknown): boolean {
+    try { localStorage.setItem(key, JSON.stringify(value)); return true } catch { return false }
 }
 
 export const notificationState = $state<{
@@ -38,30 +39,68 @@ export const notificationState = $state<{
 })
 
 export function unreadCount(): number {
-    return countUnread(notificationState.list)
+    return countBadge(notificationState.list, notificationState.settings)
 }
 
-function commit(next: AppNotification[]): void {
-    if (next === notificationState.list) return
-    notificationState.list = next
+let nextExpiry = Infinity
+let timer: ReturnType<typeof setTimeout> | undefined
+let localList = false
+let localSettings = false
+
+function commit(next: AppNotification[], restored = false): void {
+    const now = Date.now()
+    const { list, nextAt } = expireNotifications(next, notificationState.settings, now)
+    const changed = list !== notificationState.list
+    if (changed) notificationState.list = list
     // Written at once (not debounced): a sync can reload the page right after
     // its notice is added.
-    writeJson(LIST_KEY, $state.snapshot(next))
+    if (list !== next || (changed && !restored)) localList = !writeJson(LIST_KEY, $state.snapshot(list))
+    if (nextAt === nextExpiry && timer !== undefined) return
+    clearTimeout(timer)
+    nextExpiry = nextAt
+    timer = undefined
+    if (Number.isFinite(nextAt) && typeof window !== 'undefined') {
+        timer = setTimeout(() => {
+            timer = undefined
+            refreshExpiry()
+        }, Math.min(nextAt - now, 2_147_483_647))
+    }
+}
+
+// A suspended tab may wake before it receives another tab's storage events.
+// Never write back its stale snapshot over newer rows or a changed deadline.
+function refreshExpiry(): void {
+    if (!localSettings) notificationState.settings = sanitizeNotificationSettings(readJson(SETTINGS_KEY))
+    if (localList) commit(notificationState.list)
+    else commit(sanitizeNotifications(readJson(LIST_KEY)), true)
+}
+
+function catchUp(): void {
+    if (nextExpiry <= Date.now()) refreshExpiry()
 }
 
 // Another tab of this app changed the list or the settings.
 if (typeof window !== 'undefined') {
+    commit(notificationState.list, true)
     window.addEventListener('storage', (e) => {
-        if (e.key === LIST_KEY) notificationState.list = sanitizeNotifications(readJson(LIST_KEY))
-        else if (e.key === SETTINGS_KEY) notificationState.settings = sanitizeNotificationSettings(readJson(SETTINGS_KEY))
+        if (e.key !== LIST_KEY && e.key !== SETTINGS_KEY && e.key !== null) return
+        if (e.key !== SETTINGS_KEY) localList = false
+        if (e.key !== LIST_KEY) localSettings = false
+        refreshExpiry()
     })
+    window.addEventListener('pageshow', catchUp)
+    document.addEventListener('visibilitychange', () => { if (pageVisible()) catchUp() })
 }
 
 export function saveNotificationSettings(patch: Partial<NotificationSettings>): void {
-    notificationState.settings = sanitizeNotificationSettings({ ...$state.snapshot(notificationState.settings), ...patch })
-    writeJson(SETTINGS_KEY, $state.snapshot(notificationState.settings))
+    const previous = notificationState.settings
+    notificationState.settings = sanitizeNotificationSettings({ ...$state.snapshot(previous), ...patch })
+    localSettings = !writeJson(SETTINGS_KEY, $state.snapshot(notificationState.settings))
+    if (patch.kinds && NOTIFICATION_GROUPS.some(key =>
+        previous.kinds[key].retentionMinutes !== notificationState.settings.kinds[key].retentionMinutes
+    )) refreshExpiry()
 }
-export function setKindSetting(kind: NotificationKind, field: 'record' | 'toast', value: boolean): void {
+export function setKindSetting<K extends keyof NotificationRule>(kind: NotificationGroup, field: K, value: NotificationRule[K]): void {
     const kinds = $state.snapshot(notificationState.settings.kinds)
     kinds[kind][field] = value
     saveNotificationSettings({ kinds })
@@ -112,7 +151,8 @@ export interface NotifyOptions {
 /** Adds (or merges) a notification per the settings. Never throws. */
 export function notify(input: NotificationInput, opts: NotifyOptions = {}): AppNotification | null {
     try {
-        const kindSettings = notificationState.settings.kinds[input.kind]
+        catchUp()
+        const kindSettings = notificationState.settings.kinds[notificationGroup(input)]
         const now = Date.now()
         let row: AppNotification
         if (kindSettings.record) {
@@ -151,6 +191,7 @@ export function deleteNotification(id: string): void {
 }
 
 export function openNotificationPanel(anchor?: Element | null): void {
+    catchUp()
     try {
         const r = anchor?.getBoundingClientRect()
         notificationState.anchor = r ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null

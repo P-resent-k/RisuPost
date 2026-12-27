@@ -3,8 +3,7 @@
     // for every shell: `variant` only changes the outer look.
     import { BellIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
-    import { closeNotificationPanel, notificationState, openNotificationPanel } from 'src/ts/notifications/center.svelte'
-    import { countUnread } from 'src/ts/notifications/model'
+    import { closeNotificationPanel, notificationState, openNotificationPanel, unreadCount } from 'src/ts/notifications/center.svelte'
 
     interface Props {
         /** edge: Classic with the sidebar closed, a tab under the sidebar arrow. */
@@ -15,7 +14,7 @@
     let { variant = 'classic', hiddenOnPhone = false }: Props = $props()
 
     let button = $state<HTMLButtonElement | null>(null)
-    const unread = $derived(countUnread(notificationState.list))
+    const unread = $derived(unreadCount())
     const label = $derived(unread > 0
         ? `${language.notifications.open}, ${language.notifications.unreadCount(unread)}`
         : language.notifications.open)

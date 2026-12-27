@@ -6,6 +6,7 @@
 // Server counterpart: server/node/server.cjs (createServerJwt, checkAuth,
 // /api/login, /api/token/refresh)
 import { dataEpoch } from '../sync/dataEpoch'
+import { webHostInfo, webSession } from '../web/personal.svelte'
 import { readBootView, saveBootView } from './bootView'
 import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
@@ -804,7 +805,11 @@ export class NodeStorage{
                 headers: {
                     'risu-auth': this.cachedJwt?.token ?? ''
                 }
-            }, (res) => res.json())
+            }, async (res) => {
+                const auth = await res.json()
+                if (res.ok && auth?.token) Object.assign(webSession, webHostInfo(res.headers))
+                return auth
+            })
 
             if(data.status === 'unset'){
                 const input = await digestPassword(await alertInput(language.setNodePassword))

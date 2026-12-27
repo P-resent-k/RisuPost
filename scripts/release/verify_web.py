@@ -14,6 +14,15 @@ def require(ok, why):
         raise ValueError(why)
 
 
+def linux_web_arch(header: bytes) -> str:
+    """Read the launcher's ELF machine, independent of the packaging host."""
+    require(len(header) >= 20 and header.startswith(b'\x7fELF\x02\x01'), 'expected a 64-bit Linux launcher')
+    machine = int.from_bytes(header[18:20], 'little')
+    arch = {62: 'x64', 183: 'arm64'}.get(machine)
+    require(arch, f'unsupported Linux web architecture {machine}')
+    return arch
+
+
 class VersionMarker(HTMLParser):
     def __init__(self):
         super().__init__()

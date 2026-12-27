@@ -46,12 +46,45 @@ PC와 IPA 서명이 필요 없습니다. Safari 탭과 홈 화면 앱은 대화�
 
 ## 웹 패키지 첫 실행
 
-1. [공식 릴리즈](https://github.com/skylight0331/RisuPost/releases/latest)에서 `web_windows_x64.zip` 또는 `web_linux_x64.tar.gz`로 끝나는 파일을 받습니다. **바깥 압축만** 풉니다. 안에 있는 `dist.zip`은 실행 파일 옆에 그대로 두세요.
+1. [공식 릴리스](https://github.com/skylight0331/RisuPost/releases/latest)에서 Windows x64는 `web_windows_x64.zip`, Linux x64는 `web_linux_x64.tar.gz`, Linux ARM64는 `web_linux_arm64.tar.gz`로 끝나는 파일을 받습니다. Linux에서 `uname -m`의 결과가 `aarch64`이면 ARM64를 선택하세요. **바깥 압축만** 풉니다. 안에 있는 `dist.zip`은 실행 파일 옆에 그대로 두세요.
 2. Windows는 `RisuPost-Web.exe`를 실행합니다. Linux는 압축을 푼 폴더에서 `./risupost-web`을 실행합니다. 브라우저가 열리지 않으면 같은 기기에서 [로컬 주소](http://127.0.0.1:6138/)를 엽니다.
 3. 처음 한 번 12자 이상의 긴 비밀번호를 설정하고 안전하게 보관하세요. 이메일로 초기화할 수 없습니다. **새로 시작** 또는 백업 가져오기를 선택한 후 쓸 모델을 연결합니다.
 4. 서버 창은 켜 두세요. 종료할 때는 저장을 마치고 서버 창에서 `Ctrl+C`를 누릅니다. **설정 → 기기 동기화 → 로그아웃**으로 현재 브라우저의 접근을 끊을 수 있습니다.
 
 로그인은 7일간 유지됩니다. 로그인한 사람은 대화와 키를 포함한 전체 저장소에 접근할 수 있습니다. 내 기기에서만 사용하고 내려받은 백업도 비공개로 보관하세요.
+
+## 웹 서버 버전과 업데이트 확인
+
+홈이나 종 아이콘을 눌러 연 알림창에서 **RisuPost Web** 옆의 버전을 누르세요. **설정 → 기기 동기화**에서 서버 실행 파일과 웹 화면(`dist.zip`)의 버전, 서버 아키텍처, 마지막 확인 시간을 볼 수 있습니다. 이전 서버에서 버전이 보이지 않으면 터미널에서 `./risupost-web --version`을 실행하세요.
+
+**새 버전 자동 확인**은 기본으로 켜져 있습니다. 로그인한 화면을 열면 서버가 GitHub에서 최신 정식 릴리스를 확인하고 이후 6시간마다 확인합니다. 탭을 숨긴 동안에는 확인을 미루고, 다시 열면 지난 시간을 확인합니다. 같은 버전은 브라우저마다 한 번만 알립니다. 자동 확인을 꺼도 **지금 확인**과 **공식 릴리스 보기**를 쓸 수 있습니다.
+
+웹 서버는 자동 설치하지 않습니다. 백업 후 서버를 종료하고 실행 파일과 `dist.zip`을 함께 교체한 뒤 기존 데이터 경로로 다시 시작하세요. **Linux ARM64에서 직접 빌드**할 때는 ARM64에 맞는 `risupost-web`과 같은 릴리스 태그로 만든 `dist.zip`을 쓰세요. 파일 교체 후 버전이 다르게 보이면 브라우저를 새로고침하세요.
+
+<details>
+<summary>Linux ARM64에서 직접 패키지 만들기</summary>
+
+Node.js, pnpm, Rust, C/C++ 빌드 도구와 Python 3가 설치된 ARM64 기기에서 원하는 릴리스의 소스 폴더를 열고 실행하세요.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node src-tauri/scripts/prepare-bundle.mjs
+cargo build --locked --release --manifest-path server/rust/Cargo.toml -p risupost-server-bin --features personal-web --bin risupost-web
+python3 -B scripts/release/package_web.py --exe server/rust/target/release/risupost-web --out artifacts
+```
+
+`artifacts`에 생성된 `_web_linux_arm64.tar.gz` 파일을 새 폴더에 풀면 실행 파일과 `dist.zip`이 함께 들어 있습니다. `main`에서 직접 빌드했다면 웹의 버전 표시는 소스에 기록된 릴리스 번호입니다. 같은 번호의 커밋끼리는 업데이트 알림이 뜨지 않습니다.
+
+</details>
+
+## 알림 숫자와 자동 삭제
+
+종 아이콘 → 톱니바퀴 또는 **설정 → 소리 및 알림 → 알림 센터**에서 종류별로 선택합니다.
+
+- 완료 기록은 보고 숫자만 줄이려면 **생성 완료 → 배지**를 끄세요. **목록**을 끄면 새 기록을 남기지 않습니다. **팝업**만 켜 두어도 됩니다.
+- 완료 알림만 잠시 남기려면 **생성 완료 → 자동 삭제**를 5분 등으로 정하고 **생성 오류**는 꺼짐으로 두세요. 기본값은 자동 삭제 끄기입니다. 기간을 바꾸면 읽지 않은 기존 기록에도 바로 적용됩니다. 동기화 확인 요청은 자동 삭제에서 제외됩니다.
+- 삭제 대상은 이 브라우저의 알림 기록입니다. 대화 내용은 그대로 남습니다. OS 알림과 소리는 별도로 설정합니다.
 
 ## 서버의 대화를 iPhone에서 열기
 

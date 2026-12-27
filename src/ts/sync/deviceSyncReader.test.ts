@@ -26,13 +26,28 @@ afterEach(() => {
     stopDeviceSyncPolling()
     deviceSyncState.status = null
     deviceSyncState.unreachable = false
-    webSession.personal = false
+    Object.assign(webSession, { personal: false, version: '', arch: '' })
     vi.unstubAllGlobals()
     vi.useRealTimers()
     seen.mockClear()
 })
 
 describe('shared device status reader', () => {
+    it('updates web server identity on unchanged status bodies and drops it on a non-web host', async () => {
+        const status = { name: 'local', peers: [], dataEpoch: 5 }
+        const web = (version: string) => Response.json(status, { headers: {
+            'x-risupost-web': '1', 'x-risupost-web-version': version, 'x-risupost-web-arch': 'aarch64',
+        } })
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(web('1.6.0')).mockResolvedValueOnce(web('1.6.1'))
+            .mockResolvedValueOnce(Response.json(status)))
+        const original = await refreshDeviceSync()
+        expect(webSession).toMatchObject({ personal: true, version: '1.6.0', arch: 'ARM64' })
+        expect(await refreshDeviceSync()).toBe(original)
+        expect(webSession.version).toBe('1.6.1')
+        await refreshDeviceSync()
+        expect(webSession).toMatchObject({ personal: false, version: '', arch: '' })
+    })
+
     it('coalesces simultaneous reads, reuses identical snapshots and honours the periodic freshness limit', async () => {
         const fetch = vi.fn(async () => reply(4))
         vi.stubGlobal('fetch', fetch)

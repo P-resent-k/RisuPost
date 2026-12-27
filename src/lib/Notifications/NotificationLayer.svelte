@@ -1,5 +1,8 @@
 <script lang="ts">
     import { standaloneWeb } from "src/ts/web/standalone"
+    import { untrack } from 'svelte'
+    import { webSession } from 'src/ts/web/personal.svelte'
+    import { watchWebUpdates } from 'src/ts/web/update.svelte'
     // Mounted once at the app root (App.svelte): the toast stack, the panel
     // and the services that feed the notification center.
     import './notifications.css'
@@ -15,6 +18,12 @@
 
     let width = $state(typeof window !== 'undefined' ? window.innerWidth : 1280)
     const phone = $derived(width < 720)
+
+    $effect(() => {
+        if (!standaloneWeb && $loadedStore && webSession.personal && webSession.version) {
+            return untrack(watchWebUpdates)
+        }
+    })
 
     let started = false
     $effect(() => {

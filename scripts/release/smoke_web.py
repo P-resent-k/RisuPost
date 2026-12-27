@@ -82,6 +82,7 @@ def check(exe: Path):
         with host():
             assert b'data-mode="setup"' in request('/')[1]
             request('/api/test_auth', expected=401)
+            request('/web/check-update', b'', {'Origin':origin}, 401)
             request('/', headers={'Host': 'not.allowed.test'}, expected=403)
             remote = {'Host': PROXY[8:], 'Origin': PROXY}
             local = {'Origin': origin}
@@ -102,7 +103,15 @@ def check(exe: Path):
             assert json.loads(request('/manifest.json')[1])['display'] == 'standalone'
             request('/api/test_auth', headers={**h,'sec-fetch-site':'cross-site'},expected=403)
             request('/api/set_password', body=b'{}',headers=h,expected=403)
-            jwt = json.loads(request('/api/test_auth', headers=h)[1])['token']
+            auth_headers, auth = request('/api/test_auth', headers=h)
+            assert auth_headers.get('x-risupost-web-version') == subprocess.check_output(
+                [exe, '--version'], cwd=td, env=env, text=True).strip().split()[-1]
+            assert auth_headers.get('x-risupost-web-arch')
+            request('/web/check-update', headers=h, expected=405)
+            request('/web/check-update', b'', h, 403)
+            request('/web/check-update', b'', {**h, 'Origin':'https://wrong.test'}, 403)
+            request('/api/app/update', headers=h, expected=403)
+            jwt = json.loads(auth)['token']
             assert json.loads(request('/api/token/refresh', b'', {**h,**local})[1])['token']
             api = {**h, 'risu-auth': jwt, 'file-path': b'web-private-test'.hex()}
             request('/api/write', b'saved in web edition', {**api,'content-type':'application/octet-stream'})

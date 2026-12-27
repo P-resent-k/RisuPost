@@ -741,7 +741,7 @@ async fn update_install(State(s): State<AppState>, axum::Extension(c): Ext, Conn
     }
 }
 
-const RELEASE_REPO_RAW: &str = include_str!("../../../../../release-repo.txt");
+pub(crate) const RELEASE_REPO_RAW: &str = include_str!("../../../../../release-repo.txt");
 const MIN_SWITCH_VERSION: (u64, u64, u64) = (0, 9, 0);
 const RELEASES_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const RELEASES_FORCE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -756,7 +756,7 @@ struct ReleasesCache {
 static RELEASES_CACHE: LazyLock<Mutex<Option<ReleasesCache>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Parses plain `major.minor.patch` (optional leading `v`, no pre-release/build suffix).
-fn parse_core_semver(raw: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_core_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
     let mut parts = trimmed.split('.');
     let parse_part = |part: Option<&str>| -> Option<u64> {

@@ -75,6 +75,8 @@
 </script>
 
 <SettingPage title={language.soundAndNotification}>
+    <NotificationCenterSettings />
+
     <SoundGroup title={mobileShell() ? (DBState.db.language === 'ko' ? '휴대폰 알림' : 'Phone notifications') : language.groupBrowserNotification}>
         <NotificationToggle />
         {#if pushSupported}
@@ -107,8 +109,6 @@
             </div>
         {/if}
     </SoundGroup>
-
-    <NotificationCenterSettings />
 
     <SoundGroup title={language.groupMessageNotification}>
         <SoundSetting

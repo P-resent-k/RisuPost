@@ -5,7 +5,7 @@
     import { onMount, tick } from 'svelte'
     import {
         BellIcon, CheckCheckIcon, CircleAlertIcon, CircleCheckIcon, CloudIcon, EllipsisVerticalIcon,
-        InfoIcon, SparklesIcon, TriangleAlertIcon, XIcon,
+        InfoIcon, SettingsIcon, SparklesIcon, TriangleAlertIcon, XIcon,
     } from '@lucide/svelte'
     import { language, getCurrentLocale } from 'src/lang'
     import {
@@ -14,6 +14,8 @@
     } from 'src/ts/notifications/center.svelte'
     import { countUnread, filterNotifications, groupByDay, type AppNotification, type NotificationFilter } from 'src/ts/notifications/model'
     import { openNotificationTarget } from 'src/ts/notifications/navigate'
+    import { openSettings, SettingsRoute } from 'src/ts/routing'
+    import WebVersion from 'src/lib/Web/WebVersion.svelte'
     import { isMenuOpen } from 'src/lib/UI/ContextMenu/contextMenu.svelte'
     import { contextMenu } from 'src/lib/UI/ContextMenu/contextMenuAction'
     import { notificationMenuEntries } from 'src/ts/contextMenus/entries'
@@ -169,6 +171,8 @@
             <h2 id="nt-panel-title">{t.title}</h2>
             {#if unreadHere > 0}<span class="nt-count">{t.unreadCount(unreadHere)}</span>{/if}
             <span class="nt-spacer"></span>
+            <button type="button" class="nt-icon-btn" aria-label={language.soundAndNotification} title={language.soundAndNotification}
+                onclick={() => { close(); openSettings(SettingsRoute.SoundAndNotification) }}><SettingsIcon size={17} /></button>
             <button type="button" class="nt-icon-btn" aria-label={t.close} title={t.close} onclick={close}><XIcon size={18} /></button>
         </header>
 
@@ -254,5 +258,6 @@
                 {/each}
             {/if}
         </div>
+        <WebVersion />
     </div>
 </div>

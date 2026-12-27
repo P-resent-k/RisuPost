@@ -46,12 +46,45 @@ In-app hosting binds only to the private IPv4 address you choose, on port 6137. 
 
 ## Run the personal server package
 
-1. Download the file ending in `web_windows_x64.zip` or `web_linux_x64.tar.gz` from the [official releases](https://github.com/skylight0331/RisuPost/releases/latest). Extract the outer archive. Leave `dist.zip` intact beside the launcher.
+1. On the [releases page](https://github.com/skylight0331/RisuPost/releases/latest), choose the file ending in `web_windows_x64.zip`, `web_linux_x64.tar.gz` or `web_linux_arm64.tar.gz` for your system. If `uname -m` on Linux prints `aarch64`, choose ARM64. Extract the outer archive. Leave `dist.zip` intact beside the launcher.
 2. On Windows run `RisuPost-Web.exe`. On Linux run `./risupost-web` in the extracted directory. If no browser opens, visit the [local address](http://127.0.0.1:6138/) on that computer.
 3. Set a unique password of at least 12 characters and keep it safe. There is no email reset. Start fresh or restore a backup, then connect your preferred model.
 4. Keep the server running. Wait for saves to finish and use `Ctrl+C` in its terminal to shut down. **Settings → Device sync → Sign out** ends the current browser session.
 
 A session lasts seven days. Anyone signed in can access the entire library, including API keys. Use only private devices and protect downloaded backups.
+
+## Check the personal web server version
+
+Select **RisuPost Web** on the home screen or at the bottom of the bell panel. **Settings → Device Sync** shows the server version, server architecture, web interface (`dist.zip`) version and last successful check. With an older server, use `./risupost-web --version` in a terminal.
+
+Automatic checks are on by default. When you open a signed-in page, the server checks GitHub for a stable release. It checks again every six hours while the page is visible. Hidden tabs catch up when you return. Each browser announces a new version once. You can turn off automatic checks and still check manually or open the official release page.
+
+Install updates manually. Back up the library, stop the server, replace the executable and `dist.zip` together, and restart with your original data directory. If building on Linux ARM64, build `risupost-web` for ARM64 and `dist.zip` from the same release tag. Reload the page if the versions still differ.
+
+<details>
+<summary>Build a package on Linux ARM64</summary>
+
+On an ARM64 machine with Node.js, pnpm, Rust, C/C++ build tools and Python 3, run these commands from the source directory of your chosen release.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node src-tauri/scripts/prepare-bundle.mjs
+cargo build --locked --release --manifest-path server/rust/Cargo.toml -p risupost-server-bin --features personal-web --bin risupost-web
+python3 -B scripts/release/package_web.py --exe server/rust/target/release/risupost-web --out artifacts
+```
+
+Extract the `_web_linux_arm64.tar.gz` file in `artifacts` to a fresh directory. It includes the launcher and `dist.zip`. Builds from `main` display the release number recorded in the source. Commits with the same version do not trigger new release notifications.
+
+</details>
+
+## Choose which notices to keep
+
+Select the gear in the bell panel or open **Settings → Sound & Notification → Notification center**.
+
+- Turn off **Badge** for completed replies to keep them out of the bell count. Turn off **List** to stop saving new entries. You can keep just the popup.
+- To remove completed replies from the list after five minutes, choose that interval for **Reply complete** and leave auto-delete off for **Reply errors**. Auto-delete is off by default. A new interval applies immediately to existing and unread notices. Sync decision requests are exempt.
+- These settings affect the notification history in this browser. Your chats stay intact. OS alerts and sounds have separate controls.
 
 ## Open your hosted library on an iPhone
 

@@ -284,7 +284,7 @@ export function notifyError(msg: unknown, opts?: NotifyOptions) {
     const { message, stack } = normalizeErrorMessage(msg)
     const description = opts?.description ?? stack
     addLog({ level: 'error', message, description, source: opts?.source })
-    forwardNotice({ level: 'error', message, description, source: opts?.source })
+    if (forwardNotice({ level: 'error', message, description, source: opts?.source }) === false) return
     toast.error(message, description ? { description } : undefined)
 }
 
@@ -293,7 +293,7 @@ export function notifyWarning(msg: unknown, opts?: NotifyOptions) {
     const { message, stack } = normalizeErrorMessage(msg)
     const description = opts?.description ?? stack
     addLog({ level: 'warning', message, description, source: opts?.source })
-    forwardNotice({ level: 'warning', message, description, source: opts?.source })
+    if (forwardNotice({ level: 'warning', message, description, source: opts?.source }) === false) return
     toast.warning(message, description ? { description } : undefined)
 }
 

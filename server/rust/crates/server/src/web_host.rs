@@ -12,6 +12,8 @@ use axum::{
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
+mod updates;
+
 const LOGIN: &str = include_str!("web_login.html");
 const PROXY_ERROR: &str =
     "Use a single HTTPS origin without paths, credentials, query, or fragment.";
@@ -36,6 +38,7 @@ struct Host {
     state: AppState,
     port: u16,
     proxy: String,
+    updates: updates::ReleaseCache,
 }
 
 pub(crate) fn protect(app: Router, state: AppState, port: u16, proxy: &str) -> Router {
@@ -43,6 +46,7 @@ pub(crate) fn protect(app: Router, state: AppState, port: u16, proxy: &str) -> R
         state,
         port,
         proxy: proxy.to_owned(),
+        updates: updates::ReleaseCache::default(),
     };
     app.layer(from_fn_with_state(host, gate))
 }
@@ -233,6 +237,18 @@ async fn gate(
     if !signed_in && !branding {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // An explicit, same-origin request from a signed-in browser. No shell
+    // token, package URLs, installer or file writes are available here.
+    if path == "/web/check-update" {
+        if req.method() != Method::POST {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        if origin != Some(expected.as_str()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return host.updates.response().await;
+    }
+    let identify = signed_in && matches!(path, "/api/test_auth" | "/api/sync/status");
     if (path.starts_with("/api/app/") || path.starts_with("/api/browser-server"))
         || matches!(
             path.trim_end_matches('/'),
@@ -260,6 +276,16 @@ async fn gate(
     res.headers_mut().remove("set-cookie");
     res.headers_mut()
         .insert("x-risupost-web", HeaderValue::from_static("1"));
+    if identify && res.status().is_success() {
+        res.headers_mut().insert(
+            "x-risupost-web-version",
+            HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        );
+        res.headers_mut().insert(
+            "x-risupost-web-arch",
+            HeaderValue::from_static(std::env::consts::ARCH),
+        );
+    }
     if private {
         res.headers_mut().insert("cache-control", HeaderValue::from_static("private, no-store"));
     }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
     addNotification, capNotifications, countUnread, defaultNotificationSettings, filterNotifications, groupByDay,
     removeAll, removeNotification, removeRead, sanitizeNotificationSettings, sanitizeNotifications, setRead,
-    updateNotification, type AppNotification, type NotificationInput,
+    updateNotification, countBadge, expireNotifications, notificationGroup, type AppNotification, type NotificationInput,
 } from './model'
 
 let seq = 0
@@ -152,10 +152,73 @@ describe('sanitize', () => {
         expect(sanitizeNotificationSettings(null)).toEqual(defaultNotificationSettings())
         const s = sanitizeNotificationSettings({ toastSeconds: 999, kinds: { sync: { toast: false } }, generationDetail: 'detailed', generationCard: false })
         expect(s.toastSeconds).toBe(30)
-        expect(s.kinds.sync).toEqual({ record: true, toast: false })
-        expect(s.kinds.generation).toEqual({ record: true, toast: true })
+        expect(s.kinds.sync).toEqual({ record: true, toast: false, badge: true, retentionMinutes: 0 })
+        expect(s.kinds.generation).toEqual({ record: true, toast: true, badge: true, retentionMinutes: 0 })
         expect(s.generationDetail).toBe('detailed')
         expect(s.generationCard).toBe(false)
         expect(sanitizeNotificationSettings({ toastSeconds: 0 }).toastSeconds).toBe(2)
+    })
+})
+
+describe('notification rules', () => {
+    it('inherits v1 preferences, never a different group’s timer, and ignores invalid values', () => {
+        const settings = sanitizeNotificationSettings({ kinds: {
+            generation: { record: false, toast: false, badge: false, retentionMinutes: 5 },
+            generationError: { toast: true },
+            sync: { toast: false, retentionMinutes: -1 },
+            system: { record: false, retentionMinutes: 1.5 },
+            update: { retentionMinutes: '30', badge: 0 },
+        } })
+        expect(settings.kinds.generationError).toEqual({ record: false, toast: true, badge: true, retentionMinutes: 0 })
+        expect(settings.kinds.generation).toMatchObject({ badge: false, retentionMinutes: 5 })
+        expect(settings.kinds.syncAlert.toast).toBe(false)
+        expect(settings.kinds.systemAlert.record).toBe(false)
+        expect(settings.kinds.update).toEqual({ record: false, toast: true, retentionMinutes: 0, badge: true })
+        expect(settings.kinds.sync.retentionMinutes).toBe(0)
+        expect(settings.kinds.system.retentionMinutes).toBe(0)
+        expect(sanitizeNotificationSettings(settings)).toEqual(settings)
+    })
+
+    it('keeps errors separate from successes and both updaters separate from routine system notices', () => {
+        expect(notificationGroup(input({ kind: 'generation', event: 'generation.done' }))).toBe('generation')
+        expect(notificationGroup(input({ kind: 'generation', event: 'generation.failed' }))).toBe('generationError')
+        expect(notificationGroup(input({ kind: 'generation', event: 'notice.model-job', level: 'error' }))).toBe('generationError')
+        expect(notificationGroup(input({ kind: 'sync', level: 'warning' }))).toBe('syncAlert')
+        expect(notificationGroup(input({ kind: 'sync', level: 'info' }))).toBe('sync')
+        expect(notificationGroup(input({ event: 'system.webUpdate' }))).toBe('update')
+        expect(notificationGroup(input({ event: 'system.appUpdate' }))).toBe('update')
+        expect(notificationGroup(input({ event: 'notice.plugin', level: 'error' }))).toBe('systemAlert')
+    })
+
+    it('only mutes the bell and preserves unread status in the panel', () => {
+        const settings = defaultNotificationSettings()
+        const list = make(4, i => ({ kind: 'generation', event: i % 2 ? 'generation.failed' : 'generation.done', read: i === 3 }))
+        settings.kinds.generation.badge = false
+        expect(countBadge(list, settings)).toBe(1)
+        expect(countUnread(list)).toBe(3)
+        settings.kinds.generationError.record = false
+        expect(countBadge(list, settings)).toBe(0)
+        expect(countUnread(list)).toBe(3)
+    })
+
+    it('expires read and unread rows, respects merges, and keeps sync questions', () => {
+        const settings = defaultNotificationSettings()
+        settings.kinds.sync.retentionMinutes = 1
+        settings.kinds.syncAlert.retentionMinutes = 1
+        const row = input({ kind: 'sync', event: 'sync.applied', mergeKey: 'peer' })
+        const first = addNotification([], row, 0, id).list
+        const newer = addNotification(first, row, 10_000, id).list
+        const list = [...newer, ...make(3, i => ({
+            kind: 'sync', event: i === 2 ? 'sync.question' : 'sync.applied', level: 'warning', read: i === 1, at: 0,
+        }))]
+        const early = expireNotifications(list, settings, 59_999)
+        expect(early.list).toBe(list)
+        expect(early.nextAt).toBe(60_000)
+        const at = expireNotifications(list, settings, 60_000)
+        expect(at.list.map(n => n.event)).toEqual(['sync.applied', 'sync.question'])
+        expect(at.nextAt).toBe(70_000)
+        const last = expireNotifications(at.list, settings, 70_000)
+        expect(last.list.map(n => n.event)).toEqual(['sync.question'])
+        expect(last.nextAt).toBe(Infinity)
     })
 })

@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
-from verify_web import check_web, require
+from verify_web import check_web, linux_web_arch, require
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,7 +25,9 @@ def package(executable: Path, out: Path, screen: Path):
             'incorrect launcher version')
     windows = os.name == 'nt'
     platform = 'windows' if windows else 'linux'
-    name = 'RisuPost_' + version + '_web_' + platform + '_x64'
+    with binary.open('rb') as f:
+        arch = 'x64' if windows else linux_web_arch(f.read(20))
+    name = f'RisuPost_{version}_web_{platform}_{arch}'
     program = 'RisuPost-Web.exe' if windows else 'risupost-web'
     out.mkdir(parents=True, exist_ok=True)
     archive = out / (name + ('.zip' if windows else '.tar.gz'))
