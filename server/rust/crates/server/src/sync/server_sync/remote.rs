@@ -46,6 +46,7 @@ fn is_size_error(e: &SyncError) -> bool {
 }
 
 pub(super) struct VersionAnswer {
+    pub(super) resting: bool,
     pub(super) blocks: bool,
     pub(super) drafts: bool,
     pub(super) offers_draft: bool,
@@ -104,8 +105,14 @@ impl Remote {
         if path != "/api/sync/hello" {
             req = req.header(TOKEN_HEADER, self.token.as_str());
         }
+        if let Some(counters) = self.progress_header(path) {
+            req = req.header(transfer::HEADER, counters);
+        }
         if path == "/api/sync/version" {
             req = req.header("x-risu-chat-blocks", "1").header("x-risu-handoff-draft", "1").header("x-risu-send-only", "1");
+            if self.activity.upgrade().is_some_and(|s| s.vol.lock_or_recover().presence.resting()) {
+                req = req.header("x-risu-resting", "1");
+            }
         }
         // Don't compress media. Prefer fast zstd for chat batches and
         // indexes, with gzip available from older devices.
@@ -134,7 +141,12 @@ impl Remote {
                 };
                 if gzip { req = req.header("content-encoding", "gzip"); }
                 sent = b.len();
-                req.header("content-type", "application/octet-stream").body(b)
+                req = req.header("content-type", "application/octet-stream");
+                if let Some(m) = self.data_meter(path, "send", sent as u64) {
+                    req.header("content-length", sent).body(reqwest::Body::wrap_stream(m.stream::<std::io::Error>(b.into())))
+                } else {
+                    req.body(b)
+                }
             }
             Body::Json(v) => {
                 let raw = crate::jsjson::to_vec(&v);
@@ -174,6 +186,14 @@ impl Remote {
                 bytes.extend_from_slice(&chunk);
             }
             bytes.freeze()
+        } else if let Some(m) = self.data_meter(path, "receive", resp.content_length().unwrap_or(0)) {
+            let mut resp = resp;
+            let mut buf = bytes::BytesMut::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| transport_error(path, e))? {
+                m.add(chunk.len());
+                buf.extend_from_slice(&chunk);
+            }
+            buf.freeze()
         } else {
             resp.bytes().await.map_err(|e| transport_error(path, e))?
         };
@@ -237,6 +257,7 @@ impl Remote {
             return Err(SyncError::coded("The other device runs an incompatible version.", "PROTOCOL_MISMATCH"));
         }
         Ok(VersionAnswer {
+            resting: a.get("resting").as_bool() == Some(true),
             version: a.get("version").clone(),
             blocks: a.get("chatBlocks").as_f64() == Some(1.0),
             drafts: a.get("draftTransfer").as_f64() == Some(1.0),

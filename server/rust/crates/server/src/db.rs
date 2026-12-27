@@ -1059,6 +1059,15 @@ impl DbCtx {
         self.cancel_persist();
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) fn trim_mobile_view(&self, st: &mut DbState, visible: bool) {
+        if !visible {
+            self.release_derived(st);
+        } else if st.view_bytes.as_ref().is_some_and(|(_, b)| b.len() > 4 * 1024 * 1024) {
+            st.view_bytes = None;
+        }
+    }
+
     /// `release_memory`: drop what is derived from the client view (its
     /// encoding and the patch-hash cache); both are rebuilt from the view on
     /// demand with the same values. The view, the chat store and unwritten
@@ -2367,6 +2376,27 @@ mod release_cache_tests {
         kv.set(REMOTE_MIGRATION_MARKER, b"done").unwrap();
         let opts = DocOptions { want_rows: rows, ..Default::default() };
         DbCtx::with_options(kv, None, 300_000, 30_000, opts).unwrap()
+    }
+
+    #[test]
+    fn foreground_mobile_saves_keep_the_hot_view_and_bound_large_encodings() {
+        let ctx = make_ctx(true);
+        let db = base_db(vec![character("c", vec![chat("one", "keep me")])]);
+        ctx.doc.write(&ctx.doc.prepare(&db)).unwrap();
+        let mut st = DbState::default();
+        ctx.load_cache_if_missing(&mut st, false).unwrap();
+        let _ = ctx.view_bytes(&mut st);
+        let (view, bytes) = st.view_bytes.clone().unwrap();
+        ctx.trim_mobile_view(&mut st, true);
+        assert_eq!(st.view_bytes.as_ref().unwrap().1.as_ptr(), bytes.as_ptr());
+        st.view_bytes = Some((view, Bytes::from(vec![0u8; 4 * 1024 * 1024 + 1])));
+        ctx.trim_mobile_view(&mut st, true);
+        assert!(st.view_bytes.is_none());
+        let _ = ctx.view_bytes(&mut st);
+        assert_eq!(st.view_bytes.as_ref().unwrap().1, bytes);
+        ctx.trim_mobile_view(&mut st, false);
+        assert!(st.view_bytes.is_none());
+        assert!(st.cache.is_some());
     }
 
     #[test]

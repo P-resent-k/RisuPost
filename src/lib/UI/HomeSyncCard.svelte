@@ -3,7 +3,8 @@
     import { onMount } from "svelte";
     import { language } from "src/lang";
     import { openSettings, SettingsRoute } from "src/ts/routing";
-    import { connectedDeviceCount, deviceSyncState, openQuestions, openSyncQuestion, refreshDeviceSync, standbyReason, summarizeDeviceSync } from "src/ts/sync/deviceSyncStatus.svelte";
+    import { connectedDeviceCount, deviceSyncState, openQuestions, openSyncQuestion, refreshDeviceSync, showTransferProgress, standbyReason, summarizeDeviceSync } from "src/ts/sync/deviceSyncStatus.svelte";
+    import SyncProgress from "src/lib/Others/SyncProgress.svelte";
     import { ChevronRightIcon, MoonIcon, RefreshCwIcon } from "@lucide/svelte";
     import HomeContinueElsewhere from "./HomeContinueElsewhere.svelte";
     import { showSyncActivity } from "src/ts/sync/transferActivity.svelte";
@@ -17,7 +18,7 @@
     let status = $derived(deviceSyncState.status);
 
     onMount(() => {
-      void refreshDeviceSync();
+      void refreshDeviceSync({ maxAgeMs: 250 });
     });
 
     // Same judgement as the sidebar icon (summarizeDeviceSync).
@@ -38,8 +39,7 @@
         return { tone: 'offline', label: language.deviceSync.standbyShort(reason?.side ?? 'there', reason?.why ?? 'busy') };
       }
       if (state === 'syncing') {
-        const percent = status.progress?.percent;
-        return { tone: 'ok', label: typeof percent === 'number' ? `${text.syncSyncing} ${percent}%` : text.syncSyncing };
+        return { tone: 'ok', label: text.syncSyncing };
       }
       return { tone: 'ok', label: text.syncOk };
     });
@@ -51,7 +51,7 @@
     type="button"
     class="mt-3 flex w-full min-w-0 items-center gap-3 rounded-md border border-borderc/10 bg-darkbg px-3 py-2.5 text-left transition-colors hover:border-borderc/30 hover:bg-selected/50"
     onclick={() => summary.tone === 'attention' ? openSyncQuestion()
-        : status?.syncing || status?.progress || status?.transferActive ? showSyncActivity() : openSettings(SettingsRoute.DeviceSync)}
+        : status?.syncing || showTransferProgress(status) ? showSyncActivity() : openSettings(SettingsRoute.DeviceSync)}
   >
     <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
       <RefreshCwIcon size={16} />
@@ -78,6 +78,9 @@
     </span>
     <ChevronRightIcon size={18} class="shrink-0 text-textcolor2" />
   </button>
+  {#if showTransferProgress(status)}
+    <div class="px-1 pt-2"><SyncProgress /></div>
+  {/if}
   <!-- Transfer editing while leaving replication enabled. -->
   {#if phoneWindow || summary.tone !== 'none' || status.paused || status.activeDevice || status.otherScreens}
     <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-xs" data-testid="home-sync-actions">

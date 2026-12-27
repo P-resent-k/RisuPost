@@ -690,8 +690,17 @@ class MainActivity : Activity() {
 
     private val settleHiddenPage = Runnable {
         if (!destroyed && visibleActivities == 0 && !pageBusy) {
-            // Also flush replies completed after the onStop snapshot.
-            if (ServerService.state == ServerService.State.READY) ServerFlush.request(ServerService.port)
+            // The first flush already started onStop. Leave hot caches alone
+            // when the user briefly switches apps or opens a file picker.
+            // This callback is cancelled on return. Real pressure never waits.
+            trimPage(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            if (ServerService.state == ServerService.State.READY) {
+                val currentPort = ServerService.port
+                thread(name = "pr-bg-trim", isDaemon = true) {
+                    ServerFlush.flushNow(currentPort)
+                    NativeServer.tryCall("trimMemory") { NativeServer.trimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) }
+                }
+            }
             pauseWebViewRendering()
         }
     }
@@ -717,33 +726,22 @@ class MainActivity : Activity() {
         // Leaving the screen (home, app switch, screen off) is when the app is
         // most likely to be killed; save what the server still holds in memory,
         // then release rebuildable server caches when backgrounded and idle.
-        if (ServerService.state == ServerService.State.READY) {
-            if (visibleActivities == 0 && !pageBusy) {
-                // Ask the frontend to shed rebuildable UI caches before backgrounding,
-                // then flush and trim sequentially on one worker thread to avoid an RSS spike.
-                try {
-                    webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('risupost-memory-trim',{detail:{level:20}}))", null)
-                } catch (_: Exception) {}
-                val currentPort = ServerService.port
-                thread(name = "pr-bg-trim", isDaemon = true) {
-                    ServerFlush.flushNow(currentPort)
-                    NativeServer.tryCall("trimMemory") { NativeServer.trimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) }
-                }
-            } else {
-                ServerFlush.request(ServerService.port)
-            }
-        }
+        if (ServerService.state == ServerService.State.READY) ServerFlush.request(ServerService.port)
         super.onStop()
+    }
+
+    private fun trimPage(level: Int) {
+        try {
+            webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('risupost-memory-trim',{detail:{level:$level}}))", null)
+        } catch (_: Exception) {}
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (destroyed) return
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            try {
-                webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('risupost-memory-trim',{detail:{level:$level}}))", null)
-            } catch (_: Exception) {}
-        }
+        // UI_HIDDEN (20) is a visibility transition, despite its number
+        // being greater than RUNNING_LOW. It is handled by settleHiddenPage.
+        if (destroyed || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) trimPage(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             try { webView.clearCache(false) } catch (_: Exception) {}
         }

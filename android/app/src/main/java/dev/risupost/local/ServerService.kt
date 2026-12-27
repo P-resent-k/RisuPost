@@ -172,9 +172,10 @@ class ServerService : Service() {
         // Never fire ServerFlush.request() from onTrimMemory / onLowMemory:
         // serializing database.bin spikes RAM right when Android is about to
         // kill the process (MainActivity.onStop already handles idle flush-then-trim).
+        if (level == TRIM_MEMORY_UI_HIDDEN) return // Activity coalesces this with its delayed background flush.
         if (level >= TRIM_MEMORY_RUNNING_MODERATE && state == State.READY) {
             val now = android.os.SystemClock.elapsedRealtime()
-            val critical = level >= TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_UI_HIDDEN
+            val critical = level >= TRIM_MEMORY_RUNNING_CRITICAL
             if (!critical && now - lastTrimAt < 3_000L) return
             lastTrimAt = now
             Log.i(TAG, "onTrimMemory($level)")

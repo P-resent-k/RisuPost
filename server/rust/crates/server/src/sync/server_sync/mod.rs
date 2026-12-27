@@ -173,6 +173,7 @@ struct Vol {
     status: HashMap<String, Value>,
     progress: Option<Value>,
     activity: activity::Activity,
+    transfers: transfer::Transfers,
     settled: HashMap<String, String>,
     relocated_at: HashMap<String, f64>,
     questions: IndexMap<String, Value>,
@@ -180,6 +181,7 @@ struct Vol {
     inbound_questions: IndexMap<String, Value>,
     inbound_decisions: HashMap<String, Value>,
     inbound_paused: HashSet<String>,
+    resting_peers: HashSet<String>,
     // A peer that saw us pause needs an explicit resume on the next
     // reachable pass, even when no entities or questions changed.
     resume_pending: HashSet<String>,
@@ -193,6 +195,7 @@ struct Vol {
     watching: HashMap<String, (String, String, tokio::task::AbortHandle)>,
     /// One bounded recovery task per previously live connection.
     reconnecting: HashMap<String, tokio::task::AbortHandle>,
+    retries: HashMap<String, reconnect::Retry>,
     /// An OS network-online event may overtake a delayed retry.
     network_restored: bool,
     pending_chats: HashMap<String, Arc<session::PendingChats>>,
@@ -202,6 +205,9 @@ struct Vol {
     /// Start time and whether this device requested the handoff. Only kept
     /// in memory, reset by the next activation, never compared across clocks.
     handoff_started: Option<(Instant, bool)>,
+    // Only for /pause requests made by this UI. A cancelled handoff may
+    // reach the server after the user has already chosen the local copy.
+    last_activation: Option<(String, u64)>,
     draft: Option<draft::Draft>,
     /// peer id -> versions when files were last exchanged while waiting for the screens
     files_settled: HashMap<String, String>,
@@ -214,9 +220,9 @@ struct Vol {
     notice_timer: u64,
     /// True once consecutive passes find zero reachable peers: halts background
     /// retries, LAN UDP discovery, and cached DB projections until resumed
-    /// (manual sync, network recovery, new peer/URL, or inbound peer contact).
+    /// (manual sync, network recovery, user activity, new peer/URL or peer contact).
     offline_halted: bool,
-    last_foreground_retry: Option<Instant>,
+    last_activity_retry: Option<Instant>,
     /// Consecutive all-offline passes since the last reachable peer or resume.
     offline_strikes: u8,
     /// Bumped whenever offline search is resumed or an inbound peer contacts us,
@@ -224,9 +230,6 @@ struct Vol {
     resume_epoch: u64,
     blob_summary_cache: Option<(revisions::Revision, u64, Instant, String)>,
     home_delta: Option<home_delta::Receipt>,
-    /// Throttle `notify_ui()` during fast blob/entity progress updates.
-    last_progress_notify: Option<Instant>,
-    last_progress_phase: Option<String>,
 }
 
 #[derive(Default)]
@@ -468,7 +471,16 @@ impl Sync {
             }
             (n as u64, id.to_string())
         };
+        let mut opening_local = None;
         let (counter, id) = if let Some(screen) = local_screen {
+            if let Some(serial) = incoming.get("serial").as_f64().filter(|v| (1.0..=9007199254740991.0).contains(v)) {
+                let mut v = self.vol.lock_or_recover();
+                if v.last_activation.as_ref().is_some_and(|(id, n)| id == &screen && *n >= serial as u64) {
+                    return Value::Null;
+                }
+                v.last_activation = Some((screen.clone(), serial as u64));
+            }
+            opening_local = incoming.get("localSession").as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             self.set_meta("activeScreen", &Value::from(screen));
             (rank(&old).0 + 1, self.device_id.clone())
         } else {
@@ -484,12 +496,13 @@ impl Sync {
         {
             let mut v = self.vol.lock_or_recover();
             v.received = None;
+            v.presence.open_local(opening_local.as_deref());
             v.handoff_started = next.has("from").then(|| (Instant::now(), id == self.device_id));
             v.activate_draft(&self.device_id, &next);
         }
         self.notify_peers();
         self.notify_ui();
-        self.pass_wake.notify_one();
+        if opening_local.is_none() { self.pass_wake.notify_one(); }
         if next.has("from") { self.standby_wake.notify_one(); }
         next
     }
@@ -720,8 +733,14 @@ impl Sync {
                     }
                     std::mem::take(&mut *c)
                 };
-                drop(retired);
-                crate::memory::purge_os_allocator();
+                // Releasing a large decoded library and trimming its heap
+                // must not monopolize the HTTP runtime used by the WebView.
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(retired);
+                    if !crate::app_shell::screen_visible() {
+                        crate::memory::purge_os_allocator();
+                    }
+                }).await;
                 return;
             }
         });
@@ -753,6 +772,7 @@ macro_rules! check_auth {
 
 mod host;
 mod activity;
+mod transfer;
 mod commit;
 mod undo;
 mod files;

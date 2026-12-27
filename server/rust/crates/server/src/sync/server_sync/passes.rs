@@ -15,22 +15,18 @@ impl Sync {
         if let Some((d, t)) = files {
             p.set("files", jsobj! {"done" => d as f64, "total" => t as f64});
         }
-        let should_notify = {
+        // Show the start and finish right away. Fast LAN passes can run a
+        // dozen phases in one frame. Share their trailing update with meters.
+        let first = {
             let mut vol = self.vol.lock_or_recover();
+            let first = vol.progress.as_ref().is_none_or(|prev| prev.get("peerId").as_str() != Some(peer));
             vol.progress = Some(p);
-            let phase_changed = vol.last_progress_phase.as_deref() != Some(phase);
-            let done_now = total > 0.0 && done >= total;
-            let interval_elapsed = vol.last_progress_notify.is_none_or(|t| t.elapsed() >= Duration::from_millis(350));
-            if phase_changed || done_now || interval_elapsed {
-                vol.last_progress_notify = Some(Instant::now());
-                vol.last_progress_phase = Some(phase.to_string());
-                true
-            } else {
-                false
-            }
+            first
         };
-        if should_notify {
+        if first {
             self.notify_ui();
+        } else {
+            self.notify_activity();
         }
     }
 
@@ -159,7 +155,10 @@ impl Sync {
             vol.settled.remove(pid);
             vol.files_settled.remove(pid);
             vol.status.remove(pid);
+            vol.retries.remove(pid);
             vol.activity.forget(pid);
+            vol.transfers.forget(pid);
+            vol.resting_peers.remove(pid);
             vol.verified.remove(pid);
             vol.pending_chats.remove(pid);
             if let Some(task) = vol.reconnecting.remove(pid) { task.abort(); }
@@ -232,7 +231,11 @@ impl Sync {
             result = self.sync_peer_inner(&id, &before, started, &mut reached, None).await;
         }
         let out = match result {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                let mut v = self.vol.lock_or_recover();
+                if !v.reconnecting.contains_key(&id) { v.retries.remove(&id); }
+                Ok(r)
+            }
             Err(error) => {
                 if error.code.as_deref() == Some("SYNC_NOT_READY") {
                     // A screen moved away from home just before the write;
@@ -260,7 +263,19 @@ impl Sync {
                     return Ok(None);
                 }
                 let offline = error.offline;
-                if offline && !relocated {
+                let stopped = self.vol.lock_or_recover().progress.clone()
+                    .filter(|p| p.get("peerId").as_str() == Some(&id));
+                // A single lost response (even after the peer committed) need
+                // not disturb the separate long poll. Retry a fresh comparison,
+                // never the old write. Exclude refusals, format and auth errors.
+                if let Some(at) = stopped.as_ref().filter(|_| {
+                    (offline && error.code.as_deref() != Some("OTHER_DEVICE"))
+                        || matches!(error.status, Some(408 | 502 | 503 | 504))
+                }) {
+                    let url = reached.get("url").as_str().unwrap_or("");
+                    self.retry_transfer(&id, self.remote_for(&reached, url), at.clone());
+                }
+                if offline && !relocated && stopped.is_none() {
                     if let Some(moved) = self.relocate(&reached).await {
                         self.clear_progress(&id);
                         return Box::pin(self.sync_peer(moved, true)).await;
@@ -275,7 +290,7 @@ impl Sync {
                     log::warn!("[Sync] {}: {msg}", peer_label(&peer));
                 }
                 if !offline || before.get("state").as_str() != Some("offline") {
-                    let stopped = self.vol.lock_or_recover().progress.as_ref().filter(|p| p.get("peerId").as_str() == Some(id.as_str())).map(|p| jsobj! {"phase" => p.get("phase").clone(), "percent" => p.get("percent").clone()}).unwrap_or(Value::Null);
+                    let stopped = stopped.map(|p| jsobj! {"phase" => p.get("phase").clone(), "percent" => p.get("percent").clone()}).unwrap_or(Value::Null);
                     let entry = jsobj! {
                         "at" => started, "durationMs" => now_ms() - started, "peerId" => id.as_str(), "peerName" => reached.get("name").clone(), "direction" => "outgoing",
                         "url" => reached.get("url").clone(), "ok" => false, "offline" => offline, "error" => if offline { Value::Null } else { Value::from(msg.as_str()) },
@@ -297,8 +312,6 @@ impl Sync {
             let mut vol = self.vol.lock_or_recover();
             if vol.progress.as_ref().map(|p| p.get("peerId").as_str() == Some(id)).unwrap_or(false) {
                 vol.progress = None;
-                vol.last_progress_notify = None;
-                vol.last_progress_phase = None;
                 true
             } else {
                 false
@@ -339,6 +352,11 @@ impl Sync {
         if answer.paused {
             self.vol.lock_or_recover().status.insert(id.to_string(), merged(before, jsobj! {"state" => "paused", "lastError" => Value::Null}));
             return Ok(None);
+        }
+        {
+            let mut vol = self.vol.lock_or_recover();
+            if answer.resting && answer.can_sync { vol.resting_peers.insert(id.to_owned()); }
+            else { vol.resting_peers.remove(id); }
         }
         let (dv, ask_here) = self.blocking(|s| (s.sync_version(), s.ask_every_time())).await;
         let versions = format!("{dv}|{}", crate::jsjson::to_js_string(&answer.version));

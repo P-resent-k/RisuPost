@@ -52,6 +52,7 @@ export function currentScreen(): ScreenKind {
 
 let started = false
 let lastSent: string | null = null
+let resumedAt = -Infinity
 let timer: ReturnType<typeof setTimeout> | null = null
 let savedTimer: ReturnType<typeof setTimeout> | null = null
 let savedRevision = 0
@@ -81,10 +82,15 @@ let sequence = 0
 let lastSerial = 0
 let visibleReady = false
 
+export function presenceSerial() {
+    return lastSerial = Math.max(lastSerial + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000))
+}
+
 async function report(screen: ScreenKind | 'hidden', flushed: boolean, resume = false, networkOnline = false) {
     // Include a page epoch so a previous document's late pagehide cannot
     // override the next page in the same tab (same writer session).
-    const serial = lastSerial = Math.max(lastSerial + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000))
+    const serial = presenceSerial()
+    const resting = screenRest.resting && flushed
     const keepalive = screen === 'hidden'
     const sendOnline = networkOnline || pendingNetworkOnline
     try {
@@ -101,6 +107,9 @@ async function report(screen: ScreenKind | 'hidden', flushed: boolean, resume = 
         }
         if (!started) return
         const payload: Record<string, unknown> = { screen, serial, flushed, resume }
+        // Older servers already accept home/hidden. A resting tab can
+        // receive updates but is never a second writer or a busy editor.
+        if (resting) payload.resting = true
         const saved = savedRevision
         if (screen === 'other' && flushed) payload.sendOnly = true
         if (flushed && saved > announcedRevision) payload.saved = true
@@ -172,6 +181,8 @@ export function canSendSavedChat(unsaved: boolean) {
 
 async function publish(screen: ScreenKind | 'hidden', resume = false, networkOnline = false) {
     const run = ++sequence
+    if (screen === 'hidden') resumedAt = -Infinity
+    else if (resume) resumedAt = performance.now()
     lastSent = screen
     if (screen === 'other') {
         visibleReady = false
@@ -283,19 +294,20 @@ const onVisibility = () => {
         if (timer) clearTimeout(timer)
         timer = null
         void publish('hidden')
-    } else {
-        void publish(currentScreen(), true)
-        schedule()
-    }
+    } else onBack()
 }
 const onPageHide = () => { void publish('hidden') }
 // Coming back (an Android WebView resumes its paused timers; focus or
 // pageshow may come without a visibility change): report at once instead of
 // waiting for the next scheduled report.
-const onBack = () => {
+const onBack = (event?: Event) => {
     if (!started) return
     if (document.visibilityState === 'hidden') { if (screenRest.resting) void publish('hidden'); return }
-    void publish(currentScreen(), true)
+    // Android commonly sends visibilitychange, focus and pageshow together.
+    // A checkpoint entering rest must still supersede a pending busy report.
+    const screen = currentScreen()
+    if (event?.type !== SCREEN_REST_EVENT && screen === lastSent && performance.now() - resumedAt < 250) return
+    void publish(screen, true)
     schedule()
 }
 const onOnline = () => {
@@ -351,6 +363,7 @@ export function stopScreenPresence() {
     savedTimer = null
     announcedRevision = savedRevision = 0
     lastSent = null
+    resumedAt = -Infinity
     if (timer) clearTimeout(timer)
     timer = null
     for (const unsubscribe of unsubscribers.splice(0)) unsubscribe()

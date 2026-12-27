@@ -37,12 +37,13 @@ export const screenRest = $state({
     // Browsing an inactive copy never hands it a writer lock.
     browsing: false,
     draft: '' as '' | 'sending' | 'offered' | 'failed',
-    switching: false, canOpenLocal: false, issue: null as SwitchIssue | null,
+    switching: false, openingLocal: false, issue: null as SwitchIssue | null,
     ticket: null as Ticket | null, target: null as Destination | null,
 })
 
 let releasing: Promise<boolean> | undefined
 let activationAbort: AbortController | null = null
+let lastActivation = 0
 let switchBarrier: Promise<void> | null = null
 
 // A database arrival during a switch belongs to the ticket. On cancellation
@@ -54,14 +55,14 @@ export function cancelActivation() {
     activationAbort?.abort()
     activationAbort = null
     screenRest.switching = false
-    screenRest.canOpenLocal = false
+    screenRest.openingLocal = false
     screenRest.ticket = null
     screenRest.target = null
     screenRest.issue = null
 }
 
 async function release(offer?: () => DraftOffer | undefined, automatic?: SyncStatus) {
-    const [{ checkpointScreen }, { forageStorage }, { NodeStorage }, { deviceSyncState }] = await Promise.all([
+    const [{ checkpointScreen, presenceSerial }, { forageStorage }, { NodeStorage }, { deviceSyncState }] = await Promise.all([
         import('./screenPresence.svelte'), import('../globalApi.svelte'), import('../storage/nodeStorage'), import('./deviceSyncStatus.svelte'),
     ])
     if (!await checkpointScreen()) return false
@@ -85,10 +86,12 @@ async function release(offer?: () => DraftOffer | undefined, automatic?: SyncSta
         else sessionStorage.removeItem(READ_ONLY)
     } catch { /* only until a reload */ }
     screenRest.resting = true
+    const serial = presenceSerial()
     // Announce readiness after the optional offer has reached this server.
     if (!draft) window.dispatchEvent(new Event(SCREEN_REST_EVENT))
     try {
         const headers: Record<string, string> = { 'risu-auth': await forageStorage.createAuth(), 'x-session-id': NodeStorage.currentSessionId() }
+        headers['x-risu-rest-serial'] = String(serial)
         if (draft) {
             headers['x-risu-handoff-draft'] = '1'
             headers['content-type'] = 'application/json'
@@ -168,18 +171,21 @@ export function switchResult(status: SyncStatus, ticket: Ticket, owner: string):
     return 'pending'
 }
 
-async function openHere(status: SyncStatus, useLocal = false) {
-    const [{ forageStorage }, { suppressUnloadPrompt }, { rememberDestination }] = await Promise.all([
+async function openHere(status: SyncStatus | null, signal: AbortSignal) {
+    const [{ forageStorage }, { suppressUnloadPrompt }, { rememberDestination, forgetDestination }] = await Promise.all([
         import('../globalApi.svelte'), import('../../preload'), import('./continueElsewhere.svelte'),
     ])
+    if (signal.aborted) return
     if (!await forageStorage.claimWriterLock()) throw Error('Writer lock unavailable')
+    if (signal.aborted) return
     // Resolve by stable ids against the newly loaded list, never by a
     // pre-merge array position. A deleted destination falls back to home.
     const dest = screenRest.target
-    const source = status.activeDevice?.from
+    const source = status?.activeDevice?.from
     const last = source ? status.devices?.[source] : null
-    if (dest) rememberDestination(dest)
-    else if (!useLocal && last?.chaId && last.chatId) rememberDestination({ chaId: last.chaId, chatId: last.chatId })
+    if (!status) forgetDestination()
+    else if (dest) rememberDestination(dest)
+    else if (last?.chaId && last.chatId) rememberDestination({ chaId: last.chaId, chatId: last.chatId })
     try {
         sessionStorage.removeItem(KEY)
         sessionStorage.removeItem(READ_ONLY)
@@ -207,6 +213,41 @@ async function keepLoadedHome(status: SyncStatus, ticket: Ticket, target: Destin
     return result?.ok && result.data.ok === true ? openDestination(target, stillReady) : false
 }
 
+/** A real transfer may spend minutes on a single file, then briefly report
+ * no progress while confirming the receipt. Idle time, not total elapsed
+ * time, controls the fallback. An unrelated, noisy peer cannot extend it. */
+export function handoffWait(start: number) {
+    let deadline = start + 12_000
+    let lastWork = ''
+    let lastTransfer = ''
+    let busy = false
+    return (status: SyncStatus, source: string | undefined, now: number) => {
+        const peers = status.peers.filter(p => !source || p.id === source)
+        const p = status.progress
+        const batch = status.latestTransfer
+        const related = (id?: string) => !source || id === source
+        const transfer = batch && related(batch.peerId) ? [batch.id, batch.state, batch.at].join('/') : ''
+        const retry = peers.find(p => p.reconnecting)
+        const active = Boolean(p && related(p.peerId) || retry || status.transferActive && (!batch || related(batch.peerId)))
+        const work = active ? [p?.phase, p?.done, p?.total, p?.batch?.done, retry?.retryAttempt, transfer].join('/') : ''
+        if (active && lastWork !== work) deadline = now + (retry ? 30_000 : 120_000)
+        else if (!active && (busy || transfer && lastTransfer && transfer !== lastTransfer)) deadline = now + 12_000
+        // Phase gaps and status reads without an advertised total are normal.
+        // A read that never advances must still time out.
+        if (status.syncing && !p && !busy && now - start < 12_000) deadline = Math.max(deadline, start + 24_000)
+        lastWork = work
+        lastTransfer = transfer
+        busy = active
+        return now >= deadline
+    }
+}
+
+export function openLocalCopy() {
+    if (screenRest.openingLocal) return
+    cancelActivation()
+    return activateDevice(undefined, true)
+}
+
 /** Do not take the write lock or load a stale copy on an unanswered switch.
  * Retrying after a conflict keeps the same ticket and its completed work. */
 export async function activateDevice(target?: Destination, localOnly = false) {
@@ -225,16 +266,13 @@ export async function activateDevice(target?: Destination, localOnly = false) {
         screenRest.browsing = false
     }
     screenRest.switching = true
+    screenRest.openingLocal = localOnly
     screenRest.optionsOpen = false
-    screenRest.canOpenLocal = false
     screenRest.issue = null
     screenRest.target = target ?? null
     const ctrl = activationAbort = new AbortController()
     let finishSwitch: () => void
     const barrier = switchBarrier = new Promise<void>(resolve => { finishSwitch = resolve })
-    const localOfferTimer = setTimeout(() => {
-        if (activationAbort === ctrl && screenRest.switching) screenRest.canOpenLocal = true
-    }, 3_000)
     let opening = false
     let liveHome = false
     try {
@@ -250,6 +288,8 @@ export async function activateDevice(target?: Destination, localOnly = false) {
         if (!ticket || target || localOnly) {
             const result = await syncApi('/api/sync/pause', {
                 paused: false, activate: screenId, awaitSync: !localOnly, from: screenRest.target?.deviceId,
+                serial: lastActivation = Math.max(lastActivation + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000)),
+                localOpen: localOnly,
                 // Changing tabs on the very same server must not implicitly
                 // restart an intentionally paused second database.
                 keepPaused: !screenRest.target,
@@ -257,23 +297,30 @@ export async function activateDevice(target?: Destination, localOnly = false) {
             if (ctrl.signal.aborted) return
             if (!result.ok) throw Error('Activation failed')
             ticket = result.data.activeDevice
-            if (!ticket && localOnly) {
-                const status = await refreshDeviceSync()
-                if (ctrl.signal.aborted) return
-                if (!status) throw Error('No local status')
-                await openHere(status, true)
+            // No remote receipt, status poll, merge question or destination
+            // lookup on an explicit local open. Keep the local writer fence.
+            if (localOnly) {
+                await openHere(null, ctrl.signal)
                 opening = true
                 return
             }
             if (!ticket?.id) throw Error('Activation not confirmed')
             screenRest.ticket = ticket
         }
-        const started = performance.now()
+        const timedOut = handoffWait(performance.now())
         let delay = 75
+        let failedReads = 0
         while (!ctrl.signal.aborted) {
-            const status = await refreshDeviceSync()
+            // The first check must follow the activation. Later waits can
+            // be woken by the shared reader itself. Reuse that fresh result.
+            const status = await refreshDeviceSync({ maxAgeMs: delay > 75 ? 60 : 0 })
             if (ctrl.signal.aborted) return
-            if (!status || deviceSyncState.unreachable) throw Error('Device server unavailable')
+            if (!status || deviceSyncState.unreachable) {
+                if (++failedReads >= 4) throw Error('Device server unavailable')
+                await waitForSyncStatusUpdate(250 * failedReads, ctrl.signal)
+                continue
+            }
+            failedReads = 0
             const outcome = switchResult(status, ticket, screenId)
             if (outcome === 'ready') {
                 if (liveHome && target && await keepLoadedHome(status, ticket, target, ctrl.signal)) {
@@ -282,7 +329,7 @@ export async function activateDevice(target?: Destination, localOnly = false) {
                     return
                 }
                 if (ctrl.signal.aborted || (liveHome && !await restThisScreen()) || ctrl.signal.aborted) return
-                await openHere(status, localOnly)
+                await openHere(status, ctrl.signal)
                 opening = true
                 return
             }
@@ -294,7 +341,7 @@ export async function activateDevice(target?: Destination, localOnly = false) {
                 }
                 return
             }
-            if (performance.now() - started > (status.progress ? 120_000 : 12_000)) {
+            if (timedOut(status, ticket.from, performance.now())) {
                 const peer = status.peers.find(p => p.id === ticket.from)
                 screenRest.issue = peer?.state === 'offline' || peer?.state === 'paused' ? 'handoffOffline' : 'handoffWaiting'
                 // A retry should also reprobe a previously unreachable peer.
@@ -303,7 +350,7 @@ export async function activateDevice(target?: Destination, localOnly = false) {
                 return
             }
             await waitForSyncStatusUpdate(delay, ctrl.signal)
-            delay = Math.min(Math.round(delay * 1.6), 700)
+            delay = Math.min(Math.round(delay * 1.6), status.progress || status.transferActive ? 1_500 : 700)
         }
     } catch {
         if (!ctrl.signal.aborted) {
@@ -312,7 +359,6 @@ export async function activateDevice(target?: Destination, localOnly = false) {
             screenRest.target = null
         }
     } finally {
-        clearTimeout(localOfferTimer)
         if (liveHome && screenRest.issue && activationAbort === ctrl) await restThisScreen(true)
         if (switchBarrier === barrier) switchBarrier = null
         finishSwitch!()
@@ -320,7 +366,7 @@ export async function activateDevice(target?: Destination, localOnly = false) {
             activationAbort = null
             if (!opening) {
                 screenRest.switching = false
-                screenRest.canOpenLocal = false
+                screenRest.openingLocal = false
             }
         }
     }

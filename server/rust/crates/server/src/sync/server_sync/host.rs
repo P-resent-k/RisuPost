@@ -323,8 +323,6 @@ impl LocalStore for ServerHost<'_> {
                 let _ = self.ctx.view_bytes(self.st);
                 let _ = self.ctx.refresh_etag(self.st);
             }
-        } else if is_mobile_platform(platform) {
-            let _ = crate::memory::purge_os_allocator();
         }
         Ok(())
     }

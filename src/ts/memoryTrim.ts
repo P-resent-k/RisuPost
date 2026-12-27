@@ -27,12 +27,23 @@ export function runMemoryTrim(level = 20) {
 export function initMemoryTrim() {
     if (initialized || typeof window === 'undefined') return
     initialized = true
+    // The shell and the low-memory WebView can report the same background
+    // transition. Never scan all inactive chats twice, or on a late callback
+    // after the user has returned. Actual memory pressure is never deferred.
+    let trimmedHidden = false
+    function backgroundTrim() {
+        if (trimmedHidden || document.visibilityState !== 'hidden') return
+        trimmedHidden = true
+        runMemoryTrim(20)
+    }
     window.addEventListener('risupost-memory-trim', (e: Event) => {
         const level = Number((e as CustomEvent<{ level?: number }>)?.detail?.level ?? 15)
+        if (level === 20 && typeof document !== 'undefined') return backgroundTrim()
         runMemoryTrim(Number.isFinite(level) ? level : 15)
     })
     if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState !== 'hidden') trimmedHidden = false
             if (hiddenTimer) {
                 clearTimeout(hiddenTimer)
                 hiddenTimer = null
@@ -40,7 +51,7 @@ export function initMemoryTrim() {
             if (document.visibilityState === 'hidden' && isLowSpecDevice()) {
                 hiddenTimer = setTimeout(() => {
                     hiddenTimer = null
-                    if (document.visibilityState === 'hidden') runMemoryTrim(20)
+                    backgroundTrim()
                 }, 4_000)
             }
         })

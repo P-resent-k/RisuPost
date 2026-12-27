@@ -201,41 +201,15 @@ pub extern "system" fn Java_dev_risupost_local_NativeServer_stop<'l>(_env: JNIEn
 /// Drops the server's rebuildable caches (`risupost_server::release_memory`,
 /// never blocks), then hands freed heap back to the system.
 pub fn trim_memory(level: i32) {
+    // onStop may have queued this while the user had already returned.
+    // Real low-memory callbacks are never dropped.
+    const UI_HIDDEN: i32 = 20;
+    if level == UI_HIDDEN && risupost_server::app_shell::screen_visible() {
+        return;
+    }
+    // release_memory() already calls purge_os_allocator() once.
     risupost_server::release_memory();
-    let purged = purge_allocator();
-    log::info!("[Server] trim memory (level {level}): allocator purge {}", if purged { "done" } else { "not available" });
-}
-
-/// bionic `mallopt(M_PURGE_ALL / M_PURGE)` (API 34 / 28+), looked up at run
-/// time so the library still loads on API 24..27, which lack the options.
-#[cfg(target_os = "android")]
-fn purge_allocator() -> bool {
-    use std::os::raw::{c_char, c_int, c_void};
-    const RTLD_NOW: c_int = 2;
-    const M_PURGE: c_int = -101;
-    const M_PURGE_ALL: c_int = -104;
-    #[link(name = "dl")]
-    extern "C" {
-        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-    unsafe {
-        let libc = dlopen(c"libc.so".as_ptr(), RTLD_NOW);
-        if libc.is_null() {
-            return false;
-        }
-        let sym = dlsym(libc, c"mallopt".as_ptr());
-        if sym.is_null() {
-            return false;
-        }
-        let mallopt: extern "C" fn(c_int, c_int) -> c_int = std::mem::transmute(sym);
-        mallopt(M_PURGE_ALL, 0) == 1 || mallopt(M_PURGE, 0) == 1
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn purge_allocator() -> bool {
-    false
+    log::info!("[Server] trim memory (level {level})");
 }
 
 #[no_mangle]

@@ -98,7 +98,7 @@ class Device {
     }
 
     /** Reports this device's screen as being on `screen` (home, sync, other, hidden). */
-    async present(screen: string, id = `screen-${this.name}`, details: {serial?: number, flushed?: boolean, sendOnly?: boolean, saved?: boolean} = {}) {
+    async present(screen: string, id = `screen-${this.name}`, details: {serial?: number, flushed?: boolean, sendOnly?: boolean, saved?: boolean, resting?: boolean} = {}) {
         if (id === `screen-${this.name}`) this.screen = screen === 'hidden' ? null : screen
         const result = await this.call('/api/sync/presence', {
             method: 'POST', headers: { 'content-type': 'application/json', 'x-session-id': id }, body: JSON.stringify({ screen, ...details }),
@@ -401,7 +401,7 @@ it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('rust2'))('transfers on
     }
 }, 120_000)
 
-type InterceptAction = (() => Promise<void>) | 'disconnect' | 'cut-link'
+type InterceptAction = (() => Promise<void>) | 'disconnect' | 'cut-link' | 'gateway' | { during: () => Promise<void> }
 type InterceptNext = (url: string, action: InterceptAction) => void
 
 // Delay one peer response during a competing edit, or lose it after the
@@ -428,12 +428,29 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
             req.resume()
             return unavailable()
         }
+        if (pending?.action === 'gateway' && pending.url === req.url) {
+            pending = undefined
+            req.resume()
+            return unavailable()
+        }
         if (req.url === '/api/sync/version?automatic=1') policyChecks++
+        const slow = pending && req.url === pending.url && typeof pending.action === 'object' ? pending.action : null
+        if (slow) pending = undefined
         const target = request({ hostname: '127.0.0.1', port: home.port, path: req.url, method: req.method, headers: req.headers }, reply => {
+            if (slow && req.url?.endsWith('/read')) {
+                res.writeHead(reply.statusCode!, reply.headers)
+                reply.once('data', chunk => {
+                    reply.pause()
+                    res.write(chunk)
+                    void slow.during().catch(e => { failed = e }).finally(() => reply.pipe(res))
+                })
+                return
+            }
             const forward = () => { res.writeHead(reply.statusCode!, reply.headers); reply.pipe(res) }
             if (pending && req.url === pending.url) {
                 const { action } = pending
                 pending = undefined
+                if (action === 'gateway' || typeof action === 'object') return unavailable()
                 if (action === 'disconnect' || action === 'cut-link') {
                     if (reply.statusCode !== 200) failed = new Error(`${req.url} returned ${reply.statusCode} before disconnect`)
                     disconnected = action
@@ -447,7 +464,13 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
         req.on('error', () => target.destroy())
         res.on('close', () => target.destroy())
         target.on('error', () => res.destroy())
-        req.pipe(target)
+        if (slow && req.url?.endsWith('/write')) {
+            req.once('data', chunk => {
+                req.pause()
+                target.write(chunk)
+                void slow.during().catch(e => { failed = e }).finally(() => req.pipe(target))
+            })
+        } else req.pipe(target)
     })
     try {
         await new Promise<void>((ok, fail) => proxy.once('error', fail).listen(port, '127.0.0.1', ok))
@@ -473,6 +496,119 @@ async function withSyncInterception(test: (home: Device, phone: Device, intercep
 }
 
 describe.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('phone=rust2'))('edits during automatic sync', () => {
+    it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
+        'shows actual HTTP body progress on both sides of a throttled upload and download', () =>
+            withSyncInterception(async (home, phone, intercept) => {
+                for (const pull of [false, true]) {
+                    const [sender, receiver] = pull ? [home, phone] : [phone, home]
+                    const key = 'assets/large-' + sender.name + '.webp'
+                    const bytes = Buffer.alloc(12 * 1024 * 1024, pull ? 43 : 87)
+                    let inspected = false
+                    intercept('/api/sync/blobs/' + (pull ? 'read' : 'write'), { during: async () => {
+                        const deadline = Date.now() + 4_000
+                        while (Date.now() < deadline) {
+                            const [sent, received] = await Promise.all([sender, receiver].map(async d => (await d.json('/api/sync/status')).body))
+                            if (sent.progress?.batch?.done && received.progress?.batch?.done) {
+                                expect(sent.progress).toMatchObject({ phase: 'files', direction: 'send', total: bytes.length })
+                                expect(received.progress).toMatchObject({ phase: 'files', direction: 'receive', total: bytes.length })
+                                expect(received.progress.batch.done).toBeLessThan(received.progress.batch.total)
+                                expect(received.progress.batch.total).toBeGreaterThanOrEqual(bytes.length)
+                                for (const state of [sent, received]) {
+                                    expect(JSON.stringify(state.progress)).not.toContain('large-')
+                                    expect(state.progress.batch.done).toBeLessThanOrEqual(state.progress.batch.total)
+                                }
+                                inspected = true
+                                break
+                            }
+                            await new Promise(resolve => setTimeout(resolve, 50))
+                        }
+                    } })
+                    await sender.writeKey(key, bytes)
+                    await phone.run()
+                    expect(inspected, sender.name + ' to ' + receiver.name).toBe(true)
+                    expect((await receiver.readKey(key)).equals(bytes)).toBe(true)
+                    expect((await home.json('/api/sync/status')).body.progress).toBeFalsy()
+                }
+            }), 60_000)
+
+    it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
+        'syncs in both directions while a resting tab stays passive and rejects delayed pre-rest heartbeats', () =>
+            withSyncInterception(async (home, phone) => {
+                for (const [sender, receiver, n] of [[phone, home, 0], [home, phone, 30]] as const) {
+                    const id = 'screen-' + receiver.name
+                    await receiver.present('other', id, { serial: n + 11 })
+                    const released = await receiver.call('/api/session/release', {
+                        method: 'POST', headers: { 'x-session-id': id, 'x-risu-rest-serial': String(n + 13) },
+                    })
+                    expect(released.ok).toBe(true)
+                    const late = await receiver.present('other', id, { serial: n + 12 })
+                    expect(late.canSync).toBe(true)
+                    const passive = () => receiver.call('/api/sync/status', { headers: {
+                        'x-session-id': id, 'x-risu-resting': '1', 'x-activation-screen': 'must-not-adopt',
+                    } }).then(r => r.json())
+                    const before = await passive()
+                    expect(before.canSync).toBe(true)
+                    expect((await receiver.json('/api/sync/status')).body.otherScreens).toBe(0)
+                    const room = await sender.readChat('alice', 'a1')
+                    room.message.push({ role: 'user', data: 'while ' + receiver.name + ' rests' })
+                    await sender.writeChat('alice', 'a1', room)
+                    await sender.present('other', undefined, { serial: n + 20, flushed: true, saved: true, sendOnly: true })
+                    const deadline = Date.now() + 8_000
+                    while (Date.now() < deadline && (await receiver.readChat('alice', 'a1')).message.length !== room.message.length) {
+                        await new Promise(resolve => setTimeout(resolve, 75))
+                    }
+                    expect((await receiver.readChat('alice', 'a1')).message).toEqual(room.message)
+                    await phone.run()
+                    const status = (await sender.json('/api/sync/status')).body
+                    expect((status.peers[0] ?? status.inbound[0]).resting).toBe(true)
+                    expect((await passive()).activeDevice).toEqual(before.activeDevice)
+                    // A separate live editor still vetoes a write.
+                    expect((await receiver.present('other', 'editing-tab', { serial: 1 })).canSync).toBe(false)
+                    await receiver.present('hidden', 'editing-tab', { serial: 2, flushed: true })
+                    await sender.present('home', undefined, { serial: n + 21, flushed: true })
+                }
+            }), 60_000)
+
+    it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
+        'recovers automatically when only the data request fails and the watch stays open in either direction', async () => {
+            for (const pull of [true, false]) {
+                await withSyncInterception(async (home, phone, intercept) => {
+                    const [sender, receiver] = pull ? [home, phone] : [phone, home]
+                    const room = await sender.readChat('alice', 'a1')
+                    await sender.present('other', undefined, { serial: 1 })
+                    await phone.run()
+                    room.message.push({ role: 'user', data: 'an interrupted private message' })
+                    intercept('/api/sync/' + (pull ? 'entities' : 'apply'), 'gateway')
+                    await sender.writeChat('alice', 'a1', room)
+                    await sender.present('other', undefined, { serial: 2, flushed: true, saved: true, sendOnly: true })
+                    let observed = false
+                    const deadline = Date.now() + 10_000
+                    while (Date.now() < deadline) {
+                        const state = (await phone.json('/api/sync/status')).body
+                        const peer = state.peers[0]
+                        if (peer.reconnecting && peer.stoppedAt) {
+                            observed = true
+                            expect(peer.stoppedAt.phase).toBe(pull ? 'transfer' : 'apply')
+                            expect(peer.retryAttempt).toBeGreaterThan(0)
+                            expect(JSON.stringify(state)).not.toContain('an interrupted private message')
+                        }
+                        if (observed && !state.syncing && !peer.reconnecting && !peer.stoppedAt &&
+                            (await receiver.readChat('alice', 'a1')).message.length === room.message.length) break
+                        await new Promise(resolve => setTimeout(resolve, 50))
+                    }
+                    expect(observed, pull ? 'pull retry' : 'push retry').toBe(true)
+                    for (const device of [sender, receiver]) {
+                        expect((await device.readChat('alice', 'a1')).message).toEqual(room.message)
+                        const status = (await device.json('/api/sync/status')).body
+                        expect(status.offlineHalted).toBe(false)
+                        expect(status.peers[0]?.stoppedAt).toBeFalsy()
+                        expect(status.latestTransfer.direction).toBe(device === sender ? 'send' : 'receive')
+                        expect(JSON.stringify(status.latestTransfer)).not.toMatch(/private message|alice|items|name/)
+                    }
+                })
+            }
+        }, 45_000)
+
     it.skipIf(process.env.RISUPOST_TEST_SERVER_MAP?.includes('home=rust2'))(
         'resumes a burst from an open chat after a dropped apply or acknowledgement without waiting for a periodic sync', async () => {
             for (const origin of ['home', 'phone']) {

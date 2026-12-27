@@ -548,17 +548,13 @@ async fn persist_loop(state: AppState) {
                         if fire {
                             *ctx.persist_due.lock_or_recover() = None;
                             let _ = ctx.write_pending(st, "database");
-                            // On Android/iOS, drop the temporary serialized DB view, manifest cache,
-                            // and auxiliary caches right after persisting a turn so peak RAM returns
-                            // to the OS before LMK triggers.
+                            // Saving a turn is not a memory-pressure event. A global
+                            // trim here evicted the live sync index/base and SQLite
+                            // pages while holding the writer queue on every turn.
+                            // Keep hot hashes, bound the temporary encoding, and
+                            // leave heavy cleanup to idle and OS pressure hooks.
                             #[cfg(any(target_os = "android", target_os = "ios"))]
-                            {
-                                let _ = ctx.release_derived(st);
-                                let _ = ctx.manifests.clear_cache();
-                                let _ = crate::memory::run_releasers();
-                                let _ = ctx.kv.try_shrink_memory();
-                                let _ = crate::memory::purge_os_allocator();
-                            }
+                            ctx.trim_mobile_view(st, crate::app_shell::screen_visible());
                         }
                     })
                     .await;

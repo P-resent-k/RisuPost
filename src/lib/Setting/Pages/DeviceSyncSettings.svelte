@@ -4,6 +4,7 @@
     import { onDestroy, onMount } from "svelte";
     import SyncAddress from "./SyncAddress.svelte";
     import SyncRoutes from "./SyncRoutes.svelte";
+    import SyncProgressView from "src/lib/Others/SyncProgress.svelte";
     import { language } from "src/lang";
     import { flushSaves, requestImmediateSave, trackCharacterForSave } from "src/ts/globalApi.svelte";
     import { alertConfirm, notifyError, notifyWarning } from "src/ts/alert";
@@ -17,6 +18,7 @@
         openQuestions,
         openSyncQuestion,
         refreshDeviceSync,
+        showTransferProgress,
         standbyReason,
         syncApi,
         type SyncPeer,
@@ -332,7 +334,7 @@
         if (p.total > 1) {
             return `${phase} ${p.percent}% (${Math.round(p.done)} / ${Math.round(p.total)})`;
         }
-        return `${phase} ${p.percent}%`;
+        return p.total > 0 ? `${phase} ${p.percent}%` : phase;
     }
 
     function conflictName(id: string, kept?: string) {
@@ -722,6 +724,7 @@
             const diag = describeSyncSetupError(undefined, peer.lastError ?? undefined, ko);
             return `${text.stateError}: ${diag.title}`;
         }
+        if (peer.resting) return text.activity.resting;
         if (!peer.lastSyncAt) return text.stateWaiting;
         return `${text.stateSynced} ${new Date(peer.lastSyncAt).toLocaleString()}`;
     }
@@ -780,6 +783,9 @@
                     </div>
                 </div>
 
+                {#if showTransferProgress(deviceSyncState.status)}
+                    <SyncProgressView />
+                {/if}
                 {#if peers.length === 0}
                     <p class="text-sm text-textcolor2">
                         {inboundDevices > 0
@@ -814,14 +820,6 @@
                                 <div class="text-sm mt-0.5 {peer.state === 'error' ? 'text-draculared' : 'text-textcolor2'}">
                                     {describePeerState(peer)}
                                 </div>
-                                {#if activeProgress}
-                                    <div class="mt-2 h-1.5 w-full rounded-full bg-selected overflow-hidden">
-                                        <div
-                                            class="h-full bg-primary transition-[width] duration-200"
-                                            style:width="{Math.max(4, activeProgress.percent)}%"
-                                        ></div>
-                                    </div>
-                                {/if}
                                 {#if hints.length > 0 && !activeProgress}
                                     <ul class="mt-1.5 list-disc pl-4 text-xs text-textcolor2 space-y-0.5">
                                         {#each hints as hint}

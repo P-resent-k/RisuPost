@@ -43,6 +43,10 @@ export function rememberDestination(target: Target) {
     } catch { /* the home screen can still open the row */ }
 }
 
+export function forgetDestination() {
+    try { sessionStorage.removeItem(RESUME_KEY) } catch { /* unavailable */ }
+}
+
 async function restoreDestination() {
     let dest: Target & { at: number }
     try {

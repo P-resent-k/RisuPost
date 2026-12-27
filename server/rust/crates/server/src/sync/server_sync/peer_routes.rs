@@ -153,7 +153,11 @@ pub(super) async fn pair(Extension(r): Extension<SyncRef>, req: Request) -> Resp
         }
         s.set_meta("tokens", &tokens);
         drop(_g);
-        s.vol.lock_or_recover().activity.forget(&peer_id);
+        let mut vol = s.vol.lock_or_recover();
+        vol.activity.forget(&peer_id);
+        vol.transfers.forget(&peer_id);
+        vol.resting_peers.remove(&peer_id);
+        drop(vol);
         s.lan.own_addresses()
     })
     .await;
@@ -206,6 +210,14 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
         .await;
     let ask = mode == "ask";
     let (screen, can_sync) = s.availability();
+    let (resting, changed) = {
+        let mut v = s.vol.lock_or_recover();
+        let changed = if header_str(req.headers(), "x-risu-resting") == Some("1") {
+            v.resting_peers.insert(did.clone())
+        } else { v.resting_peers.remove(&did) };
+        (v.presence.resting(), changed)
+    };
+    if changed { s.notify_ui(); }
     let received = s.received(&active);
     let drafts = header_str(req.headers(), "x-risu-handoff-draft") == Some("1");
     let offered = drafts && can_sync && !paused && s.draft_offered(&did, &active);
@@ -224,6 +236,7 @@ pub(super) async fn version(Extension(r): Extension<SyncRef>, req: Request) -> R
         jsobj! {
             "version" => dv.as_str(), "protocol" => PROTOCOL as f64, "addresses" => addresses, "ask" => ask,
             "mode" => mode, "screen" => screen, "canSync" => can_sync, "watchRevision" => revision as f64,
+            "resting" => resting,
             "sendOnly" => if header_str(req.headers(), "x-risu-send-only") == Some("1") { Value::Bool(s.source_only()) } else { Value::Undefined },
             "activeDevice" => active, "handoffReady" => received,
             "draftTransfer" => if drafts { Value::Num(1.0) } else { Value::Undefined },
@@ -318,6 +331,7 @@ async fn index_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Ok(d) => d,
         Err(e) => return e,
     };
+    let _meter = s.incoming_meter(&device, &req);
     let peer = device.get("deviceId").as_str().unwrap_or("").to_owned();
     let since = header_str(req.headers(), wire::HEADER).map(str::to_owned);
     let fast = header_str(req.headers(), "accept-encoding") == Some(STRUCTURED_ENCODINGS);
@@ -334,6 +348,7 @@ async fn index_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
 async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
     let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
+    let meter = s.incoming_meter(&device, &req);
     let fast = header_str(req.headers(), "accept-encoding") == Some(STRUCTURED_ENCODINGS);
     let body = match read_packed(req).await {
         Ok(v) => v,
@@ -375,7 +390,7 @@ async fn entities_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp 
         packed_sync(&reply, fast)
     }).await;
     ticket.finish("provided");
-    response
+    meter.send(response)
 }
 
 /// `{expect, upserts, removes}` as sent; anything malformed is refused whole.
@@ -464,7 +479,8 @@ async fn apply_route(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Err(e) => return e,
     };
     let permit = PeerPermit::new(req.headers(), &device);
-    let body = match read_packed(req).await {
+    let meter = s.incoming_meter(&device, &req);
+    let body = match read_packed(meter.receive(req)).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -552,9 +568,8 @@ pub(super) fn local_blobs(s: &Sync) -> LocalBlobs {
 
 async fn blobs_list(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
-    if let Err(e) = peer_gate(&s, req.headers(), true).await {
-        return e;
-    }
+    let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
+    let _meter = s.incoming_meter(&device, &req);
     match local_blobs(&s).list().await {
         Ok(l) => packed(&l.to_value()),
         Err(e) => err_resp(e),
@@ -564,6 +579,7 @@ async fn blobs_list(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
 async fn blobs_read(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     let s = sync_or_resp!(r);
     let device = match peer_gate(&s, req.headers(), true).await { Ok(d) => d, Err(e) => return e };
+    let meter = s.incoming_meter(&device, &req);
     let body = match read_packed(req).await {
         Ok(v) => v,
         Err(e) => return e,
@@ -605,7 +621,7 @@ async fn blobs_read(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
     ticket.finish("provided");
     let mut resp = express::bytes(200, "application/octet-stream", bytes);
     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-transform"));
-    resp
+    meter.send(resp)
 }
 
 async fn blobs_write(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
@@ -615,7 +631,8 @@ async fn blobs_write(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Err(e) => return e,
     };
     let permit = PeerPermit::new(req.headers(), &device);
-    let body = match read_packed(req).await {
+    let meter = s.incoming_meter(&device, &req);
+    let body = match read_packed(meter.receive(req)).await {
         Ok(v) => v,
         Err(e) => return e,
     };

@@ -1,7 +1,7 @@
 <script lang="ts">
     import { CheckCircle2Icon, CircleHelpIcon, MonitorSmartphoneIcon, TriangleAlertIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
-    import { deviceSyncState } from 'src/ts/sync/deviceSyncStatus.svelte'
+    import { deviceSyncState, refreshDeviceSync } from 'src/ts/sync/deviceSyncStatus.svelte'
     import { activateDevice, currentRole, screenRest } from 'src/ts/sync/screenRest.svelte'
 
     let { detail = false }: { detail?: boolean } = $props()
@@ -26,9 +26,12 @@
                 {#if detail}<p>{text.inactiveWarning}</p>{/if}
             {:else if role === 'unknown'}
                 <span><CircleHelpIcon size={15}/>{text.activationUnknown}</span>
+                <button type="button" onclick={() => void refreshDeviceSync()}>{text.activity.statusRetry}</button>
             {/if}
-            <button type="button" disabled={screenRest.switching || deviceSyncState.unreachable}
-                onclick={() => activateDevice()}><MonitorSmartphoneIcon size={15}/>{text.pause}</button>
+            {#if role !== 'unknown'}
+                <button type="button" disabled={screenRest.switching || deviceSyncState.unreachable}
+                    onclick={() => activateDevice()}><MonitorSmartphoneIcon size={15}/>{text.pause}</button>
+            {/if}
             {#if detail && role === 'unassigned'}<p>{text.pauseDesc}</p>{/if}
         {/if}
     </div>

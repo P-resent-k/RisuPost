@@ -8,10 +8,11 @@
 
     type Character = { chaId: string, name: string, chats?: { id?: string, name?: string }[] }
     type Direction = 'all' | 'send' | 'receive'
-    let { batches, status, characters = [] }: {
+    let { batches, status, characters = [], embedded = false }: {
         batches: TransferBatch[]
         status: SyncStatus | null
         characters?: Character[]
+        embedded?: boolean
     } = $props()
 
     const text = language.deviceSync
@@ -90,7 +91,7 @@
     {/if}
 </div>
 
-<ul class="flex flex-col divide-y divide-darkborderc overflow-y-auto overscroll-contain max-h-[44dvh] text-sm">
+<ul class="flex flex-col divide-y divide-darkborderc overflow-y-auto text-sm {embedded ? 'max-h-[min(26dvh,14rem)]' : 'overscroll-contain max-h-[44dvh]'}">
     {#each visible as batch, i (batch.id)}
         {@const incoming = batch.direction === 'receive'}
         {@const active = activeBatch(batch)}

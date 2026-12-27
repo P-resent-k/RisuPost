@@ -16,6 +16,7 @@ vi.mock('src/lang', async () => ({ language: (await import('src/lang/ko')).langu
 const { deviceSyncState, summarizeDeviceSync } = await import('./deviceSyncStatus.svelte')
 const { default: SyncTransferList } = await import('src/lib/Others/SyncTransferList.svelte')
 const { default: DeviceSyncActivity } = await import('src/lib/Others/DeviceSyncActivity.svelte')
+const { default: RestSyncStatus } = await import('src/lib/Others/RestSyncStatus.svelte')
 
 const status: SyncStatus = {
     name: 'PC',
@@ -41,6 +42,7 @@ afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
     deviceSyncState.status = null
+    deviceSyncState.unreachable = false
     syncActivity.open = false
     syncActivity.manual = false
 })
@@ -185,6 +187,62 @@ describe('transfer detail reader', () => {
 })
 
 describe('sync details shown on this device', () => {
+    it('shows inbound batch bytes, the last interruption and names from the resting screen using GET only', async () => {
+        const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json(response().data))
+        vi.stubGlobal('fetch', fetch)
+        const progress = { phase: 'apply' as const, peerId: 'one', percent: 0, done: 0, total: 2,
+            direction: 'receive' as const, batch: { done: 512 * 1024, total: 1024 * 1024 } }
+        deviceSyncState.status = { name: '내 PC', peers: [], inbound: status.inbound, inboundDevices: 2, progress, latestTransfer: batch() }
+        const target = document.createElement('div')
+        const component = mount(RestSyncStatus, { target })
+        try {
+            await tick()
+            expect(target.textContent).toContain('구형 이름')
+            expect(target.textContent).toContain('받기')
+            expect(target.textContent).toContain('512 KB / 1.0 MB')
+            expect(target.textContent).toContain('대화 1개')
+            expect(target.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe('50')
+            expect(fetch).not.toHaveBeenCalled()
+            const toggle = target.querySelector('button')!
+            toggle.click()
+            await vi.waitFor(() => expect(target.textContent).toContain('연우 · 주말 여행'))
+            expect(toggle.getAttribute('aria-expanded')).toBe('true')
+            expect(target.querySelector('[role=dialog]')).toBeNull()
+            expect(syncActivity.open).toBe(false)
+            deviceSyncState.status = { ...status, peers: [{ ...status.peers[0], state: 'offline', reconnecting: true,
+                retryAttempt: 2, stoppedAt: progress }] }
+            await tick()
+            expect(target.textContent).toContain('재연결 2회차')
+            expect(target.textContent).toContain('중단된 단계')
+            expect(target.textContent).toContain('태블릿')
+            expect(target.textContent).toContain('50%')
+            expect(target.textContent).not.toContain('private-url')
+            deviceSyncState.unreachable = true
+            fetch.mockRejectedValueOnce(Error('brief loss'))
+            await vi.waitFor(() => expect(target.textContent).toContain('이전 기록일 수 있습니다'))
+            expect(target.textContent).toContain('연우 · 주말 여행')
+            expect(fetch.mock.calls.every(([url, init]) => url === '/api/sync/activity' && init.method === 'GET'
+                && !('x-activation-screen' in init.headers))).toBe(true)
+            toggle.click()
+            await tick()
+            expect(target.querySelector('[data-testid=rest-sync-details]')).toBeNull()
+        } finally { await unmount(component) }
+    })
+    it('uses indeterminate progress when a handoff is waiting for totals and labels paused devices', async () => {
+        const target = document.createElement('div')
+        deviceSyncState.status = { ...status, syncing: true }
+        const component = mount(RestSyncStatus, { target, props: { switching: true } })
+        try {
+            await tick()
+            const bar = target.querySelector('[role=progressbar]')
+            expect(bar).toBeTruthy()
+            expect(bar.hasAttribute('aria-valuenow')).toBe(false)
+            deviceSyncState.status = { ...status, paused: { at: 1 } }
+            await tick()
+            expect(target.textContent).toContain('동기화 일시 중지')
+            expect(target.querySelector('[role=progressbar]')).toBeNull()
+        } finally { await unmount(component) }
+    })
     it('reopens only an already open dialog after an automatic data reload', () => {
         for (const screen of ['home', 'sync'] as const) {
             syncActivity.open = false

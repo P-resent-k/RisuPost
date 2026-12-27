@@ -2,7 +2,8 @@
     import ActiveDevice from "src/lib/UI/ActiveDevice.svelte"
     import { onMount } from 'svelte'
     import { language } from 'src/lang'
-    import { deviceSyncState, openQuestions, openSyncQuestion, standbyReason, startDeviceSyncPolling, summarizeDeviceSync } from 'src/ts/sync/deviceSyncStatus.svelte'
+    import { deviceSyncState, openQuestions, openSyncQuestion, showTransferProgress, standbyReason, startDeviceSyncPolling, summarizeDeviceSync } from 'src/ts/sync/deviceSyncStatus.svelte'
+    import SyncProgress from 'src/lib/Others/SyncProgress.svelte'
     import { currentRole } from 'src/ts/sync/screenRest.svelte'
     import { showSyncActivity } from 'src/ts/sync/transferActivity.svelte'
     import { inPhoneWindow } from 'src/ts/sync/connectionMode'
@@ -39,7 +40,7 @@
 {#if compact}
     <button class="nu-btn nu-btn-sm nu-status" data-state={summary} title={description} aria-label={description}
         onclick={() => summary === 'question' ? openSyncQuestion()
-            : summary === 'syncing' || status?.progress || status?.transferActive ? showSyncActivity() : openSettings(SettingsRoute.DeviceSync)}>
+            : summary === 'syncing' || showTransferProgress(status) ? showSyncActivity() : openSettings(SettingsRoute.DeviceSync)}>
         <span class="nu-status-dot" aria-hidden="true"></span>
         <span class="nu-status-label">{summary === 'standby' ? language.newUi.syncStandby : label}</span>
         {#if active}<span aria-hidden="true">✓</span>{/if}
@@ -54,6 +55,9 @@
             {summary === 'none' && !phoneWindow ? language.newUi.syncSetUp : language.newUi.syncOpen}
         </button>
     </div>
+    {#if showTransferProgress(status)}
+        <SyncProgress />
+    {/if}
     <!-- Resting and the question (server/node/sync); same as the classic home card. -->
     {#if status && (phoneWindow || summary !== 'none' || status.paused || status.activeDevice || status.otherScreens)}
         <div class="nu-section-head" style="gap:12px;flex-wrap:wrap" data-testid="home-sync-actions">

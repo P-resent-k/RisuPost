@@ -10,9 +10,27 @@ pub(super) struct Screens {
     clean_background: bool,
     pub(super) relay: bool,
     screen_seen: bool,
+    opening_local: Option<(String, Instant)>,
 }
 
 impl Screens {
+    // A previous handoff may still be downloading. Block automatic commits
+    // until the replacement writer has loaded the local copy. A crashed
+    // browser must not leave this gate closed forever.
+    pub(super) fn open_local(&mut self, current: Option<&str>) {
+        self.opening_local = current.map(|id| (id.into(), Instant::now()));
+    }
+
+    pub(super) fn writer_ready(&mut self, id: &str) {
+        if self.opening_local.as_ref().is_some_and(|(old, _)| old != id) {
+            self.opening_local = None;
+        }
+    }
+
+    fn opening(&self) -> bool {
+        self.opening_local.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(15))
+    }
+
     pub(super) fn report(&mut self, id: String, kind: &str, now: f64, serial: f64, flushed: bool) -> bool {
         self.screen_seen = true;
         let old = self.reports.get(&id);
@@ -28,8 +46,12 @@ impl Screens {
         };
         let moved = old.map(|(k, _, _)| k.as_str()) != Some(kind);
         self.reports.insert(id, (kind.to_owned(), now, serial));
-        self.clean_background = kind == "saved" && self.reports.values().all(|(k, _, _)| k == "saved");
+        self.clean_background = self.reports.values().all(|(k, _, _)| matches!(k.as_str(), "saved" | "rest"));
         moved
+    }
+
+    pub(super) fn resting(&self) -> bool {
+        !self.opening() && self.clean_background && self.reports.values().any(|(k, _, _)| k == "rest")
     }
 
     /// True if another tab/screen has reported an active, non-closed state
@@ -50,10 +72,11 @@ impl Screens {
 
     fn state(&mut self, now: f64, ttl: f64) -> (&'static str, bool) {
         self.reports.retain(|_, (_, at, _)| now - *at <= ttl);
+        if self.opening() { return ("busy", false); }
         let mut visible = false;
         for (kind, _, _) in self.reports.values() {
             match kind.as_str() {
-                "home" | "sync" => visible = true,
+                "home" | "sync" | "rest" => visible = true,
                 "hidden" | "saved" => {}
                 _ => return ("busy", false),
             }
@@ -66,11 +89,12 @@ impl Screens {
     // A saved, open chat can supply a snapshot, never accept a write. A
     // second screen that is still saving or editing vetoes even that.
     fn source_only(&self) -> bool {
+        if self.opening() { return false; }
         let mut source = false;
         for (kind, _, _) in self.reports.values() {
             match kind.as_str() {
                 "source" => source = true,
-                "home" | "sync" | "saved" => {}
+                "home" | "sync" | "rest" | "saved" => {}
                 _ => return false,
             }
         }
@@ -79,7 +103,7 @@ impl Screens {
 
     // A hidden or second tab must not acknowledge a different screen's view.
     pub(super) fn sole_reader(&self) -> Option<&str> {
-        let mut readers = self.reports.iter().filter(|(_, (kind, _, _))| kind != "saved");
+        let mut readers = self.reports.iter().filter(|(_, (kind, _, _))| !matches!(kind.as_str(), "saved" | "rest"));
         let (id, (kind, _, serial)) = readers.next()?;
         (readers.next().is_none() && *serial > 0.0 && matches!(kind.as_str(), "home" | "sync")).then_some(id.as_str())
     }
@@ -105,6 +129,20 @@ pub(super) fn ticket(active: &Value) -> Option<Ticket> {
 }
 
 impl Sync {
+    pub(super) fn rest_after_save(&self, id: &str, serial: Option<f64>) {
+        let Some(serial) = serial.filter(|_| !id.is_empty()) else { return };
+        let moved = {
+            let mut v = self.vol.lock_or_recover();
+            v.screens.shift_remove(id);
+            v.presence.report(id.to_owned(), "rest", now_ms(), serial, true)
+        };
+        if moved {
+            self.notify_peers();
+            self.notify_ui();
+            self.pass_wake.notify_one();
+        }
+    }
+
     pub(super) fn availability(&self) -> (&'static str, bool) {
         let ttl = env_num(&self.state, "POCKETRISU_SYNC_PRESENCE_TTL_MS").filter(|n| *n > 0.0).unwrap_or(DEFAULT_PRESENCE_TTL_MS);
         self.vol.lock_or_recover().presence.state(now_ms(), ttl)
@@ -413,6 +451,29 @@ mod tests {
         assert!(v.state(1., 25.).1);
         v.report("b".into(), "hidden", 2., 3., false);
         assert!(!v.state(3., 25.).1);
+    }
+
+    #[test]
+    fn resting_writer_is_ready_without_overriding_other_editors_or_a_newer_heartbeat() {
+        let mut v = Screens::default();
+        v.report("a".into(), "other", 1., 1., false);
+        v.report("b".into(), "other", 1., 1., false);
+        v.report("a".into(), "rest", 2., 3., true);
+        assert!(!v.report("a".into(), "other", 2., 2., false));
+        assert_eq!(v.state(3., 25.), ("busy", false));
+        assert!(!v.resting());
+        v.report("b".into(), "home", 4., 2., true);
+        assert_eq!(v.state(4., 25.), ("ready", true));
+        assert_eq!(v.sole_reader(), Some("b"));
+        assert!(!v.has_other_live_screen("b", 4.));
+        v.report("b".into(), "rest", 5., 3., true);
+        assert!(v.resting());
+        v.open_local(Some("b"));
+        v.writer_ready("b");
+        assert!(!v.state(6., 25.).1);
+        v.writer_ready("c");
+        assert!(v.state(6., 25.).1);
+        assert_eq!(v.state(60., 25.), ("none", true));
     }
 
     #[test]

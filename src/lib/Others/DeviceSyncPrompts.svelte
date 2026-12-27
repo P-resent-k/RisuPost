@@ -12,13 +12,14 @@
     import { notifyError, notifyInfo } from "src/ts/alert";
     import ShDialog from "src/lib/UI/GUI/ShDialog.svelte";
     import DeviceSyncActivity from "./DeviceSyncActivity.svelte";
+    import RestSyncStatus from "./RestSyncStatus.svelte";
     import { syncActivity } from "src/ts/sync/transferActivity.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import {
         deviceSyncState, openQuestions, refreshDeviceSync, startDeviceSyncPolling, syncApi, syncPrompt,
         type SyncChoice, type SyncQuestion, type SyncQuestionItem, type SyncQuestionSide,
     } from "src/ts/sync/deviceSyncStatus.svelte";
-    import { screenRest, activateDevice, browseInactive, cancelActivation } from "src/ts/sync/screenRest.svelte";
+    import { screenRest, activateDevice, browseInactive, cancelActivation, openLocalCopy } from "src/ts/sync/screenRest.svelte";
     import { LoaderCircleIcon, MoonIcon, TriangleAlertIcon } from "@lucide/svelte";
     import { makeAgoText } from "src/ts/util";
 
@@ -26,7 +27,6 @@
     const text = { get current() { return language.deviceSync; } };
     type Pick = 'local' | 'remote' | 'both';
 
-    let confirmLocal = $state(false)
     let visible = $state(typeof document === 'undefined' || document.visibilityState === 'visible');
     const onVisibility = () => { visible = document.visibilityState === 'visible'; };
     onMount(() => {
@@ -36,7 +36,7 @@
     onDestroy(() => document.removeEventListener('visibilitychange', onVisibility));
 
     const question = $derived.by<SyncQuestion | null>(() => {
-        if ((screenRest.resting && !syncPrompt.forced) || !$loadedStore || !visible) return null;
+        if (screenRest.openingLocal || (screenRest.resting && !syncPrompt.forced) || !$loadedStore || !visible) return null;
         const open = openQuestions(deviceSyncState.status);
         if (syncPrompt.forced) return open.find(q => q.signature === syncPrompt.forced) ?? null;
         return open.find(q => !q.snoozed) ?? null;
@@ -233,62 +233,49 @@
 {#if showRest && !question}
     <ShDialog open tier="top" size="sm" closable={false} closeOnEscape={false} closeOnOutsideClick={false}
         overlayClass="bg-bgcolor/90 backdrop-blur-sm" ariaLabel={text.current.screenRestTitle}>
-        <div class="flex flex-col items-center gap-4 px-2 py-3 text-center" data-testid="screen-resting">
-            <div class="rounded-full bg-primary/10 p-4 text-primary">
-                {#if screenRest.switching}
-                    <LoaderCircleIcon size={28} class="animate-spin" />
-                {:else}
-                    <MoonIcon size={28} />
-                {/if}
-            </div>
+        <div class="flex flex-col items-center gap-3 min-w-0 text-center" data-testid="screen-resting">
             <div aria-live="polite" class="space-y-2 w-full">
-                <h2 class="text-lg font-semibold text-textcolor">{screenRest.switching ? text.current.handoffTitle : text.current.screenRestTitle}</h2>
-                <p class="text-sm leading-relaxed text-textcolor2">
-                    {screenRest.switching ? text.current.handoffDesc : screenRest.issue ? text.current[screenRest.issue] : text.current.screenRestDesc}
-                </p>
-                {#if !screenRest.switching}
+                <h2 class="flex items-center justify-center gap-2 text-lg font-semibold text-textcolor">
+                    <span class="shrink-0 rounded-full bg-primary/10 p-1.5 text-primary" aria-hidden="true">
+                        {#if screenRest.switching}
+                            <LoaderCircleIcon size={20} class="animate-spin" />
+                        {:else}
+                            <MoonIcon size={20} />
+                        {/if}
+                    </span>
+                    {screenRest.openingLocal ? text.current.openingLocal : screenRest.switching ? text.current.handoffTitle : text.current.screenRestTitle}
+                </h2>
+                {#if !screenRest.openingLocal}
+                    <p class="text-sm leading-relaxed text-textcolor2">
+                        {screenRest.switching ? text.current.handoffDesc : screenRest.issue ? text.current[screenRest.issue] : text.current.screenRestDesc}
+                    </p>
+                {/if}
+                {#if !screenRest.switching && screenRest.issue}
                     <p class="text-sm font-medium text-textcolor" role="alert">{text.current.inactiveWarning}</p>
                 {/if}
                 {#if !screenRest.switching && screenRest.draft}
                     <p class="text-sm text-textcolor">{screenRest.draft === 'sending' ? text.current.draftSending :
                         screenRest.draft === 'offered' ? text.current.draftOffered : text.current.draftFailed}</p>
                 {/if}
-                {#if screenRest.switching && deviceSyncState.status?.progress}
-                    {@const pct = Math.max(0, Math.min(100, Math.round(Number(deviceSyncState.status.progress.percent) || 0)))}
-                    <div class="w-full pt-1 space-y-1">
-                        <div class="w-full h-2 rounded-full bg-selected/80 overflow-hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={pct}>
-                            <div class="h-full rounded-full bg-primary transition-[width] duration-300" style="width: {pct > 0 ? pct : 6}%"></div>
-                        </div>
-                        <p class="text-xs text-textcolor2 tabular-nums">{pct}%</p>
-                    </div>
-                {/if}
             </div>
-            {#if screenRest.switching}
+            {#if !screenRest.openingLocal}
+                <RestSyncStatus switching={screenRest.switching} />
                 <div class="flex w-full flex-col gap-2">
-                    <ShButton variant="outline" onclick={() => { confirmLocal = false; cancelActivation() }}>{language.cancel}</ShButton>
-                    {#if screenRest.canOpenLocal}
-                        <ShButton variant="ghost" onclick={() => { cancelActivation(); void activateDevice(undefined, true) }}>{text.current.handoffLocal}</ShButton>
-                    {/if}
-                </div>
-            {:else}
-                <div class="flex w-full flex-col gap-2">
-                    {#if screenRest.issue === 'handoffQuestion' && openQuestions(deviceSyncState.status).length}
+                    {#if screenRest.switching}
+                        <ShButton variant="outline" onclick={cancelActivation}>{language.cancel}</ShButton>
+                    {:else if screenRest.issue === 'handoffQuestion' && openQuestions(deviceSyncState.status).length}
                         <ShButton variant="primary" onclick={() => {syncPrompt.forced = openQuestions(deviceSyncState.status)[0]?.signature ?? null}}>{text.current.handoffReview}</ShButton>
                     {:else}
-                        <ShButton variant="primary" onclick={() => {confirmLocal = false; void activateDevice()}}>{screenRest.issue ? text.current.handoffRetry : text.current.screenRestUse}</ShButton>
+                        <ShButton data-testid="rest-activate" variant="primary" onclick={() => void activateDevice()}>{screenRest.issue ? text.current.handoffRetry : text.current.screenRestUse}</ShButton>
                     {/if}
-                    {#if screenRest.issue && screenRest.issue !== 'handoffQuestion'}
-                        {#if confirmLocal}
-                            <p class="text-sm text-textcolor2">{text.current.handoffLocalWarning}</p>
-                            <ShButton variant="outline" onclick={() => {confirmLocal = false; void activateDevice(undefined, true)}}>{text.current.handoffConfirm}</ShButton>
-                        {:else}
-                            <ShButton variant="ghost" onclick={() => {confirmLocal = true}}>{text.current.handoffLocal}</ShButton>
+                    <ShButton data-testid="rest-local" variant="outline" onclick={() => void openLocalCopy()}>{text.current.handoffLocal}</ShButton>
+                    <p class="text-xs text-textcolor2">{text.current.handoffLocalWarning}</p>
+                    {#if !screenRest.switching}
+                        {#if screenRest.readOnly && !screenRest.issue}
+                            <ShButton variant="outline" onclick={() => { screenRest.optionsOpen = false }}>{text.current.backToReading}</ShButton>
                         {/if}
+                        <ShButton data-testid="rest-browse" variant="ghost" onclick={browseInactive}>{text.current.browseInactive}</ShButton>
                     {/if}
-                    {#if screenRest.readOnly && !screenRest.issue}
-                        <ShButton variant="outline" onclick={() => { screenRest.optionsOpen = false }}>{text.current.backToReading}</ShButton>
-                    {/if}
-                    <ShButton variant="outline" onclick={() => { confirmLocal = false; browseInactive() }}>{text.current.browseInactive}</ShButton>
                 </div>
             {/if}
         </div>

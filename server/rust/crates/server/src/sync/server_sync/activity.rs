@@ -232,6 +232,19 @@ impl Activity {
     pub fn active(&self) -> bool {
         self.rows.iter().any(|r| r.active)
     }
+    // The shared status reader needs a small, name-free preview even if a
+    // quick exchange was already over by the time it woke up. Item titles
+    // and identifiers stay behind the separate authenticated activity read.
+    pub fn latest(&self) -> Value {
+        let Some(row) = self.rows.iter().find(|r| r.active)
+            .or_else(|| self.rows.front().filter(|r| r.updated.elapsed() < KEEP))
+        else { return Value::Undefined };
+        let mut out = Value::new_obj();
+        for field in ["id", "peerId", "direction", "state", "count", "at", "bytes", "written", "groups"] {
+            if row.data.has(field) { out.set(field, row.data.get(field).clone()); }
+        }
+        out
+    }
     fn view(&mut self) -> Value {
         self.prune();
         let rows = self.rows.iter().map(|r| r.data.clone()).collect::<Vec<_>>();
@@ -279,7 +292,7 @@ impl Sync {
     // A file sync may finish hundreds of batches per second. Publish one
     // trailing event for the burst so a peer that only serves requests also
     // clears its busy indicator. No task is held between transfers.
-    fn notify_activity(&self) {
+    pub(super) fn notify_activity(&self) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };

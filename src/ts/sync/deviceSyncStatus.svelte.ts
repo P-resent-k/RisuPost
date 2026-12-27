@@ -16,6 +16,9 @@ export type SyncPeer = {
     // standby: automatic sync waits until both devices are on home or sync (screens).
     state: 'idle' | 'offline' | 'error' | 'paused' | 'waiting' | 'standby',
     reconnecting?: boolean,
+    resting?: boolean,
+    retryAttempt?: number,
+    stoppedAt?: SyncProgress,
     pendingFirstSync?: 'adopt-remote' | 'adopt-local' | 'merge-local' | 'merge-remote' | null,
     screens?: { here: ScreenState, there: ScreenState },
     lastSyncAt?: number, lastError?: string | null,
@@ -46,9 +49,10 @@ export type SyncStatus = {
     progress?: SyncProgress | null,
     transferActive?: boolean,
     transferRevision?: number,
+    latestTransfer?: Omit<import('./transferActivity.svelte').TransferBatch, 'items'>,
     // Devices that paired with this one and sync from their side.
     inboundDevices?: number,
-    inbound?: { id: string, name: string, pairedAt?: number, lastSeenAt: number | null, paused?: boolean,
+    inbound?: { id: string, name: string, pairedAt?: number, lastSeenAt: number | null, paused?: boolean, resting?: boolean,
         // That device waits for both devices' screens (from this side: here, there).
         standby?: { here: ScreenState, there: ScreenState } | null }[],
     // Ask before applying (server/node/sync/decide.cjs) and resting.
@@ -88,6 +92,8 @@ export type SyncProgress = {
     phase: 'files' | 'compare' | 'transfer' | 'apply',
     done: number, total: number, percent: number,
     unit?: 'bytes' | 'items',
+    direction?: 'send' | 'receive',
+    batch?: { done: number, total: number },
     files?: { done: number, total: number },
 }
 
@@ -102,6 +108,7 @@ export { webSession }
 const POLL_MS = 10_000
 const IDLE_POLL_MS = 60_000
 const QUESTION_POLL_MS = 3_000
+const RECOVERY_MS = [350, 1_200, 3_000, 6_000]
 
 // A server response is an immutable snapshot. Deep Svelte proxies on every
 // device, question and history record used to invalidate the entire sidebar.
@@ -119,6 +126,7 @@ let inFlight: { controller: AbortController, promise: Promise<SyncStatus | null>
 let lastStatusBody: string | undefined
 let lastSuccess = 0
 let unsupported = false
+let readFailures = 0
 const statusWaiters = new Set<() => void>()
 
 function notifyStatusWaiters() {
@@ -155,10 +163,10 @@ export async function syncApi(path: string, body?: unknown, method = body === un
         if (path === '/api/sync/status') {
             headers['x-risu-handoff-draft'] = '1'
             try {
-                const { getActivationScreenId, isScreenResting } = await import('./screenRest.svelte')
-                if (!isScreenResting()) {
-                    headers['x-activation-screen'] = getActivationScreenId()
-                }
+                const rest = await import('./screenRest.svelte')
+                if (!rest.isScreenResting() && !rest.screenRest.resting) {
+                    headers['x-activation-screen'] = rest.getActivationScreenId()
+                } else headers['x-risu-resting'] = '1'
             } catch { /* fallback to server default */ }
         }
         if (body !== undefined) headers['content-type'] = 'application/json'
@@ -218,7 +226,8 @@ export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: n
         while (!signal.aborted) {
             current.dirty = false
             try {
-                const result = await readWithDeadline('/api/sync/status', signal, STATUS_TIMEOUT_MS)
+                const local = typeof location !== 'undefined' && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
+                const result = await readWithDeadline('/api/sync/status', signal, local ? 4_000 : STATUS_TIMEOUT_MS)
                 if (signal.aborted) return null
                 if (current.dirty) continue
                 if (result.status === 404) {
@@ -231,6 +240,7 @@ export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: n
                 Object.assign(webSession, result.host)
                 lastStatusBody = result.raw
                 lastSuccess = Date.now()
+                readFailures = 0
                 deviceSyncState.status = status
                 deviceSyncState.unreachable = false
                 watchStatus(status)
@@ -243,6 +253,7 @@ export function refreshDeviceSync(options: { afterChange?: boolean, maxAgeMs?: n
             } catch {
                 if (signal.aborted) return null
                 if (current.dirty) continue
+                readFailures++
                 deviceSyncState.unreachable = true
                 return deviceSyncState.status
             }
@@ -277,6 +288,7 @@ function watchStatus(status: SyncStatus) {
     const signal = controller.signal
     void (async () => {
         let last = status.eventRevision
+        let nextRead = 0
         while (!signal.aborted) {
             const start = performance.now()
             const res = await readWithDeadline('/api/sync/events/' + last, signal, WATCH_TIMEOUT_MS)
@@ -285,8 +297,19 @@ function watchStatus(status: SyncStatus) {
                 if (performance.now() - start < 1_000) return
                 continue
             }
-            // An in-flight GET might describe the snapshot *before* this
-            // wake. Re-read after it, without consuming an unseen event.
+            // The first wake is immediate. A commit, its receipt and the
+            // end of a pass can then land in the same WebView frame. Give
+            // them one read, without delaying explicit foreground reads.
+            const remaining = nextRead - performance.now()
+            if (remaining > 0) await waitForSyncStatusUpdate(remaining, signal)
+            if (signal.aborted) return
+            if (!deviceSyncState.unreachable && deviceSyncState.status?.eventRevision === res.data.revision) {
+                last = res.data.revision
+                continue
+            }
+            // An in-flight GET might predate this wake. Re-read after it
+            // without consuming an unseen event.
+            nextRead = performance.now() + 100
             const next = await refreshDeviceSync({ afterChange: true })
             if (typeof next?.eventRevision !== 'number' || deviceSyncState.unreachable) return
             last = next.eventRevision
@@ -306,8 +329,10 @@ function schedulePoll() {
     const st = deviceSyncState.status
     const unpaired = st && !st.activeDevice && !st.otherScreens && !connectedDeviceCount(st)
     const quiet = st?.offlineHalted && !st.otherScreens && !st.syncing
-    const delay = openQuestions(st).length ? QUESTION_POLL_MS
-        : !deviceSyncState.unreachable && (watch || unpaired || quiet) ? IDLE_POLL_MS : POLL_MS
+    const delay = deviceSyncState.unreachable ? RECOVERY_MS[readFailures - 1] ?? POLL_MS
+        : openQuestions(st).length ? QUESTION_POLL_MS
+        : st?.progress || st?.transferActive || st?.peers.some(p => p.reconnecting) ? (watch ? 2_000 : 750)
+        : watch || unpaired || quiet ? IDLE_POLL_MS : POLL_MS
     timer = setTimeout(() => { void refreshDeviceSync() }, delay)
 }
 
@@ -316,6 +341,10 @@ const onVisibility = () => {
     else {
         clearTimeout(timer)
         stopWatch()
+        // A suspended WebView can hold an old request for its full timeout.
+        // Don't make the next foreground read join that suspended promise.
+        inFlight?.controller.abort()
+        inFlight = undefined
     }
 }
 
@@ -336,6 +365,7 @@ export function stopDeviceSyncPolling() {
     inFlight?.controller.abort()
     inFlight = undefined
     lastSuccess = 0
+    readFailures = 0
     lastStatusBody = undefined
     notifyStatusWaiters()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
@@ -351,11 +381,17 @@ export function openQuestions(status: SyncStatus | null): SyncQuestion[] {
     return (status?.questions ?? []).filter(question => !question.answered)
 }
 
+// A routine version probe shouldn't flash a progress bar on the home page.
+export function showTransferProgress(status: SyncStatus | null) {
+    return !!status && !status.paused && !!(status.progress || status.transferActive
+        || status.peers.some(p => p.reconnecting || p.stoppedAt))
+}
+
 export function summarizeDeviceSync(status: SyncStatus | null, unreachable: boolean): SyncSummary {
     if (!status) return 'none'
     if (status.paused) return 'paused'
     if (!unreachable && openQuestions(status).length > 0) return 'question'
-    if (!unreachable && status.transferActive) return 'syncing'
+    if (!unreachable && (status.transferActive || status.progress || status.peers.some(p => p.reconnecting))) return 'syncing'
     if (status.peers.length === 0) {
         // A hub only answers; the devices that paired with it do the syncing.
         if (!status.inboundDevices) return 'none'
@@ -364,7 +400,6 @@ export function summarizeDeviceSync(status: SyncStatus | null, unreachable: bool
     }
     if (unreachable) return 'offline'
     if (status.peers.some(peer => peer.state === 'error' || peer.lastReport?.conflictCount || peer.lastReport?.diverged || peer.lastReport?.skipped?.length)) return 'problem'
-    if (status.peers.some(peer => peer.reconnecting)) return 'syncing'
     // Ordinary background checks against unreachable devices stay offline.
     if (status.peers.every(peer => peer.state === 'offline' || peer.state === 'paused')) return 'offline'
     if (status.syncing) return 'syncing'
