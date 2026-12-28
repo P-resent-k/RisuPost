@@ -1511,6 +1511,7 @@ export const languageKorean = {
   sessionHandoffReload:
     "다른 기기에서 사용되어 최신 상태로 새로고침했어요.",
   sessionUnsavedTitle: "다른 곳에서 저장 권한을 가져갔어요",
+  chatEditConflictTitle: "서버에서 대화 내용이 변경되어 저장을 멈췄어요",
   sessionUnsavedDetail:
     "이 탭의 저장은 멈췄고, 아직 서버에 저장되지 않은 편집이 있어요. 새로고침하면 그 편집은 사라지고 최신 상태를 불러옵니다. 먼저 미저장 편집을 JSON 파일로 내려받아 두면 필요한 내용을 직접 옮겨 적을 수 있어요.",
   sessionUnsavedDownload: "미저장 편집 내려받기",
@@ -2073,7 +2074,9 @@ export const languageKorean = {
   promptInfoEmptyText: "저장된 프롬프트 텍스트가 없습니다.",
   escapeOutput: "출력 이스케이프",
   claudeBatching: "Claude 배칭",
-  useRapidCbs: "RapidCBS 고속 CBS 엔진 (Rust/WASM)",
+  useRapidCbs: "CBS 처리 엔진",
+  rapidCbsBuiltin: "기본 엔진 (JavaScript)",
+  rapidCbsExperimental: "RapidCBS 2.0 · 실험적",
   claude1HourCaching: "Claude 1시간 캐싱",
   folderNameInput: "새 폴더 이름을 입력해주세요",
   folderRemoveLengthError: "폴더를 제거하려면 폴더가 비어 있어야 합니다.",

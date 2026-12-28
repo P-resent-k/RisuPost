@@ -7,6 +7,7 @@
     import { DynamicGUI, settingsOpen, sideBarStore, openPresetList, openCharacterManager, openModelPresetList, openModelProfileBrowser, openPersonaList, personaSelectCallback, openMemoryPresetList, memoryPresetSelectCallback, openThemePresetList, MobileGUI, loadedStore, accountImportBlocking, newStorageFormatBlocking, alertStore, LoadingStatusState, bookmarkListOpen, popupStore, popUpEditorStore, selectedCharID, SettingsMenuIndex } from './ts/stores.svelte';
     import Sidebar from './lib/SideBars/Sidebar.svelte';
     import { DBState } from './ts/stores.svelte';
+    import { rapidCbsMode, reconcileRapidCbs } from './ts/parser/rapidCbs'
     import ChatScreen from './lib/ChatScreens/ChatScreen.svelte';
     import AlertComp from './lib/Others/AlertComp.svelte';
     import LazyPanel from './lib/UI/LazyPanel.svelte'
@@ -49,6 +50,12 @@
     import { exitSafeMode, isSafeModeBoot } from './ts/plugins/safeMode'
     import { openSettings, SettingsRoute } from './ts/routing'
     const safeModeBoot = isSafeModeBoot()
+    // A sync rebase or restored database can change the preference without
+    // going through either of the settings controls.
+    const cbsMode = $derived(rapidCbsMode(DBState.db))
+    $effect(() => {
+        if ($loadedStore && !safeModeBoot) reconcileRapidCbs(cbsMode)
+    })
     let bannerHeight = $state(0)
     let safeBannerHeight = $state(0)
     import DeviceSyncPrompts from './lib/Others/DeviceSyncPrompts.svelte';

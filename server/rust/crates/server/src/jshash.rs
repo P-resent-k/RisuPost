@@ -165,6 +165,12 @@ fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// `canon(value)`.
 pub fn canon(v: &Value, out: &mut String) {
+    canonical::<false>(v, out)
+}
+
+// Legacy deltas intentionally drop null object fields. Sparse edits have to
+// distinguish removal from explicit clearing, including in unchanged rows.
+fn canonical<const KEEP_NULLS: bool>(v: &Value, out: &mut String) {
     match v {
         Value::Null | Value::Undefined => out.push_str("null"),
         Value::Str(s) => out.push_str(&quote(s)),
@@ -182,7 +188,7 @@ pub fn canon(v: &Value, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                canon(x, out);
+                canonical::<KEEP_NULLS>(x, out);
             }
             out.push(']');
         }
@@ -200,7 +206,7 @@ pub fn canon(v: &Value, out: &mut String) {
             let mut first = true;
             for k in keys {
                 let x = o.get(k).unwrap();
-                if x.is_nullish() {
+                if matches!(x, Value::Undefined) || (!KEEP_NULLS && matches!(x, Value::Null)) {
                     continue;
                 }
                 if !first {
@@ -209,7 +215,7 @@ pub fn canon(v: &Value, out: &mut String) {
                 first = false;
                 out.push_str(&quote(k));
                 out.push(':');
-                canon(x, out);
+                canonical::<KEEP_NULLS>(x, out);
             }
             out.push('}');
         }
@@ -233,18 +239,49 @@ pub fn hash64(s: &str) -> String {
 }
 
 pub fn message_fingerprint(m: &Value) -> String {
+    fingerprint::<false>(m)
+}
+
+fn fingerprint<const KEEP_NULLS: bool>(m: &Value) -> String {
     let mut s = String::new();
-    canon(m, &mut s);
+    canonical::<KEEP_NULLS>(m, &mut s);
     hash64(&s)
+}
+
+fn prefix_input<const KEEP_NULLS: bool>(messages: &[Value], count: usize) -> String {
+    let mut s = format!("{count}|");
+    s.reserve(16 * messages.len().min(count));
+    for m in messages.iter().take(count) {
+        s.push_str(&fingerprint::<KEEP_NULLS>(m));
+    }
+    s
 }
 
 /// Fingerprint of the first `count` messages.
 pub fn prefix_fingerprint(messages: &[Value], count: usize) -> String {
-    let mut s = format!("{count}|");
-    for m in messages.iter().take(count) {
-        s.push_str(&message_fingerprint(m));
+    hash64(&prefix_input::<false>(messages, count))
+}
+
+pub(crate) fn exact_prefix_fingerprint(messages: &[Value], count: usize) -> String {
+    hash64(&prefix_input::<true>(messages, count))
+}
+
+/// Verify the old and proposed sequences in a single scan of message bodies.
+/// Each hash occupies exactly 16 ASCII bytes, so replacing a few positions
+/// never shifts or re-encodes the unchanged messages that follow them.
+pub(crate) fn edit_fingerprints<'a>(
+    messages: &[Value],
+    replacements: impl Iterator<Item = (&'a usize, &'a Value)>,
+) -> Option<(String, String)> {
+    let mut input = prefix_input::<true>(messages, messages.len());
+    let old = hash64(&input);
+    let offset = input.len() - messages.len() * 16;
+    for (&index, row) in replacements {
+        if index >= messages.len() { return None; }
+        let start = offset + index * 16;
+        input.replace_range(start..start + 16, &fingerprint::<true>(row));
     }
-    hash64(&s)
+    Some((old, hash64(&input)))
 }
 
 #[cfg(test)]

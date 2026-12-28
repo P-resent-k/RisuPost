@@ -2,8 +2,8 @@
     import { standaloneWeb } from "src/ts/web/standalone"
     import { HardDriveIcon } from "@lucide/svelte"
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
-    import { AccessibilityIcon, ActivityIcon, BookOpenIcon, PackageIcon, PaletteIcon, BotIcon, CodeIcon, CogIcon, ContactIcon, FlaskConicalIcon, ImageIcon, LanguagesIcon, MonitorIcon, MonitorSmartphoneIcon, Sailboat, ScrollTextIcon, SearchIcon, UserIcon, CircleXIcon, KeyboardIcon, TruckIcon, FileBoxIcon, Volume2Icon, HeartIcon, BrainIcon, RefreshCwIcon, ZapIcon, CheckIcon, LoaderCircleIcon, XIcon, SparklesIcon } from "@lucide/svelte";
-    import { syncRapidCbsState } from "src/ts/parser/rapidCbs";
+    import { AccessibilityIcon, ActivityIcon, BookOpenIcon, PackageIcon, PaletteIcon, BotIcon, CodeIcon, CogIcon, ContactIcon, FlaskConicalIcon, ImageIcon, LanguagesIcon, MonitorIcon, MonitorSmartphoneIcon, Sailboat, ScrollTextIcon, SearchIcon, UserIcon, CircleXIcon, KeyboardIcon, TruckIcon, FileBoxIcon, Volume2Icon, HeartIcon, BrainIcon, RefreshCwIcon, ZapIcon, LoaderCircleIcon, XIcon, SparklesIcon } from "@lucide/svelte";
+    import { rapidCbsMode, selectRapidCbs, type RapidCbsMode } from "src/ts/parser/rapidCbs";
     import { notifyError, notifyInfo, notifySuccess } from "src/ts/alert";
     import { uiMode } from '../NewUI/uiMode.svelte'
     import { language } from "src/lang";
@@ -84,9 +84,6 @@
         const lang = DBState.db.language
         if (lang === 'ko') {
             return {
-                tryBtn: '실험적 기능: RapidCBS 써보기',
-                loadingBtn: 'RapidCBS 적용 중...',
-                activeBtn: 'RapidCBS 적용됨 · 끄기',
                 desc: '복잡한 CBS·정규식 봇 렌더링을 Rust/WASM으로 가속합니다.',
                 onToast: 'RapidCBS 엔진이 바로 적용되었습니다.',
                 offToast: '기본 JS CBS 파서로 전환되었습니다.',
@@ -95,9 +92,6 @@
         }
         if (lang === 'ja') {
             return {
-                tryBtn: '実験的機能: RapidCBS を試す',
-                loadingBtn: 'RapidCBS を適用中...',
-                activeBtn: 'RapidCBS 適用中 · オフにする',
                 desc: '負荷の高い CBS 処理・表示を Rust/WASM で高速化します。',
                 onToast: 'RapidCBS エンジンを適用しました。',
                 offToast: '標準 JS CBS パーサーに戻しました。',
@@ -106,9 +100,6 @@
         }
         if (lang === 'cn' || lang === 'zh-Hant') {
             return {
-                tryBtn: '实验性功能：试用 RapidCBS',
-                loadingBtn: '正在启用 RapidCBS...',
-                activeBtn: 'RapidCBS 已启用 · 关闭',
                 desc: '使用 Rust/WASM 引擎加速复杂 CBS 模板渲染。',
                 onToast: '已立即启用 RapidCBS 引擎。',
                 offToast: '已切回内置 JS CBS 解析器。',
@@ -116,9 +107,6 @@
             }
         }
         return {
-            tryBtn: 'Experimental: Try RapidCBS',
-            loadingBtn: 'Enabling RapidCBS...',
-            activeBtn: 'RapidCBS Active · Turn off',
             desc: 'Accelerate compute-heavy CBS rendering with Rust/WASM.',
             onToast: 'RapidCBS engine is now active.',
             offToast: 'Switched back to the built-in JS CBS parser.',
@@ -126,25 +114,14 @@
         }
     })
 
-    async function toggleRapidCbsQuick() {
+    async function changeRapidCbsQuick(mode: RapidCbsMode) {
         if (rapidCbsLoading) return
-        const next = !DBState.db.useRapidCbs
         rapidCbsLoading = true
         try {
-            if (next) {
-                DBState.db.useRapidCbs = true
-                const ok = await syncRapidCbsState(true)
-                if (ok) {
-                    notifySuccess(rapidCbsCopy.onToast)
-                } else {
-                    DBState.db.useRapidCbs = false
-                    notifyError(rapidCbsCopy.failToast)
-                }
-            } else {
-                DBState.db.useRapidCbs = false
-                await syncRapidCbsState(false)
-                notifyInfo(rapidCbsCopy.offToast)
-            }
+            const ok = await selectRapidCbs(DBState.db, mode)
+            if (mode === 'js') notifyInfo(rapidCbsCopy.offToast)
+            else if (ok) notifySuccess(rapidCbsCopy.onToast)
+            else notifyError(rapidCbsCopy.failToast)
         } finally {
             rapidCbsLoading = false
         }
@@ -185,6 +162,7 @@
         if (MORE_SETTINGS_PAGES.includes($SettingsMenuIndex)) moreOpen = true
     })
 
+
 </script>
 {#snippet groupTitle(label: string, first = false)}
     <div class="text-xs text-textcolor2 px-1 font-semibold" class:mt-3={!first} class:mt-1={first}>{label}</div>
@@ -198,24 +176,20 @@
                     <span class="text-xs text-textcolor2 truncate">{rapidCbsCopy.desc}</span>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                    <button
-                        type="button"
+                    {#if rapidCbsLoading}
+                        <LoaderCircleIcon size={14} class="animate-spin" />
+                    {/if}
+                    <select
+                        aria-label={language.useRapidCbs}
+                        class="max-w-[65vw] rounded-md border border-darkborderc bg-darkbg px-2 py-1.5 text-xs font-semibold text-textcolor disabled:opacity-60"
                         disabled={rapidCbsLoading}
-                        onclick={toggleRapidCbsQuick}
-                        aria-pressed={rapidCbsEnabled}
-                        class="shrink-0 inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 {rapidCbsEnabled ? 'bg-darkbg text-primary border border-primary' : 'bg-primary text-white hover:opacity-90'}"
+                        value={rapidCbsMode(DBState.db)}
+                        onchange={(event) => changeRapidCbsQuick(event.currentTarget.value as RapidCbsMode)}
                     >
-                        {#if rapidCbsLoading}
-                            <LoaderCircleIcon size={14} class="animate-spin" />
-                            <span>{rapidCbsCopy.loadingBtn}</span>
-                        {:else if rapidCbsEnabled}
-                            <CheckIcon size={14} />
-                            <span>{rapidCbsCopy.activeBtn}</span>
-                        {:else}
-                            <ZapIcon size={14} />
-                            <span>{rapidCbsCopy.tryBtn}</span>
-                        {/if}
-                    </button>
+                        <option value="js">{language.rapidCbsBuiltin}</option>
+                        <option value="rapid">RapidCBS</option>
+                        <option value="rapid2">{language.rapidCbsExperimental}</option>
+                    </select>
                     <button
                         type="button"
                         onclick={dismissRapidCbsBanner}

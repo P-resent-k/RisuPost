@@ -1,5 +1,6 @@
 import type { Chat } from './database.svelte'
-import { createMessageFingerprinter, messageFingerprint, prefixFingerprint } from './chatFingerprint'
+import { performanceFeatures } from '../performanceOptions'
+import { createFingerprintReader, createMessageFingerprinter, prefixFingerprint } from './chatFingerprint'
 import { yieldTask } from '../gui/yieldTask'
 
 // Chat delta sync — transfer only what changed for long chats.
@@ -9,20 +10,33 @@ import { yieldTask } from '../gui/yieldTask'
 // fingerprint; the server returns only the messages after it when its own
 // first messages fingerprint the same, otherwise the whole chat as before.
 //
-// Saving: the messages the server held after the last sync are remembered as
-// fingerprints (memory only). A save sends only the messages after the
-// longest unchanged prefix. The server splices them onto its stored chat
-// ONLY after verifying that prefix against its own data; on mismatch it
-// answers 409 and the full chat is sent. The remembered base only picks how
-// much to send — the stored result always equals the client's chat, exactly
-// like a full save.
+// Saving: append/truncate and legacy servers use the unchanged prefix as
+// before. Servers advertising an edit version also accept replacements at
+// specific positions in the same ordered set of messages. These require the
+// entire previous sequence AND the server's metadata version to match. A
+// conflict must never turn into an unconditional full write.
 //
 // Nothing here puts a partial chat into memory: a chat is either assembled
 // complete (verified prefix + fetched rest) or fetched whole.
 
+export interface ChatSaveBase {
+    count: number
+    fp: string
+    edits?: { version: string, positions: number[], resultFp: string }
+}
+
+export type ChatSaveResult = 'ok' | 'base-mismatch' | 'unsupported' | { editVersion: string }
+export type ChatFetchResult = { chat: Chat, deltaBase: number | null, editVersion?: string } | null
+export class ChatEditConflictError extends Error {
+    constructor() {
+        super('Chat changed on the server. Reload before saving this edit.')
+        this.name = 'ChatEditConflictError'
+    }
+}
+
 export interface ChatDeltaTransport {
-    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{ chat: any, deltaBase: number | null } | null>
-    saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'>
+    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null, discardPrefix?: () => void): Promise<ChatFetchResult>
+    saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: ChatSaveBase | null): Promise<ChatSaveResult>
 }
 
 export interface ChatCopyEntry {
@@ -42,6 +56,8 @@ export interface ChatCopyStore {
 // Only long chats are worth a local copy; short ones load fast anyway.
 export const CACHE_MIN_MESSAGES = 40
 export const CACHE_MAX_ENTRIES = 24
+const MAX_EDIT_ROWS = 32
+const MIN_SAVED_ROWS = 32
 const FINGERPRINT_SLICE_MS = 8
 // A blocked IndexedDB open/transaction (e.g. during WebView recovery)
 // must not keep a server-backed chat stuck behind its optional cache.
@@ -76,53 +92,138 @@ async function readCopy(copies: ChatCopyStore, key: string): Promise<ChatCopyEnt
     }
 }
 
-async function messageFingerprintsChunked(messages: readonly unknown[], expected?: string[]): Promise<string[]> {
-    const out = expected ?? new Array<string>(messages.length)
+async function messageFingerprintsChunked(
+    messages: readonly unknown[],
+    nulls: Map<number, string>,
+    { expected, signal, offset = 0 }: { expected?: string[], signal?: AbortSignal, offset?: number } = {},
+): Promise<string[]> {
+    let out = expected ?? new Array<string>(messages.length)
+    const read = createFingerprintReader()
     let sliceStart = typeof performance !== 'undefined' ? performance.now() : 0
     for (let i = 0; i < messages.length; i++) {
-        const fp = messageFingerprint(messages[i])
+        const { fingerprint: fp, nullFingerprint } = read(messages[i])
+        if (nullFingerprint) nulls.set(offset + i, nullFingerprint)
         if (expected) {
-            if (fp !== expected[i]) throw new Error('Cached chat does not match its fingerprints')
+            if ((nullFingerprint || fp) !== expected[i]) throw new Error('Cached chat does not match its fingerprints')
+            // IDB stores exact hashes for GET. Ordinary POST still uses the
+            // legacy ones, so copy only if the two representations differ.
+            if (nullFingerprint) {
+                if (out === expected) out = expected.slice()
+                out[i] = fp
+            }
         } else out[i] = fp
         if (typeof performance !== 'undefined' && performance.now() - sliceStart >= FINGERPRINT_SLICE_MS) {
             await yieldTask()
+            if (signal?.aborted) throw new Error('Cached chat no longer needed')
             sliceStart = performance.now()
         }
     }
     return out
 }
 
+interface SavedChat {
+    fingerprints: string[]
+    edits?: { version: string, ids: string[], nulls: Map<number, string> }
+}
+
+// Capture immutable IDs alongside fingerprints before encoding. Do not retain
+// any message objects or duplicate the text of a long conversation.
+function captureIds(messages: Chat['message']): string[] | undefined {
+    if (messages.length < CACHE_MIN_MESSAGES) return
+    const ids = new Array<string>(messages.length)
+    for (let i = 0; i < messages.length; i++) {
+        const id = messages[i]?.chatId
+        if (typeof id !== 'string' || !id) return
+        ids[i] = id
+    }
+    return ids
+}
+
+function sameRow(known: SavedChat, next: string[], nulls: Map<number, string>, i: number) {
+    const previous = known.edits?.nulls
+    return next[i] === known.fingerprints[i]
+        && (!previous || (!previous.size && !nulls.size) || previous.get(i) === nulls.get(i))
+}
+
+function editBase(known: SavedChat, ids: string[], next: string[], nulls: Map<number, string>, shared: number): ChatSaveBase | undefined {
+    const old = known.fingerprints
+    const count = next.length
+    // Keep small tails, reorders, appends and bulk edits on the original path.
+    if (!known.edits || count !== old.length || count - shared <= MIN_SAVED_ROWS) return
+    const positions: number[] = []
+    for (let i = shared; i < count; i++) {
+        if (ids[i] !== known.edits.ids[i]) return
+        if (!sameRow(known, next, nulls, i)) {
+            if (positions.length === MAX_EDIT_ROWS) return
+            positions.push(i)
+        }
+    }
+    if (count - shared - positions.length < MIN_SAVED_ROWS || new Set(ids).size !== count) return
+    return {
+        count,
+        fp: prefixFingerprint(old, count, known.edits.nulls),
+        edits: { version: known.edits.version, positions, resultFp: prefixFingerprint(next, count, nulls) },
+    }
+}
+
 export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatCopyStore) {
-    const serverFingerprints = new Map<string, string[]>()
+    const serverFingerprints = new Map<string, SavedChat>()
+    // Independent of LRU eviction: an evicted conflict must not silently
+    // turn the next queued write into a full replacement.
+    const conflicts = new Set<string>()
+    const activeReads = new Map<string, AbortController>()
     const forSave = createMessageFingerprinter()
     let retained = 0
-    function remember(key: string, fingerprints: string[]) {
-        retained -= serverFingerprints.get(key)?.length ?? 0
+    function remember(key: string, fingerprints: string[], nulls: Map<number, string>, ids?: string[], version?: string) {
+        retained -= serverFingerprints.get(key)?.fingerprints.length ?? 0
         serverFingerprints.delete(key)
         retained += fingerprints.length
-        serverFingerprints.set(key, fingerprints)
+        serverFingerprints.set(key, { fingerprints, edits: ids && version ? { ids, version, nulls } : undefined })
         while (serverFingerprints.size > 1 && (serverFingerprints.size > 64 || retained > 100_000)) {
             const [old, list] = serverFingerprints.entries().next().value!
             serverFingerprints.delete(old)
-            retained -= list.length
+            retained -= list.fingerprints.length
         }
     }
 
     async function fetchChat(chaId: string, chatIndex: number, chatId: string): Promise<Chat | null> {
         const key = chatCopyKey(chaId, chatId)
+        activeReads.get(key)?.abort()
+        const read = new AbortController()
+        activeReads.set(key, read)
+        try {
+            // Do not start a read against a superseded write. An open already
+            // underway when a conflict occurs must not clear that conflict.
+            const save = saveQueues.get(key)
+            if (save) {
+                await save
+                if (read.signal.aborted || conflicts.has(key)) return null
+            }
+            return await fetchCurrentChat(key, chaId, chatIndex, chatId, read.signal)
+        } catch (error) {
+            if (read.signal.aborted) return null
+            throw error
+        } finally {
+            if (activeReads.get(key) === read) activeReads.delete(key)
+        }
+    }
+
+    async function fetchCurrentChat(key: string, chaId: string, chatIndex: number, chatId: string, signal: AbortSignal): Promise<Chat | null> {
         let copy: Chat | null = null
         let copyFingerprints: string[] | null = null
+        const copyNulls = new Map<number, string>()
         let cachedFingerprints = false
         let cacheAvailable = true
         try {
-            const entry = await readCopy(copies, key)
+            const entry = conflicts.has(key) ? null : await readCopy(copies, key)
+            if (signal.aborted) return null
             if (entry && isUsableCopy(entry.chat)) {
                 copy = entry.chat
                 if (hasValidFingerprints(entry.fingerprints, copy.message.length)) {
                     copyFingerprints = entry.fingerprints
                     cachedFingerprints = true
                 } else {
-                    copyFingerprints = await messageFingerprintsChunked(copy.message)
+                    copyFingerprints = await messageFingerprintsChunked(copy.message, copyNulls, { signal })
                 }
             }
         } catch {
@@ -131,38 +232,59 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
             copy = null
             copyFingerprints = null
         }
+        if (signal.aborted) return null
         const base = copy && copyFingerprints
-            ? { count: copy.message.length, fp: prefixFingerprint(copyFingerprints, copy.message.length) }
+            ? { count: copy.message.length, fp: prefixFingerprint(copyFingerprints, copy.message.length, copyNulls) }
             : null
 
         // The server verifies the stored hashes, not the bytes read out of
-        // IDB. Check the latter concurrently, without allocating a second
-        // fingerprint array. Never expose a stale or partial prefix.
-        const [first, verified] = await Promise.all([
-            transport.fetchChatContentDelta(chaId, chatIndex, chatId, base),
-            cachedFingerprints && copy && copyFingerprints
-                ? messageFingerprintsChunked(copy.message, copyFingerprints).then(() => true, () => false)
-                : true,
-        ])
-        let result = first
-        if (result && result.deltaBase !== null && (!verified || result.deltaBase !== base?.count)) {
+        // IDB. Check those concurrently. Never expose a stale or partial
+        // prefix, even when the server accepted its advertised fingerprints.
+        const check = cachedFingerprints ? new AbortController() : null
+        if (check) signal.addEventListener('abort', () => check.abort(), { once: true })
+        const discard = check && performanceFeatures.cancelUnusedCopyCheck ? () => check.abort() : undefined
+        const request = transport.fetchChatContentDelta(chaId, chatIndex, chatId, base, discard)
+        const verified = check && copy && copyFingerprints
+            ? messageFingerprintsChunked(copy.message, copyNulls, { expected: copyFingerprints, signal: check.signal }).catch(() => null)
+            : copyFingerprints
+        let result: ChatFetchResult
+        let retryFull = false
+        try {
+            result = await request
+            if (check && !performanceFeatures.cancelUnusedCopyCheck) await verified
+            if (signal.aborted) return null
+            // A whole response, a missing chat and a failed request never use
+            // the local prefix. Stop checking it at the next yield. Only a
+            // matching partial response must wait for every cached message.
+            if (result && result.deltaBase !== null) {
+                if (result.deltaBase === base?.count) copyFingerprints = await verified
+                retryFull = result.deltaBase !== base?.count || !copyFingerprints
+            }
+        } finally {
+            check?.abort()
+        }
+        if (signal.aborted) return null
+        if (retryFull) {
             if (base) result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, null)
             if (result && result.deltaBase !== null) throw new Error('Unexpected chat delta on full request')
         }
-        if (!result) return null
+        if (!result || signal.aborted) return null
 
         let full: Chat = result.chat
         let fingerprints: string[]
+        const nulls = result.deltaBase === null ? new Map<number, string>() : copyNulls
         if (result.deltaBase !== null && copy && copyFingerprints && result.deltaBase === copy.message.length) {
             full = { ...result.chat, message: copy.message.concat(result.chat.message) }
             const tail = result.chat.message.length > 0
-                ? await messageFingerprintsChunked(result.chat.message)
+                ? await messageFingerprintsChunked(result.chat.message, nulls, { offset: copy.message.length, signal })
                 : []
             fingerprints = tail.length > 0 ? copyFingerprints.concat(tail) : copyFingerprints
         } else {
-            fingerprints = await messageFingerprintsChunked(full.message ?? [])
+            fingerprints = await messageFingerprintsChunked(full.message ?? [], nulls, { signal })
         }
-        remember(key, fingerprints)
+        if (signal.aborted) return null
+        remember(key, fingerprints, nulls, result.editVersion ? captureIds(full.message) : undefined, result.editVersion)
+        conflicts.delete(key)
 
         // The copy supplies only the prefix. If the server returned no
         // extra lines and the stored entry already carries fingerprints,
@@ -173,10 +295,12 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
             full.message.length === copy.message.length
         )
         if (cacheAvailable && (full.message?.length ?? 0) >= CACHE_MIN_MESSAGES && !unchangedWithFingerprints) {
+            const exact = nulls.size ? fingerprints.slice() : fingerprints
+            for (const [i, fp] of nulls) exact[i] = fp
             if (copies.syncSnapshotPut) {
                 // IndexedDB store.put() runs structured clone synchronously at
                 // call time, so cloning beforehand would clone the multi-MB chat twice.
-                void copies.put(key, full, fingerprints).catch(() => {})
+                void copies.put(key, full, exact).catch(() => {})
             } else {
                 // Clone now, while `full` is still a plain object (it becomes
                 // reactive state once the caller applies it).
@@ -186,7 +310,7 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
                 } catch {
                     snapshot = null
                 }
-                if (snapshot) void copies.put(key, snapshot, fingerprints).catch(() => {})
+                if (snapshot) void copies.put(key, snapshot, exact).catch(() => {})
             }
         }
         return full
@@ -201,6 +325,7 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
 
     function saveChat(chaId: string, chatIndex: number, chatId: string, chat: Chat): Promise<void> {
         const key = chatCopyKey(chaId, chatId)
+        activeReads.get(key)?.abort()
         const previous = saveQueues.get(key)
         const run = previous
             ? previous.then(() => saveChatNow(chaId, chatIndex, chatId, chat))
@@ -213,36 +338,46 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
         return run
     }
 
-    async function saveChatNow(chaId: string, chatIndex: number, chatId: string, chat: Chat): Promise<void> {
+    async function saveChatNow(chaId: string, chatIndex: number, chatId: string, chat: Chat, mode: 'auto' | 'prefix' | 'full' = 'auto'): Promise<void> {
         const key = chatCopyKey(chaId, chatId)
+        if (conflicts.has(key)) throw new ChatEditConflictError()
+        const known = mode === 'full' ? undefined : serverFingerprints.get(key)
         const messages = chat.message ?? []
         // Fingerprints, delta body and encoding are all taken synchronously
         // below, so they describe the same chat content even if it keeps
         // changing (streaming) while the request is in flight.
-        let fingerprints = forSave(messages)
-        const known = serverFingerprints.get(key)
+        const nulls = new Map<number, string>()
+        const fingerprints = forSave(messages, nulls)
+        const ids = chat.id === chatId ? captureIds(messages) : undefined
         let shared = 0
         if (known) {
-            const max = Math.min(known.length, fingerprints.length)
-            while (shared < max && known[shared] === fingerprints[shared]) shared++
+            const max = Math.min(known.fingerprints.length, fingerprints.length)
+            while (shared < max && sameRow(known, fingerprints, nulls, shared)) shared++
         }
-        if (shared > 0) {
-            const delta = { ...chat, message: messages.slice(shared) }
-            const outcome = await transport.saveChatContentDelta(chaId, chatIndex, chatId, delta, {
-                count: shared,
-                fp: prefixFingerprint(fingerprints, shared),
-            })
-            if (outcome === 'ok') {
-                remember(key, fingerprints)
-                return
+        const sparse = performanceFeatures.sparseChatEdits && mode === 'auto' && known && ids
+            ? editBase(known, ids, fingerprints, nulls, shared) : undefined
+        const base: ChatSaveBase | null = sparse ?? (shared > 0 ? { count: shared, fp: prefixFingerprint(fingerprints, shared) } : null)
+        const body = !base ? chat : {
+            ...chat,
+            message: base.edits ? base.edits.positions.map(i => messages[i]) : messages.slice(shared),
+        }
+        const outcome = await transport.saveChatContentDelta(chaId, chatIndex, chatId, body, base)
+        if (outcome === 'unsupported') {
+            // A downgraded server rejected PATCH before processing it.
+            if (!sparse) throw new Error('Server rejected a regular chat save')
+            return saveChatNow(chaId, chatIndex, chatId, chat, 'prefix')
+        }
+        if (outcome === 'base-mismatch') {
+            if (sparse || mode === 'prefix') {
+                conflicts.add(key)
+                throw new ChatEditConflictError()
             }
-            // The server holds something else (another device, a server-side
-            // write): fall through to a full save, as before delta sync.
-            // Streaming or an edit may have continued during the request.
-            fingerprints = forSave(chat.message ?? [])
+            if (!base) throw new Error('Server rejected a full chat save')
+            // Legacy prefix mismatch. Take a fresh snapshot in case the
+            // conversation changed during the first request.
+            return saveChatNow(chaId, chatIndex, chatId, chat, 'full')
         }
-        await transport.saveChatContentDelta(chaId, chatIndex, chatId, chat, null)
-        remember(key, fingerprints)
+        remember(key, fingerprints, nulls, ids, typeof outcome === 'object' ? outcome.editVersion : undefined)
     }
 
     return { fetchChat, saveChat }

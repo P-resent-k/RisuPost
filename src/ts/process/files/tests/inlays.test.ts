@@ -208,6 +208,22 @@ describe('setInlayAsset', () => {
 })
 
 describe('getInlayAsset', () => {
+    test('a send with batched metadata only reads the body without recreating a removed sidecar', async () => {
+        const body = { type: 'image', name: 'known.png', ext: 'png', width: 40, height: 25, data: 'pixels' }
+        nodeStorageMap.set('inlay/known', Buffer.from(JSON.stringify(body)))
+        const read = vi.spyOn(forageStorage, 'getItem')
+        try {
+            expect(await getInlayAsset('known', { knownInfo: true })).toEqual(body)
+            expect(read.mock.calls.map(([key]) => key)).toEqual(['inlay/known'])
+            expect(nodeStorageMap.has('inlay_info/known')).toBe(false)
+            // A normal, non-batched read still repairs missing metadata.
+            await getInlayAsset('known')
+            expect(nodeStorageMap.has('inlay_info/known')).toBe(true)
+        } finally {
+            read.mockRestore()
+        }
+    })
+
     test('returns null for a non-existent id', async () => {
         const result = await getInlayAsset('does-not-exist')
         expect(result).toBeNull()

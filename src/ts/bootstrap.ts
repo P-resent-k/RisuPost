@@ -22,7 +22,7 @@ import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./storage/risuSave";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
-import { applyEarlyLanguage, changeLanguage, language } from "src/lang";
+import { applyEarlyLanguage, changeLanguage, language, waitForLanguage } from "src/lang";
 import { startObserveDom } from "./observer.svelte";
 import { updateGuisize } from "./gui/guisize";
 import { isIosSafariBrowser, startIosScrollRest } from "./gui/iosScrollRest";
@@ -72,7 +72,7 @@ export async function loadData() {
         bootMark('start')
         bootMeasure('module-to-start', 'module-evaluated', 'start')
         try {
-            applyEarlyLanguage()
+            void applyEarlyLanguage()
             let skipBootReminder = false
             try {
                 if (sessionStorage.getItem('risu-sync-reload') === '1') {
@@ -108,6 +108,7 @@ export async function loadData() {
 
                 const bootFlags = forageStorage.getBootFlags()
                 if (bootFlags?.accountImportBlocking === true) {
+                    await waitForLanguage(5000)
                     accountImportBlocking.set(true)
                     return
                 }
@@ -132,6 +133,7 @@ export async function loadData() {
                     } catch (error) {
                         bootReminderAbort.abort()
                         if (isNewStorageFormatError(error)) {
+                            await waitForLanguage(5000)
                             newStorageFormatBlocking.set(true)
                             return
                         }
@@ -154,6 +156,7 @@ export async function loadData() {
                     bootMeasure('account-import-status', 'storage-init', 'import-status')
                     if (importStatus?.blocking) {
                         bootReminderAbort.abort()
+                        await waitForLanguage(5000)
                         accountImportBlocking.set(true)
                         return
                     }
@@ -162,6 +165,7 @@ export async function loadData() {
                         // 0.8.6: data in 0.9.0+'s storage format. Stop here: no
                         // fresh database, no save loop, no plugins; only the notice.
                         if (isNewStorageFormatError(dbResult.error)) {
+                            await waitForLanguage(5000)
                             newStorageFormatBlocking.set(true)
                             return
                         }
@@ -222,6 +226,7 @@ export async function loadData() {
                             gotStorage = await forageStorage.getItem('database/database.bin')
                         } catch (retryError) {
                             if (isNewStorageFormatError(retryError)) {
+                                await waitForLanguage(5000)
                                 newStorageFormatBlocking.set(true)
                                 return
                             }
@@ -276,7 +281,7 @@ export async function loadData() {
                 if (mappedLanguage) {
                     const db = getDatabase()
                     db.language = mappedLanguage
-                    changeLanguage(mappedLanguage)
+                    await changeLanguage(mappedLanguage)
                 }
                 // The save loop starts later and ignores changes made before it,
                 // so store the preset and language now; otherwise quitting or
@@ -300,7 +305,9 @@ export async function loadData() {
                 SafeModeStore.set(true)
             }
             if (!safeModeBoot && getDatabase().useRapidCbs) {
-                void import('./parser/rapidCbs').then(({ ensureRapidCbsReady }) => ensureRapidCbsReady()).catch(() => {})
+                void import('./parser/rapidCbs').then(({ ensureRapidCbsReady }) => {
+                    if (getDatabase().useRapidCbs) return ensureRapidCbsReady()
+                }).catch(() => {})
             }
             let skippedPlugins = false
             if (!safeModeBoot) {
@@ -334,6 +341,9 @@ export async function loadData() {
             const db = getDatabase();
 
             LoadingStatusState.text = "Updating States..."
+            await waitForLanguage(5000)
+            bootMark('language-ready')
+            bootMeasure('language-ready', 'start', 'language-ready')
             if (autoEnablePlainDisplay(db)) {
                 // After boot so the toaster is mounted.
                 setTimeout(() => notifyInfo(language.plainDisplay.autoEnabled), 1500)

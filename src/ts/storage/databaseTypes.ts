@@ -416,6 +416,8 @@ export interface Database{
     geminiStream?:boolean
     /** Opt-in Rust/WASM CBS template engine (@panpka/rapidcbs). */
     useRapidCbs?:boolean
+    /** Absent on older databases, which keep the original opt-in engine. */
+    rapidCbsVersion?: 1 | 2
     assetMaxDifference:number
     auxModelUnderModelSettings:boolean
     showModelInSidebar:boolean

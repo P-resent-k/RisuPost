@@ -368,7 +368,7 @@ export const helpEn = {
         claudeBatching:
             "Use Claude Batch API to process requests in batches. Cheaper, but responses are not immediate and may take minutes to hours. Best for background work.",
         useRapidCbs:
-            "Opt-in Rust/WASM CBS template engine (@panpka/rapidcbs). Greatly speeds up compute-heavy CBS (simulation bots, battle logs, complex status windows) and reduces JavaScript heap memory churn. Loaded lazily only when enabled, and automatically falls back to the built-in parser on any error.",
+            "Choose the built-in JavaScript parser, RapidCBS (Rust/WASM), or experimental RapidCBS 2.0. Version 2.0 reuses unchanged parts of templates and indexes repeated array and dictionary lookups. If a bot behaves differently, switch back here. A load failure uses the built-in parser.",
         rememberToolUsage:
             "Keep tool-use results in chat so later responses can refer to them. When off, tool results are treated as one-off data.",
         bookmark:

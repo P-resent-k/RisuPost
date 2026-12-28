@@ -14,7 +14,7 @@ const live = flag('live')
 const prod = live || flag('production')
 const fixture = !flag('full') ? null : process.env.RP_WEB_FIXTURE ? await readFile(process.env.RP_WEB_FIXTURE)
     : await (await import('./bench-web-fixture.mjs')).nativeBackup()
-const dir = path.resolve(prod ? 'dist-web' : 'dist-web-test')
+const dir = path.resolve(process.env.RP_WEB_DIST ?? (prod ? 'dist-web' : 'dist-web-test'))
 const base = '/RisuPost/app/'
 const mime = { js: 'text/javascript', html: 'text/html', css: 'text/css', wasm: 'application/wasm',
     png: 'image/png', webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml', woff2: 'font/woff2',
@@ -102,6 +102,21 @@ try {
         }
         const page = await ctx.newPage()
         page.setDefaultTimeout(16000)
+        const checkRapid = async () => {
+            const result = await page.evaluate(async () => {
+                const test = window.__risupostTest
+                const { rapid } = await test.performanceModules()
+                const db = test.DBState.db
+                const original = rapid.rapidCbsMode(db)
+                try {
+                    if (!await rapid.selectRapidCbs(db, 'rapid2')) return null
+                    return rapid.tryRenderRapidCbs('{{calc::21*2}}', { db, chara: null, chatID: -1 })
+                } finally {
+                    await rapid.selectRapidCbs(db, original)
+                }
+            })
+            assert.equal(result, '42')
+        }
         const shot = name => process.env.RP_SHOTS ? page.screenshot({ path: path.join(process.env.RP_SHOTS, engine + '-' + name + '.png') }) : Promise.resolve()
         ctx.on('request', r => {
             const u = new URL(r.url())
@@ -134,6 +149,8 @@ try {
             })
             console.log(engine,'cached',count)
             await page.locator('[data-testid=web-status][data-state=ready]').first().waitFor({ state:'attached', timeout:20000 })
+            // WASM is optional. Prime it only after the worker controls the page.
+            if (!prod && flag('rapid')) await checkRapid()
             if (!live && flag('broken-pack')) assert.ok(damaged > 0, 'Damaged pack was never exercised')
             if (!live && flag('update')) {
                 await test('storage-open').click()
@@ -331,6 +348,28 @@ try {
             })
             assert.ok(cached.length >= count[0][1])
             assert.ok(cached.every(address => address.startsWith(url) && !/[?#]|private-probe|fake-web-credential|\/api\//.test(address)))
+            if (!prod && flag('languages')) {
+                // No language has been selected in this page since the offline
+                // reload. Every lazy import must now come from the install.
+                const tested = await page.evaluate(async () => {
+                    const { lang } = await window.__risupostTest.performanceModules()
+                    const original = lang.getActiveLanguage()
+                    const languages = ['en', 'ko', ...lang.LAZY_LANGUAGES]
+                    const results = []
+                    for (const code of languages) {
+                        const ok = await lang.changeLanguage(code)
+                        if (ok && lang.getActiveLanguage() === code && !lang.getFailedLanguage()) results.push(code)
+                    }
+                    await lang.changeLanguage(original)
+                    return results.sort()
+                })
+                assert.deepEqual(tested, ['cn', 'de', 'en', 'es', 'ja', 'ko', 'vi', 'zh-Hant'])
+                console.log(engine, 'offline language switches OK', tested)
+            }
+            if (!prod && flag('rapid')) {
+                await checkRapid()
+                console.log(engine, 'offline RapidCBS 2.0 reactivation OK')
+            }
             await shot('offline')
             console.log(engine, live && engine === 'webkit' ? 'reload' : 'offline',(await page.locator('body').innerText()).slice(0,380))
             assert.equal(await page.locator('[data-testid="first-run-choices"],[data-testid="web-start"]').count(),0)

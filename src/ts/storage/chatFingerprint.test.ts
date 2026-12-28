@@ -79,4 +79,14 @@ describe('chat fingerprints', () => {
         const fps = client.messageFingerprints([{ data: 'a' }, { data: 'b' }])
         expect(client.prefixFingerprint(fps, 1)).not.toBe(client.prefixFingerprint(fps, 2))
     })
+
+    test('sparse edit hashes include nested nulls and agree with the Rust fixture', () => {
+        const row = { chatId: '1', note: null, nested: [{ value: null }], data: '내' }
+        const nulls = new Map<number, string>()
+        const fps = client.createMessageFingerprinter()([row], nulls)
+        expect(fps).toEqual(['ee93521c4ec059f0'])
+        expect(nulls.get(0)).toBe('3b50595cf13ce223')
+        expect(client.prefixFingerprint(fps, 1, nulls)).toBe('32ea2c5e1ce5e691')
+        expect(client.prefixFingerprint(fps, 1)).not.toBe('32ea2c5e1ce5e691')
+    })
 })

@@ -6,10 +6,24 @@
  */
 
 import type { SettingItem } from './types';
-import { changeLanguage, language } from 'src/lang';
+import {
+    changeLanguage,
+    getDesiredLanguage,
+    getFailedLanguage,
+    getLanguagePack,
+    isLanguageLoading,
+    language,
+} from 'src/lang';
 import { languageEnglish } from 'src/lang/en';
-import { selectFileByDom, sleep } from '../util';
-import { alertConfirm, alertError, alertNormal, alertSelect, alertWait } from '../alert';
+import { selectFileByDom } from '../util';
+import {
+    alertConfirm,
+    alertError,
+    alertNormal,
+    alertSelect,
+    alertWait,
+    notifyWarning,
+} from '../alert';
 import { downloadFile } from '../globalApi.svelte';
 import {
     clearLLMCache,
@@ -17,7 +31,26 @@ import {
     importLLMCacheFromJSON,
 } from '../translator/translator';
 
-export const langState = $state({ changed: false });
+// Read load state from the language service. A DB rebase, automatic online
+// retry, or a translation export may overlap a dropdown selection.
+export const langState = $state({
+    changed: false,
+    get loading() { return isLanguageLoading(); },
+    get failed() { return getFailedLanguage() !== null; },
+    get failedLang() { return getFailedLanguage() ?? ''; },
+});
+
+let langChangeSeq = 0;
+
+async function applyUiLanguageSelection(targetLang: string): Promise<void> {
+    const seq = ++langChangeSeq;
+    const ok = await changeLanguage(targetLang);
+    if (seq !== langChangeSeq || getDesiredLanguage() !== targetLang) return;
+    if (!ok && getFailedLanguage() === targetLang) {
+        notifyWarning(`Failed to load language pack (${targetLang}). Using English for now. Retry when back online.`);
+    }
+    langState.changed = true;
+}
 
 export const languageSettingsItems: SettingItem[] = [
     // UI Language
@@ -43,39 +76,65 @@ export const languageSettingsItems: SettingItem[] = [
         },
         onChange: async (val, ctx) => {
             if (val === 'translang') {
-                const j = await alertSelect([
-                    'Continue Translating Existing Language',
-                    'Make a new language',
-                ]);
+                // Export is an action. Never save the action as a locale or
+                // cancel/restart an in-flight selection to export a file.
+                ctx.db.language = getDesiredLanguage();
+                try {
+                    const j = await alertSelect([
+                        'Continue Translating Existing Language',
+                        'Make a new language',
+                    ]);
+                    const choice = parseInt(j, 10);
 
-                if (parseInt(j) === 0) {
-                    const langs = ['ko', 'ja', 'cn', 'zh-Hant', 'de', 'es', 'vi'];
-                    const lang = parseInt(await alertSelect(langs));
-                    changeLanguage(langs[lang]);
-                    downloadFile(
-                        'lang.json',
-                        new TextEncoder().encode(JSON.stringify(language, null, 4)),
-                    );
-                    alertNormal(
-                        'Downloaded JSON, translate it, and send it to the dev by discord DM and email. I will add it to the next version.',
-                    );
-                } else {
-                    downloadFile(
-                        'lang.json',
-                        new TextEncoder().encode(JSON.stringify(languageEnglish, null, 4)),
-                    );
-                    alertNormal(
-                        'Downloaded JSON, translate it, and send it to the dev by discord DM and email. I will add it to the next version.',
-                    );
+                    if (choice === 0) {
+                        const langs = ['ko', 'ja', 'cn', 'zh-Hant', 'de', 'es', 'vi'] as const;
+                        const langIdx = parseInt(await alertSelect([...langs]), 10);
+                        const selectedLang = langs[langIdx];
+                        if (selectedLang) {
+                            alertWait(language.loading);
+                            const pack = await getLanguagePack(selectedLang);
+                            if (!pack) {
+                                alertError(
+                                    `Failed to load language pack (${selectedLang}). Please check your connection and try again.`,
+                                );
+                            } else {
+                                await downloadFile(
+                                    'lang.json',
+                                    new TextEncoder().encode(JSON.stringify(pack, null, 4)),
+                                );
+                                alertNormal(
+                                    'Downloaded JSON, translate it, and send it to the dev by discord DM and email. I will add it to the next version.',
+                                );
+                            }
+                        }
+                    } else if (choice === 1) {
+                        await downloadFile(
+                            'lang.json',
+                            new TextEncoder().encode(JSON.stringify(languageEnglish, null, 4)),
+                        );
+                        alertNormal(
+                            'Downloaded JSON, translate it, and send it to the dev by discord DM and email. I will add it to the next version.',
+                        );
+                    }
+                } catch (error) {
+                    alertError(error);
                 }
-
-                ctx.db.language = 'en';
+                return;
             }
 
-            await sleep(10);
-            changeLanguage(ctx.db.language);
-            langState.changed = true;
+            const targetLang = typeof val === 'string' ? val : ctx.db.language;
+            await applyUiLanguageSelection(targetLang);
         },
+    },
+
+    {
+        id: 'lang.loadingNotice',
+        type: 'header',
+        labelKey: 'loading',
+        fallbackLabel: 'Loading...',
+        options: { level: 'span' },
+        classes: 'text-sm',
+        condition: () => langState.loading,
     },
 
     {
@@ -85,7 +144,22 @@ export const languageSettingsItems: SettingItem[] = [
         fallbackLabel: 'Close the settings to take effect',
         options: { level: 'span' },
         classes: 'bg-red-500 text-sm',
-        condition: () => langState.changed,
+        condition: () => langState.changed && !langState.loading,
+    },
+
+    {
+        id: 'lang.retryLoad',
+        type: 'button',
+        fallbackLabel: 'Language pack failed to load (using English)',
+        classes: 'mt-2',
+        condition: () => langState.failed && !langState.loading,
+        getValue: () => language.renderGuard.retry,
+        options: {
+            onClick: async () => {
+                const retryLang = langState.failedLang || getDesiredLanguage();
+                await applyUiLanguageSelection(retryLang);
+            },
+        },
     },
 
     // Translator Base

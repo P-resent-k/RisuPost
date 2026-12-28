@@ -9,6 +9,7 @@ import { DBState } from "../../stores.svelte";
 import { abortGeneration, endGeneration, onDatabaseRebased } from "../generationState";
 import { findCharacterbyId, parseToggleSyntax } from "../../util";
 import { risuChatParser } from "../scripts";
+import { historyScan } from "../../parser/cbsSyntax";
 import { alertError, notifyError } from "../../alert";
 import { clearPendingSend } from "../request/pendingSends";
 import { v4 } from "uuid";
@@ -102,8 +103,10 @@ export function sendSetup(ctx: SendContext): boolean | undefined {
         return withSendScope(ctx.hold, () => {
             // Preserve the reactive array and untouched messages. Replacing
             // it used to invalidate every history reader twice per reply.
+            const incremental = DBState.db.useRapidCbs && DBState.db.rapidCbsVersion === 2
             for (let i = 0, n = chat.message.length; i < n; i++) {
                 const v = chat.message[i]
+                if (incremental && historyScan.skip(v)) continue
                 const parsed = risuChatParser(v.data, {chara: ctx.currentChar, runVar: true})
                 if (parsed !== v.data) v.data = parsed
             }
@@ -304,7 +307,6 @@ export function sendPrepareChat(ctx: SendContext): void {
     // global db.maxResponse (the "[채팅 봇]" max response size), overridden below
     // when this chat is bound to a ModelPreset.
     ctx.maxResponseTokens = DBState.db.maxResponse
-    ctx.presetVisionCapable = false
     // Where maxContextTokens came from, for the token-limit errors below:
     // users cannot otherwise tell a registry context-window cap from their
     // own settings.
@@ -334,7 +336,6 @@ export function sendPrepareChat(ctx: SendContext): void {
             // first message fail with a false "too much token" error.
             const presetOut = resolvePresetMaxOutputTokens(mainBinding.preset)
             if (presetOut !== undefined) ctx.maxResponseTokens = presetOut
-            ctx.presetVisionCapable = !!vision
         }
     }
 }

@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">Open in browser</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">Download</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.4">1.6.4 notes</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.0">1.7.0 notes</a> ·
   <a href="docs/en/post-tools.md">Guide</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">Issues</a><br />
   <a href="README.md">한국어</a> · <strong>English</strong>
@@ -27,6 +27,13 @@
 Installed apps store your library on their built-in server. The browser edition saves it in your browser on this device. You choose the models for replies and images. External providers process what you send them and may charge for requests.
 
 [Install](#install-and-start-a-chat) · [Sync](#switch-devices) · [Long chats](#long-chats-and-large-characters) · [Backups](#backups-and-updates) · [Build](#building-from-source)
+
+## What's new in 1.7.0
+
+- **Prepare the next message faster in long chats.** RisuPost reuses token counts for unchanged messages and skips loading full images that fall outside the prompt when possible. Chained lorebook entries can also skip text they have already searched.
+- **Spend less time rendering and saving.** Streaming keeps earlier messages ready to display and reuses matches for misspelled image names. Reopening a chat skips checks on unused copies. Update your server to 1.7.0 as well to send just the edited messages when possible.
+- **Try RapidCBS 2.0.** Select **RapidCBS 2.0 · Experimental** at the top of Settings for templates that repeatedly read lists or variables, such as inventories and status panels. Updating keeps your existing engine selection.
+- **Load fewer translations at startup.** Six languages now load on demand alongside built-in Korean and English. The browser edition saves all eight for offline use. [Benchmarks and limitations in Korean](docs/ko/performance-implementation-1.6.4.md)
 
 ## What's new in 1.6.4
 
@@ -98,7 +105,7 @@ The Mac app uses an ad hoc signature. It has no Developer ID signature or Apple 
 3. **Create a character or drop in a card** in PNG or `.charx` format. You can also drop in `.risum` modules and `.risup` presets. Windows can open associated files with a double-click.
 4. **Send a message.** You can visit another chat or the home screen during generation. The floating card shows progress and a word count. Move it, collapse it, or use it to stop generation.
 
-New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.6.4_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
+New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.7.0_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
 
 <details>
 <summary>See the home and chat screens on PC and phone</summary>

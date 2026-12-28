@@ -8,7 +8,7 @@ import { downloadFile, loadAssetManifestItems } from "../globalApi.svelte";
 import { alertError, notifySuccess } from "../alert";
 import { language } from "src/lang";
 import { selectSingleFile } from "../util";
-import { assetRegex, type CbsConditions, hasPotentialCbs, risuChatParser as risuChatParserOrg, type simpleCharacterArgument } from "../parser/parser.svelte";
+import { assetRegex, type CbsConditions, hasPotentialCbs, risuChatParser as risuChatParserOrg, type simpleCharacterArgument, tryRapidDisplay } from "../parser/parser.svelte";
 import { hydrateAssetListsForCbs } from "../parser/assetListHydration";
 import { getModuleAssets, getModules } from "./modules";
 import { HypaProcesser } from "./memory/hypamemory";
@@ -79,6 +79,15 @@ let bestMatchCache = new Map<string, string>()
 const templateIds = new WeightedCache<number>(2 * 1024 * 1024, 1024, () => 8)
 let nextTemplateId = 0
 const processScriptCache = new WeightedCache<string>(6 * 1024 * 1024, 300, text => text.length * 2)
+const preparedOutputs = new WeightedCache<string>(1024 * 1024, 256, text => text.length * 2)
+
+function prepareOutput(source: string) {
+    const cached = source.length >= 128 ? preparedOutputs.get(source) : undefined
+    if (cached !== undefined) return cached
+    const prepared = source.replaceAll("$n", "\n").replace(dreg, "$&")
+    if (source.length >= 128) preparedOutputs.set(source, prepared)
+    return prepared
+}
 const compiledRegexCache = new Map<string, RegExp>()
 const COMPILED_REGEX_CACHE_MAX = 512
 
@@ -131,11 +140,12 @@ setScriptCacheResetHandler(resetScriptCache)
 registerMemoryTrimHook(() => {
     resetScriptCache()
     compiledRegexCache.clear()
+    preparedOutputs.clear()
 })
 
 const MAX_SCRIPT_CBS_PASSES = 5
 
-export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}, owner?:LaneHold){
+export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}, owner?:LaneHold, signal?: AbortSignal){
     let db = getDatabase()
     // Display scripts draw the screen: they read (and @@inject writes) the
     // chat on screen. The other modes run in a send and use "the current
@@ -158,11 +168,11 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
     // another chat is generating (see risuChatParser).
     const ownerChara = (char as character)?.chaId && (char as any).type !== 'group' ? { chara: char as character } : {}
     let parsedDynamicText = false
-    const parseScriptCBS = (text: string): string => {
+    const parseScriptCBS = (text: string, firstPass = 0): string => {
         if (!hasPotentialCbs(text)) return text
         parsedDynamicText = true
         let current = text
-        for (let pass = 0; pass < MAX_SCRIPT_CBS_PASSES; pass++) {
+        for (let pass = firstPass; pass < MAX_SCRIPT_CBS_PASSES; pass++) {
             const next = parse(current, { chatID, cbsConditions, ...ownerChara })
             if (next === current || !hasPotentialCbs(next)) {
                 return next
@@ -171,9 +181,30 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         }
         return current
     }
+    // Only an unowned display operation can cross an async boundary. Send
+    // scripts and ordinary replacements keep their existing synchronous order.
+    const applyCBS = (text: string): Promise<void> | undefined => {
+        if (signal?.aborted) return
+        if (display && !owner && db.useRapidCbs && db.rapidCbsVersion === 2 && text.length >= 256) {
+            const work = inScope(() => tryRapidDisplay(text, {
+                db, chara: ownerChara.chara ?? null, chatID, cbsConditions,
+            }, signal))
+            if (work) {
+                parsedDynamicText = true
+                return work.then(first => {
+                    if (signal?.aborted) return
+                    data = first === null ? parseScriptCBS(text)
+                        : first === text ? first : parseScriptCBS(first, 1)
+                })
+            }
+        }
+        data = parseScriptCBS(text)
+    }
     let emoChanged = false
+    if (signal?.aborted) return { data: '', emoChanged }
     data = await runLuaEditTrigger(char, mode, data, { index:chatID }, owner)
     stillOwner()
+    if (signal?.aborted) return { data: '', emoChanged }
 
     if(mode === 'editdisplay'){
         // Display is about the screen: while a reply generates elsewhere,
@@ -199,11 +230,13 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         }
     }
 
+    if (signal?.aborted) return { data: '', emoChanged }
     const handlers = pluginV2[mode]
     if(handlers.size > 0){
         // A reload during an await can replace the registry. Do not apply
         // both versions to the same message or keep chasing new handlers.
         for(const plugin of [...handlers]){
+            if (signal?.aborted) return { data: '', emoChanged }
             if (!handlers.has(plugin)) continue
             // Awaited plugin code: a chat write it makes must not wait for the reply (generationState).
             let res: string | null | undefined
@@ -225,6 +258,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         }
     }
 
+    if (signal?.aborted) return { data: '', emoChanged }
     const scripts: customscript[] = []
     const sources: string[] = [data]
     const modules = inScope(() => getModules())
@@ -245,7 +279,14 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
     // token introduced by a script template needs its manifests loaded now.
     await hydrateAssetListsForCbs(char, sources, modules)
     stillOwner()
-    data = parseScriptCBS(data)
+    // Cancellation before dispatch must not fall through to synchronous
+    // parsing, nor let a discarded frame execute a later @@inject.
+    if (signal?.aborted) return { data: '', emoChanged }
+    const initial = applyCBS(data)
+    if (initial) {
+        await initial
+        if (signal?.aborted) return { data: '', emoChanged }
+    }
     // Preserve the legacy dynamic-asset pass if another mode has scripts.
     if (!scripts.length && (mode === 'editprocess' || mode === 'editinput' || !db.dynamicAssets ||
         !(db.presetRegex?.length || char.customscript?.length || modules.some(m => m?.regex?.length)))) {
@@ -271,8 +312,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
 
         if(script.type === mode){
 
-            let outScript2 = script.out.replaceAll("$n", "\n")
-            let outScript = outScript2.replace(dreg, "$&")
+            let outScript = prepareOutput(script.out)
             let flag = 'g'
             if(script.ableFlag){
                 flag = script.flag || 'g'
@@ -329,7 +369,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         if(injectChat?.message?.[chatID]) injectChat.message[chatID].data = data
                         const replaced = data.replace(reg, "")
                         if(replaced !== data){
-                            data = parseScriptCBS(replaced)
+                            return applyCBS(replaced)
                         }
                     }
                     else if(
@@ -368,14 +408,14 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                             }
                         }
                         if(data !== beforeMove){
-                            data = parseScriptCBS(data)
+                            return applyCBS(data)
                         }
                     }
                     else{
                         const replaced = data.replace(reg, outScript)
                         //only re-run the CBS parser when the script actually changed the text
                         if(replaced !== data){
-                            data = parseScriptCBS(replaced)
+                            return applyCBS(replaced)
                         }
                     }
                 }
@@ -418,7 +458,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
 
                         }
                         if(data !== beforeRepeat){
-                            data = parseScriptCBS(data)
+                            return applyCBS(data)
                         }
                     }
                 }
@@ -427,7 +467,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                 const replaced = data.replace(reg, outScript)
                 //only re-run the CBS parser when the script actually changed the text
                 if(replaced !== data){
-                    data = parseScriptCBS(replaced)
+                    return applyCBS(replaced)
                 }
             }
         }
@@ -473,9 +513,14 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         parsedScripts.sort((a, b) => b.order - a.order) //sort by order
     }
     for (const script of parsedScripts){
+        if (signal?.aborted) return { data: '', emoChanged }
         try {
             const before = tracingRegex ? data : ''
-            executeScript(script)
+            const job = executeScript(script)
+            if (job) {
+                await job
+                if (signal?.aborted) return { data: '', emoChanged }
+            }
             if (tracingRegex && before !== data) {
                 recordRegexTrace({
                     mode,
@@ -507,6 +552,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         if (char.additionalAssetManifest) {
             const items = await loadAssetManifestItems(char.additionalAssetManifest)
             stillOwner()
+            if (signal?.aborted) return { data: '', emoChanged }
             assetNames.push(...items.map((item) => item[0]))
         }
 
@@ -520,6 +566,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
             if (!module?.assetManifest) continue
             const items = await loadAssetManifestItems(module.assetManifest)
             stillOwner()
+            if (signal?.aborted) return { data: '', emoChanged }
             assetNames.push(...items.map((item) => item[0]))
         }
 
@@ -546,9 +593,11 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         if(!processer){
                             processer = new HypaProcesser()
                             await processer.addText(assetNames)
+                            if (signal?.aborted) return { data: '', emoChanged }
                         }
                         bestMatch = (await processer.similaritySearch(assetName))[0]
                         stillOwner()
+                        if (signal?.aborted) return { data: '', emoChanged }
                     } catch (error) {
                         if(error instanceof LaneReleasedError) throw error
                         // Embedding unavailable (model load / WebGPU / network):

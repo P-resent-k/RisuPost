@@ -16,6 +16,16 @@ let app: any
 
 beforeAll(async () => {
     app = await openApp('g4-assembly')
+    // Optional parity run against the unchanged JS snapshots, using the
+    // selected WASM engine through both request assembly and chat display.
+    if (process.env.GOLDEN_RAPIDCBS === '2' || process.env.GOLDEN_RAPIDCBS === '1') {
+        const mode = process.env.GOLDEN_RAPIDCBS === '2' ? 'rapid2' : 'rapid'
+        const loaded = await app.G(async (G: any, mode: string) => {
+            const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
+            return rapid.selectRapidCbs(G.db(), mode)
+        }, mode)
+        expect(loaded).toBe(true)
+    }
     // the module (lorebook key '모듈', output regex foo->bar), enabled for every chat
     const m = byName('no-assets.risum')
     const r = await app.G((G: any, a: any) => G.importModuleFile(a.name, a.b64), { name: m.name, b64: m.bytes.toString('base64') })

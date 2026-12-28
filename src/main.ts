@@ -9,10 +9,15 @@ import { initHotkey } from "./ts/hotkey";
 import { initScrollbarAutoHide } from "./ts/gui/scrollbarAutoHide";
 import { preLoadCheck } from "./preload";
 import { mount } from "svelte";
+import { handledOptionalChunkError } from './ts/optionalChunk'
 
 window.addEventListener('vite:preloadError', (event) => {
-    console.error("Chunk load error detected:", event);
-    alert("The server has been updated or the network connection has been lost. Please refresh the page.");
+    const error = (event as Event & { payload?: unknown }).payload
+    setTimeout(() => {
+        if (handledOptionalChunkError(error)) return
+        console.error("Chunk load error detected:", event);
+        alert("The server has been updated or the network connection has been lost. Please refresh the page.");
+    }, 0)
 });
 
 preLoadCheck()

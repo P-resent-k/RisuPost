@@ -1,5 +1,6 @@
 import type { ScriptMode } from 'src/ts/process/scripts'
 import { registerMemoryTrimHook } from 'src/ts/memoryTrim'
+import { get } from 'svelte/store'
 
 export interface PromptSectionBreakdown {
     key: string
@@ -196,8 +197,24 @@ export async function runPromptDryRun(): Promise<boolean> {
     promptInspectorState.dryRunBusy = true
     promptInspectorState.dryRunError = null
     try {
-        const { sendChat } = await import('src/ts/process/index.svelte')
-        const ok = await sendChat(-1, { preview: true, fromUser: true })
+        const [{ sendChat }, { shownChatGenKey }, gs] = await Promise.all([
+            import('src/ts/process/index.svelte'),
+            import('src/ts/process/generationPin'),
+            import('src/ts/process/generationState'),
+        ])
+        const key = shownChatGenKey()
+        let ok = false
+        if (!gs.isChatGenerating(key)) {
+            // sendChat registers synchronously, before waiting for its turn.
+            // A preview caller must release its own entry even on cancellation.
+            const preview = sendChat(-1, { preview: true, fromUser: true })
+            const generationId = get(gs.generationStates).get(key)?.generationId
+            try {
+                ok = await preview
+            } finally {
+                if (generationId) gs.endGeneration(key, { generationId })
+            }
+        }
         if (!ok && !promptInspectorState.lastTrace) {
             promptInspectorState.dryRunError = '드라이런을 실행할 활성 채팅이 없거나 생성 중입니다.'
         }

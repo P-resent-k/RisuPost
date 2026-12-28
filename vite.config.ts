@@ -33,8 +33,19 @@ export default defineConfig(({command, mode}) => {
       {
         name: 'risupost-package-version',
         apply: 'build',
-        transformIndexHtml() {
-          return [{ tag: 'meta', attrs: { name: 'risupost-version', content: risupostVersion }, injectTo: 'head' }]
+        transformIndexHtml(_html, { bundle }) {
+          const meta = (name: string, content: string) => ({
+            tag: 'meta', attrs: { name, content }, injectTo: 'head' as const,
+          })
+          const tags = [meta('risupost-version', risupostVersion)]
+          // Retrying a failed import needs a new ES module URL. Publish just
+          // the build's own hashed filenames. This fetches no language data.
+          for (const chunk of Object.values(bundle ?? {})) {
+            if (chunk.type !== 'chunk' || !chunk.facadeModuleId) continue
+            const code = /[/\\]src[/\\]lang[/\\](de|ja|cn|es|vi|zh-Hant)\.ts$/.exec(chunk.facadeModuleId)?.[1]
+            if (code) tags.push(meta('risupost-pack-' + code, chunk.fileName))
+          }
+          return tags
         },
       },
       svelte({

@@ -38,7 +38,7 @@ export function prepareDatabase(data:Database): Database {
     fillLateDefaults(data)
     resetChatStreamingFlags(data)
     applyModelPresetDefaults(data)
-    changeLanguage(data.language)
+    void changeLanguage(data.language)
     return data
 }
 

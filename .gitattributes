@@ -1,3 +1,7 @@
 
 # Golden fixtures and snapshots are compared byte for byte: no end-of-line conversion.
 test/golden/** -text
+# Unified diff context prefixes a space even on empty and tab-indented lines.
+tools/rapidcbs/engine.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+tools/rapidcbs/*.rs text eol=lf
+src/ts/parser/rapid/*.wasm binary

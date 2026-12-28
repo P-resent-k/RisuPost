@@ -7,9 +7,14 @@ import { publicResource } from '../web/standalone'
 import { appVer, type Chat, type Database, type character } from '../storage/database.svelte'
 import { CurrentTriggerIdStore, DBState } from '../stores.svelte'
 import { getCachedFullAssetManifest } from '../storage/assetManifestCache'
-import { isNodeServer } from '../platform'
-import { getChatVar, getChatVarOf, setChatVar, setChatVarOf } from './chatVar.svelte'
-import { activeCharIndex, activeChatIndexOf, currentIsReleased, pinnedMainModel, pinnedToggleValue } from '../process/generationPin'
+import { isMobile, isNodeServer } from '../platform'
+import { getChatVar, getChatVarOf, getDefaultChatVar, setChatVar, setChatVarOf } from './chatVar.svelte'
+import { registerMemoryTrimHook } from '../memoryTrim'
+import { historyScan } from './cbsSyntax'
+import { handleOptionalChunkError } from '../optionalChunk'
+import { isLowSpecDevice } from '../gui/lowSpec.svelte'
+import type { Read } from './rapid/compiled'
+import { activeCharIndex, activeChatIndexOf, currentIsReleased, pinnedMainModel, pinnedToggleValue, withShownScope } from '../process/generationPin'
 import { getPersonaPrompt, getUserName } from '../util'
 import { getModuleLorebooks, getModules } from '../process/modules'
 import type { RisuModule } from '../process/modules'
@@ -30,6 +35,7 @@ export interface RapidCbsRenderArgs extends RCBSArgs {
     _selchar?: character | null
     _achara?: character | null
     _chat?: Chat | null
+    _vars?: { scriptstate: Chat['scriptstate'], defaults?: string }
     _messagesJson?: (string | undefined)[]
     _assets?: readonly (readonly string[])[] | null
     _displays?: string[] | null
@@ -37,14 +43,24 @@ export interface RapidCbsRenderArgs extends RCBSArgs {
     _chatLore?: string[]
     _modLore?: string[]
     _modules?: RisuModule[]
+    _reads?: Read[]
+    _writes?: Map<string, string | undefined>
 }
 
+type Version = 1 | 2
+type Runtime = ReturnType<typeof import('./rapid/compiled').createRuntime>
 let rcbsModule: RapidCbsModule | null = null
 let initPromise: Promise<boolean> | null = null
+let activeDownload: AbortController | undefined
+let target: Version | undefined
+let version: Version | undefined
+let revision = 0
+let runtime: Runtime | undefined
 let ready = false
 let warnedLoadFailure = false
 let warnedRenderFailure = false
 let consecutiveErrors = 0
+let failureWindow = 0
 let pausedUntilMs = 0
 const RAPIDCBS_ERROR_THRESHOLD = 3
 const RAPIDCBS_COOLDOWN_MS = 30_000
@@ -139,7 +155,8 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
                 return undefined
             }
             case 'charId':
-                return getAChara(args)?.chaId
+                // The seed belongs to the chat owner, including group chats.
+                return (version === 2 ? getSelChar(args) : getAChara(args))?.chaId
             case 'personality':
                 return getAChara(args)?.personality
             case 'description':
@@ -185,8 +202,12 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
                 return get(CurrentTriggerIdStore) ?? undefined
             case 'version':
                 return appVer
-            case 'platform':
-                return isNodeServer ? 'node' : 'web'
+            case 'platform': {
+                const platform = isNodeServer ? 'node' : 'web'
+                // The original SDK has no separate mobile and logo fields.
+                // Only the patched binary understands the two extra lines.
+                return version === 2 ? [platform, Number(isMobile), publicResource('legacy-logo.png')].join('\n') : platform
+            }
             case 'hostLanguage':
                 return args.db?.language
             case 'browserLanguage':
@@ -308,18 +329,26 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
 
     setChatVar(key, value, args) {
         if (currentIsReleased()) return
-        const chat = getChat(args)
-        if (chat) {
-            setChatVarOf(chat, key, value as string)
-            return
-        }
-        setChatVar(key, value as string)
+        // The SDK may flush while evaluating, even on an error. Expose the
+        // writes to this render only until the whole execution succeeds.
+        args._writes ??= new Map()
+        args._writes.set(key, value)
     },
 
     getChatVar(key, args) {
         const selchar = getSelChar(args)
+        if (args._writes?.has(key)) {
+            return args._writes.get(key) ?? getDefaultChatVar(key, selchar?.defaultVariables)
+        }
         const chat = getChat(args)
         if (selchar && chat) {
+            // Resolve the two reactive containers once per synchronous render.
+            // Keep reading each live field, including undefined values. Worker
+            // validation and subsequent renders receive fresh args.
+            if (version === 2) {
+                const vars = args._vars ??= { scriptstate: chat.scriptstate, defaults: selchar.defaultVariables }
+                return getChatVarOf(vars, key, vars.defaults)
+            }
             return getChatVarOf(chat, key, selchar.defaultVariables)
         }
         return getChatVar(key)
@@ -384,6 +413,10 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
         return new Date(time).toLocaleDateString()
     },
 
+    utcOffset(time) {
+        return -new Date(time).getTimezoneOffset() * 60_000
+    },
+
     now() {
         return Date.now()
     },
@@ -391,6 +424,12 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
     random() {
         return Math.random()
     },
+}
+
+export type RapidCbsMode = 'js' | 'rapid' | 'rapid2'
+
+export function rapidCbsMode(db: Database): RapidCbsMode {
+    return !db?.useRapidCbs ? 'js' : db.rapidCbsVersion === 2 ? 'rapid2' : 'rapid'
 }
 
 export function isRapidCbsEnabled(db?: Database): boolean {
@@ -401,106 +440,224 @@ export function isRapidCbsReady(): boolean {
     return ready && rcbsModule !== null
 }
 
-/**
- * Lazily loads and initializes the @panpka/rapidcbs WASM module.
- * Safe to call repeatedly; returns `true` when ready or `false` if unavailable.
- */
+export function rapidCbsStats() {
+    return runtime && { ...runtime.stats }
+}
+
+function clearRapidCaches() {
+    historyScan.clear()
+    runtime?.clear()
+}
+
+registerMemoryTrimHook(clearRapidCaches)
+
+// The SDK also accepts a compiled module. Compile the bundled asset once and
+// share it with the worker using structured clone, without a second fetch.
+async function downloadEngine(src: string | URL) {
+    const download = new AbortController()
+    activeDownload = download
+    const timeout = setTimeout(() => download.abort(), 20_000)
+    try {
+        const response = await fetch(src, { signal: download.signal })
+        if (!response.ok) throw new Error('RapidCBS download failed (HTTP ' + response.status + ')')
+        if (WebAssembly.compileStreaming && response.headers.get('content-type')?.includes('application/wasm')) {
+            return await WebAssembly.compileStreaming(response)
+        }
+        return await WebAssembly.compile(await response.arrayBuffer())
+    } finally {
+        clearTimeout(timeout)
+        if (activeDownload === download) activeDownload = undefined
+    }
+}
+
+// The SDK owns one instance per JS realm. Never initialize a replacement
+// while a previous fetch is still in flight. The last selection wins.
 export function ensureRapidCbsReady(
     wasmOverride?: string | URL | BufferSource | WebAssembly.Module,
+    requested: Version = DBState.db?.rapidCbsVersion === 2 ? 2 : 1,
 ): Promise<boolean> {
-    if (ready && rcbsModule) return Promise.resolve(true)
-    if (initPromise) return initPromise
+    if (ready && version === requested) return Promise.resolve(true)
+    if (initPromise && target === requested) return initPromise
+    const previous = initPromise
+    const id = ++revision
+    activeDownload?.abort()
+    target = requested
+    ready = false
     initPromise = (async () => {
+        if (previous) await previous
+        if (revision !== id) return false
         try {
-            const [mod, wasmMod] = await Promise.all([
+            clearRapidCaches()
+            runtime = undefined
+            version = undefined
+            if (rcbsModule && !rcbsModule.dropPanpkaRcbs()) return false
+            const [mod, built, compiled] = await Promise.all([
                 import('@panpka/rapidcbs'),
-                wasmOverride !== undefined
-                    ? Promise.resolve(null)
-                    : import('@panpka/rapidcbs/rcbs.wasm?url'),
+                wasmOverride !== undefined ? undefined : requested === 2
+                    ? import('./rapid/rcbs2.wasm?url') : import('@panpka/rapidcbs/rcbs.wasm?url'),
+                requested === 2 ? import('./rapid/compiled') : undefined,
             ])
-            const src = wasmOverride !== undefined ? wasmOverride : wasmMod!.default
-            await mod.initPanpkaRcbs(src, host)
+            if (revision !== id) return false
+            const src = wasmOverride ?? built!.default
+            const wasm = typeof src === 'string' || src instanceof URL ? await downloadEngine(src) : src
+            if (revision !== id) return false
+            await mod.initPanpkaRcbs(wasm, compiled ? compiled.observingHost(host) : host)
+            if (revision !== id) {
+                mod.dropPanpkaRcbs()
+                return false
+            }
             rcbsModule = mod
+            runtime = compiled?.createRuntime(host, isMobile || isLowSpecDevice(), wasm)
+            version = requested
             ready = true
             warnedLoadFailure = false
             return true
         } catch (err) {
-            ready = false
-            if (!warnedLoadFailure) {
+            handleOptionalChunkError(err)
+            if (id === revision && !warnedLoadFailure) {
                 warnedLoadFailure = true
-                console.warn('[RapidCBS] Failed to initialize WASM engine; falling back to built-in parser:', err)
+                console.warn('[RapidCBS] Initialization failed, using built-in parser:', err)
             }
             return false
-        } finally {
-            initPromise = null
         }
-    })()
+    })().finally(() => {
+        if (id === revision) initPromise = null
+    })
     return initPromise
 }
 
-/**
- * Enables or disables the RapidCBS WASM engine.
- * Disabling unloads the WASM instance and frees its linear memory.
- */
-export async function syncRapidCbsState(enabled: boolean): Promise<boolean> {
-    consecutiveErrors = 0
-    pausedUntilMs = 0
-    if (enabled) {
-        return ensureRapidCbsReady()
-    }
-    if (rcbsModule) {
-        const dropped = rcbsModule.dropPanpkaRcbs()
-        if (dropped) {
-            ready = false
-        }
-    } else {
-        ready = false
+export async function syncRapidCbsState(enabled: boolean, requested?: Version): Promise<boolean> {
+    consecutiveErrors = pausedUntilMs = failureWindow = 0
+    if (enabled) return ensureRapidCbsReady(undefined, requested)
+    const id = ++revision
+    activeDownload?.abort()
+    target = version = undefined
+    ready = false
+    clearRapidCaches()
+    runtime = undefined
+    if (initPromise) await initPromise
+    if (id === revision) {
+        initPromise = null
+        rcbsModule?.dropPanpkaRcbs()
     }
     return false
 }
 
-/**
- * Attempts to render a CBS template with RapidCBS.
- * Returns `null` if RapidCBS is not ready or fails, signaling the caller to fall
- * back to the built-in JS parser.
- */
-export function tryRenderRapidCbs(text: string, args: RapidCbsRenderArgs): string | null {
-    if (!ready || !rcbsModule) return null
-    if (pausedUntilMs > 0 && Date.now() < pausedUntilMs) return null
-    try {
-        let out = rcbsModule.rcbsChatParser(text, {
-            ...args,
-            compat: 'compat',
+export async function selectRapidCbs(db: Database, mode: RapidCbsMode) {
+    db.useRapidCbs = mode !== 'js'
+    if (mode !== 'js') db.rapidCbsVersion = mode === 'rapid2' ? 2 : 1
+    const task = syncRapidCbsState(db.useRapidCbs, db.rapidCbsVersion)
+    const id = revision
+    const ok = await task
+    if (!ok && mode !== 'js' && id === revision && rapidCbsMode(db) === mode) db.useRapidCbs = false
+    return ok
+}
+
+/** Follow external changes without restarting the selected engine or
+ * resetting its error cooldown when a settings control made the change. */
+export function reconcileRapidCbs(mode: RapidCbsMode) {
+    if (mode === 'js') {
+        if (ready || target !== undefined) void syncRapidCbsState(false)
+        return
+    }
+    const requested = mode === 'rapid2' ? 2 : 1
+    if (target === requested && (ready || initPromise)) return
+    void syncRapidCbsState(true, requested)
+}
+
+function evaluate(text: string, args: RapidCbsRenderArgs) {
+    return rcbsModule!.rcbsChatParser(text, args)
+}
+
+// Called only by editdisplay after scripts and plugins have produced text.
+// Re-enter the shown scope after the await and re-check the live values.
+export function tryRapidDisplay(text: string, input: RapidCbsRenderArgs, signal?: AbortSignal) {
+    const active = runtime
+    if (!active || !ready || !input.db.useRapidCbs || input.db.rapidCbsVersion !== 2 ||
+        input.runVar || input.rmVar || input.visualize || input.tokenizeAccurate || input.budget ||
+        (pausedUntilMs && Date.now() < pausedUntilMs)) return
+    const args = { ...input }
+    const chat = getChat(args)
+    if (!chat) return
+    const work = active.renderDisplay(text, args, chat, signal)
+    return work?.then(result => {
+        if (!result || runtime !== active || signal?.aborted) return null
+        return withShownScope(() => {
+            const fresh = { ...input }
+            if (input.db !== DBState.db || getChat(fresh) !== chat) return null
+            for (const { kind, key, value } of result.reads) {
+                const current = kind === 'chat' ? host.getChatVar(key, fresh)
+                    : kind === 'global' ? host.getGlobalVar(key, fresh) : host.getText(kind, fresh)
+                if (current !== value) return null
+            }
+            active.remember(text, 0, result)
+            return result.output
         })
-        consecutiveErrors = 0
-        pausedUntilMs = 0
-        // RisuPost serves the legacy Risu logo at `legacy-logo.png` (and
-        // base-prefixed on standalone web) instead of upstream's `/logo2.png`.
-        if (RISU_TAG_RE.test(text) && !text.includes('<img src="/logo2.png"')) {
-            out = out.replaceAll('<img src="/logo2.png"', `<img src="${publicResource('legacy-logo.png')}"`)
+    })
+}
+
+/** Only raw history is an array of precisely one escaped string per message.
+ * The argumentless tag instead renders the greeting and each message and may
+ * change variables. Preserve all budget checks on unknown or oversized input. */
+function rawHistoryLength(text: string, args: RapidCbsRenderArgs): string | undefined {
+    if (text !== '{{arraylength::{{history::role}}}}' && text !== '{{arraylength::{{history::raw}}}}') return
+    const messages = getChat(args)?.message
+    if (!messages || args.budget) return
+    const roles = text.includes('::role')
+    // ItemsWriter escapes double colons and then quotes each string. Even
+    // escaped control characters fit in 7 bytes per UTF-16 code unit.
+    let bytes = 32
+    for (const msg of messages) {
+        if (typeof msg?.data !== 'string' || (roles && typeof msg.role !== 'string')) return
+        bytes += 3 + 7 * (msg.data.length + (roles ? msg.role.length + 2 : 0))
+        if (bytes > 64 * 1024 * 1024) return
+    }
+    return String(messages.length)
+}
+
+/** null delegates to JS. Budget failures stop here and cannot leak writes. */
+export function tryRenderRapidCbs(text: string, input: RapidCbsRenderArgs): string | null {
+    if (!ready || !rcbsModule || version !== (input.db.rapidCbsVersion === 2 ? 2 : 1)) return null
+    if (pausedUntilMs && Date.now() < pausedUntilMs) return null
+    const args: RapidCbsRenderArgs = { ...input, compat: 'compat' }
+    let out: string
+    try {
+        if (runtime && text.startsWith('{{arraylength::{{history::')) {
+            const length = rawHistoryLength(text, args)
+            if (length !== undefined) {
+                runtime.stats.historyLengths++
+                return length
+            }
         }
-        return out
+        out = runtime ? runtime.render(text, args, getChat(args), evaluate) : evaluate(text, args)
+        if (version === 1 && RISU_TAG_RE.test(text) && !text.includes('<img src="/logo2.png"')) {
+            out = out.replaceAll('<img src="/logo2.png"', '<img src="' + publicResource('legacy-logo.png') + '"')
+        }
     } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        if (msg.includes('depth budget')) {
-            console.error('[RapidCBS] Depth budget exceeded:', err)
-            return 'ERROR: Call stack limit reached'
+        if (msg.includes('depth budget')) return 'ERROR: Call stack limit reached'
+        if (msg.includes('alloc budget')) return 'ERROR: Allocation limit reached'
+        // Successful names between repeated expensive failures must not
+        // reset the cooldown. Do not keep the template or a variable dump.
+        const now = Date.now()
+        if (now - failureWindow >= 10_000 || now < failureWindow) {
+            failureWindow = now
+            consecutiveErrors = 0
         }
-        if (msg.includes('alloc budget')) {
-            console.error('[RapidCBS] Allocation budget exceeded:', err)
-            return 'ERROR: Allocation limit reached'
-        }
-        // @panpka/rapidcbs synchronously re-instantiates the WASM module after
-        // any non-reentrant error. Back off briefly after repeated failures so
-        // an incompatible bot cannot stall rendering on every message.
-        consecutiveErrors++
-        if (consecutiveErrors >= RAPIDCBS_ERROR_THRESHOLD) {
-            pausedUntilMs = Date.now() + RAPIDCBS_COOLDOWN_MS
-        }
+        if (++consecutiveErrors >= RAPIDCBS_ERROR_THRESHOLD) pausedUntilMs = now + RAPIDCBS_COOLDOWN_MS
         if (!warnedRenderFailure) {
             warnedRenderFailure = true
             console.warn('[RapidCBS] Render failed; falling back to built-in parser:', err)
         }
         return null
     }
+    // Outside the fallback guard: never retry a partially committed write.
+    if (args._writes && !currentIsReleased()) {
+        const chat = getChat(args)
+        for (const [key, value] of args._writes) {
+            if (chat) setChatVarOf(chat, key, value as string)
+            else setChatVar(key, value as string)
+        }
+    }
+    return out
 }

@@ -87,7 +87,7 @@ export function startUpstream(port) {
 // The golden files were written against Classic UI. New UI is the default
 // shell since 0.8.2, so every session stores 'classic' unless it asks for
 // uiMode 'new' (or 'unset': no stored choice, the app's own default).
-export async function startSession({ name = 'golden', viewport = { width: 1280, height: 900 }, uiMode = 'classic' } = {}) {
+export async function startSession({ name = 'golden', viewport = { width: 1280, height: 900 }, uiMode = 'classic', userAgent, lowSpec = false } = {}) {
     const env0 = resolveEnv()
     if (env0.missing.length) throw new Error('golden environment incomplete:\n  ' + env0.missing.join('\n  '))
     const { chromium } = createRequire(path.join(env0.pwDir, 'noop.js'))('playwright-core')
@@ -113,7 +113,8 @@ export async function startSession({ name = 'golden', viewport = { width: 1280, 
     for (let i = 0; i < 300 && !up; i++) { try { await fetch(`http://127.0.0.1:${PORT}/api/test_auth`); up = true } catch { await sleep(50) } }
     if (!up) throw new Error('server did not start:\n' + srvLog.slice(-2000))
     const browser = await chromium.launch({ executablePath: env0.chrome, headless: true })
-    const ctx = await browser.newContext({ viewport, serviceWorkers: 'block', deviceScaleFactor: 1, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })
+    const ctx = await browser.newContext({ viewport, userAgent, serviceWorkers: 'block', deviceScaleFactor: 1, locale: 'ko-KR', timezoneId: 'Asia/Seoul' })
+    if (lowSpec) await ctx.addInitScript(() => localStorage.setItem('risupost-low-spec-mode', '1'))
     if (uiMode !== 'unset') await ctx.addInitScript((mode) => { try { if (!localStorage.getItem('risupost-ui-mode')) localStorage.setItem('risupost-ui-mode', mode) } catch { /* */ } }, uiMode)
     if (containers === 'legacy') await ctx.addInitScript(() => { try { localStorage.setItem('risupost.containers', 'legacy') } catch { /* */ } })
     const blocked = []

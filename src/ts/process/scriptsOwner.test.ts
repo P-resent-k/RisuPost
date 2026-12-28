@@ -25,7 +25,8 @@ vi.mock('src/lang', () => ({ language: {} }))
 vi.mock('../util', () => ({ selectSingleFile: vi.fn() }))
 vi.mock('../parser/parser.svelte', () => ({
     assetRegex: /{{(raw|path|img|image|video|audio|bgm|bg|emotion|asset|video-img|source)::(.+?)}}/gms,
-    risuChatParser: (text: string) => text.replace('{{value}}', variable),
+    risuChatParser: vi.fn((text: string) => text.replace('{{value}}', variable)),
+    tryRapidDisplay: vi.fn(),
     hasPotentialCbs: (text: string) => text.includes('{{'),
 }))
 vi.mock('../parser/assetListHydration', () => ({ hydrateAssetListsForCbs: vi.fn(async () => { if (hydrateGate) await hydrateGate }) }))
@@ -76,6 +77,32 @@ vi.mock('../storage/fileIO', () => ({ downloadFile: vi.fn() }))
 vi.mock('../plugins/profiler.svelte', () => ({ recordPluginCall: vi.fn() }))
 const { SandboxHost } = await import('../plugins/apiV3/factory')
 const { SandboxLifetime, SandboxTerminatedError } = await import('../plugins/apiV3/sandboxLifetime')
+
+test('an editdisplay cancelled during hydration does not run synchronous CBS or inject into the chat', async () => {
+    const { hydrateAssetListsForCbs } = await import('../parser/assetListHydration')
+    const { risuChatParser, tryRapidDisplay } = await import('../parser/parser.svelte')
+    const ready = deferred(), resume = deferred()
+    vi.mocked(hydrateAssetListsForCbs).mockImplementationOnce(async () => {
+        ready.resolve()
+        await resume.promise
+    })
+    vi.mocked(risuChatParser).mockClear()
+    vi.mocked(tryRapidDisplay).mockClear()
+    DBState.db.useRapidCbs = true
+    DBState.db.rapidCbsVersion = 2
+    const char = DBState.db.characters[0]
+    char.customscript = [{ ...injectScript, type: 'editdisplay' }]
+    const controller = new AbortController()
+    const source = 'secret{{#each [1,2] as n}}' + 'x'.repeat(300) + '{{/each}}'
+    const work = processScriptFull(char, source, 'editdisplay', 0, {}, undefined, controller.signal)
+    await ready.promise
+    controller.abort()
+    resume.resolve()
+    expect(await work).toEqual({ data: '', emoChanged: false })
+    expect(risuChatParser).not.toHaveBeenCalled()
+    expect(tryRapidDisplay).not.toHaveBeenCalled()
+    expect(char.chats[0].message[0].data).toBe('A0')
+})
 
 describe('plugin reload while rendering a message', () => {
     function guest() {

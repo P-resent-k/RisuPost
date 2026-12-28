@@ -178,8 +178,8 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
         expect(out).toBe('x'.repeat(1600))
     })
 
-    test('matches built-in JS parser across CBS macros and variable mutations when enabled', async () => {
-        expect(await ensureRapidCbsReady(wasmBytes)).toBe(true)
+    test.each([1, 2] as const)('v%i matches built-in JS macros and variable mutations', async version => {
+        expect(await ensureRapidCbsReady(version === 1 ? wasmBytes : nextBytes, version)).toBe(true)
         expect(isRapidCbsReady()).toBe(true)
 
         const cases: { expr: string; opts?: Record<string, unknown> }[] = [
@@ -207,7 +207,7 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
             const jsOut = risuChatParser(expr, { chara: h.db.characters[0], ...opts })
             const jsState = JSON.stringify(h.db.characters[0].chats[0].scriptstate)
 
-            h.db = makeDb(true)
+            h.db = { ...makeDb(true), rapidCbsVersion: version }
             const rapidOut = risuChatParser(expr, { chara: h.db.characters[0], ...opts })
             const rapidState = JSON.stringify(h.db.characters[0].chats[0].scriptstate)
 
@@ -217,7 +217,7 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
     })
 
     test('honors generationPin character scoping and arg.var declarations cleanly', async () => {
-        expect(await ensureRapidCbsReady(wasmBytes)).toBe(true)
+        expect(await ensureRapidCbsReady(wasmBytes, 1)).toBe(true)
         h.db = makeDb(true)
 
         // Pin generation on char-a: rendering char-a sees pinned toggles, while
@@ -260,5 +260,309 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
         expect(isRapidCbsReady()).toBe(true)
         await syncRapidCbsState(false)
         expect(isRapidCbsReady()).toBe(false)
+    })
+})
+
+const nextBytes = readFileSync(path.join(process.cwd(), 'src/ts/parser/rapid/rcbs2.wasm'))
+const { tryRenderRapidCbs, rapidCbsStats, rapidCbsMode } = await import('../rapidCbs')
+const { runMemoryTrim } = await import('../../memoryTrim')
+
+async function useNext() {
+    h.db = { ...makeDb(true), rapidCbsVersion: 2 }
+    expect(await ensureRapidCbsReady(nextBytes, 2)).toBe(true)
+    const chat = h.db.characters[0].chats[0]
+    const parse = (text: string, extra = {}) => risuChatParser(text, { chara: h.db.characters[0], ...extra })
+    return { chat, parse }
+}
+
+describe('RapidCBS 2.0', () => {
+    test('disabling an engine cancels a pending network request and allows a later clean switch', async () => {
+        await syncRapidCbsState(false)
+        let started!: () => void
+        const begin = new Promise<void>(resolve => { started = resolve })
+        let signal: AbortSignal
+        vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
+            signal = options.signal!
+            signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
+            started()
+        })))
+        try {
+            const before = ensureRapidCbsReady('/test-await.wasm', 2)
+            await begin
+            const newest = ensureRapidCbsReady(wasmBytes, 1)
+            expect(signal!.aborted).toBe(true)
+            expect(await before).toBe(false)
+            expect(await newest).toBe(true)
+            expect(rapidCbsStats()).toBeUndefined()
+        } finally {
+            vi.unstubAllGlobals()
+            await syncRapidCbsState(false)
+        }
+    })
+
+    test('precompiles independent condition, loop and math segments and only re-evaluates changed ones', async () => {
+        const { parse, chat } = await useNext()
+        const source = [
+            '{{#when::{{equal::{{getvar::gold}}::5}}}}ready{{:else}}wait{{/when}}',
+            '{{#if {{equal::{{getvar::hp}}::10}}}}alive{{/if}}',
+            '{{#each::keep {{getvar::list}} as x}}[{{slot::x}}]{{/each}}',
+            '{{calc::42+12}}', '{{char}}',
+        ].join('|')
+        expect(parse(source)).toBe('ready|alive|[a][b][c]|54|Alice')
+        const first = rapidCbsStats()!
+        chat.scriptstate.$gold = '1'
+        expect(parse(source)).toBe('wait|alive|[a][b][c]|54|Alice')
+        expect(rapidCbsStats()!.wasmCalls - first.wasmCalls).toBe(1)
+        expect(rapidCbsStats()!.reusedParts - first.reusedParts).toBe(4)
+        chat.scriptstate.$list = '["q","r"]'
+        expect(parse(source)).toBe('wait|alive|[q][r]|54|Alice')
+        expect(rapidCbsStats()!.wasmCalls - first.wasmCalls).toBe(2)
+        expect(parse('{{calc::3+4}}')).toBe('7')
+        expect(parse('{{calc::3+4}}')).toBe('7')
+    })
+
+    test('never isolates a loop whose items can inject code or affect the next expression', async () => {
+        const { parse, chat } = await useNext()
+        const source = '{{#each::keep {{getvar::list}} as item}}{{slot::item}}{{/each}}{{getvar::gold}}'
+        expect(parse(source, { runVar: true })).toBe('abc5')
+        for (const list of ['["{{addvar::gold::1}}"]', '["\\u007b\\u007baddvar::gold::1\\u007d\\u007d"]']) {
+            chat.scriptstate.$list = list
+            chat.scriptstate.$gold = '5'
+            expect(parse(source, { runVar: true })).toBe('6')
+            expect(parse(source, { runVar: true })).toBe('7')
+        }
+    })
+
+    test('emits RisuPost metadata and logo at the call site without replacing user HTML', async () => {
+        const { parse, chat } = await useNext()
+        const original = '<img src="/logo2.png" style="height:45px;width:45px" />'
+        chat.scriptstate.$logo = original
+        const macro = '{{risu}}|{{getvar::logo}}|' + original + '|{{metadata::risutype}}'
+        expect(parse(macro)).toBe(original.replace('/logo2.png', '/legacy-logo.png') + '|' + original + '|' + original + '|node')
+        expect(parse('{{risu}}|{{getvar::logo}}')).toBe(original.replace('/logo2.png', '/legacy-logo.png') + '|' + original)
+    })
+
+    test('retains old opt-ins and serializes in-flight switches and cancellation', async () => {
+        expect(rapidCbsMode(makeDb(false) as any)).toBe('js')
+        expect(rapidCbsMode(makeDb(true) as any)).toBe('rapid')
+        await syncRapidCbsState(false)
+        const loading = ensureRapidCbsReady(nextBytes, 2)
+        await syncRapidCbsState(false)
+        expect(await loading).toBe(false)
+        expect(isRapidCbsReady()).toBe(false)
+        const earlier = ensureRapidCbsReady(wasmBytes, 1)
+        const latest = ensureRapidCbsReady(nextBytes, 2)
+        expect(await earlier).toBe(false)
+        expect(await latest).toBe(true)
+        expect(rapidCbsStats()).toBeDefined()
+        expect(await ensureRapidCbsReady(wasmBytes, 1)).toBe(true)
+        expect(rapidCbsStats()).toBeUndefined()
+    })
+
+    test('indexes collections within a render and invalidates them at every kind of write', async () => {
+        const { chat, parse } = await useNext()
+        const tag = '{{arrayelement::{{getvar::list}}::-1}}'
+        const dict = '{{dictelement::{{getvar::dict}}::k}}'
+        const input = [tag, '{{setvar::list::[0,42]}}', tag, dict, '{{setvar::dict::{"k":9} }}', dict,
+            '{{arraylength::{{getvar::list}}}}', '{{addvar::list::3}}', tag].join('|')
+        const original = structuredClone(chat.scriptstate)
+        const actual = parse(input, { runVar: true })
+        const updated = structuredClone(chat.scriptstate)
+        expect(actual).toContain('c||42|v||9|2|')
+        await ensureRapidCbsReady(wasmBytes, 1)
+        h.db.rapidCbsVersion = 1
+        chat.scriptstate = original
+        expect(parse(input, { runVar: true })).toBe(actual)
+        expect(chat.scriptstate).toEqual(updated)
+    })
+
+    test('matches 0.3.2 on numeric, text, legacy, nested, escaped and inherited lookups', async () => {
+        const cases = [
+            '[0,-0,1.25,true,false,null,"",{"a":[1,2]},["x"],"\\ud800"]',
+            '["this::is an argument","여름 날"]', '상자§검§갑옷', '{bad}', '"json"', '[]', 'null',
+            '{"x":5,"x":"last","\\u0079":1,"__proto__":"own","z":[null],"constructor":4}',
+            '{"x":{"k":0,"k":8},"y":null,"z":"😀"}',
+        ]
+        const arrays = ['-1','-2','0','2','3','4','5','6','7','8','9','1.8','42','foo','0x02','']
+        const keys = ['x','y','z','undefined','__proto__','toString','constructor','missing','0','length']
+        const tpl = '{{arraylength::{{getvar::v}}}}|' +
+            arrays.map(k => '{{arrayelement::{{getvar::v}}::' + k + '}}').join('|') + '|' +
+            keys.map(k => '{{dictelement::{{getvar::v}}::' + k + '}}').join('|')
+        const run = async (v: 1 | 2) => {
+            h.db = { ...makeDb(true), rapidCbsVersion: v }
+            const chara = h.db.characters[0]
+            await ensureRapidCbsReady(v === 1 ? wasmBytes : nextBytes, v)
+            return cases.map(value => {
+                chara.chats[0].scriptstate.$v = value
+                const out = tryRenderRapidCbs(tpl, { db: h.db, chara, chatID: -1 })
+                expect(out).not.toBeNull()
+                return out
+            })
+        }
+        expect(await run(2)).toEqual(await run(1))
+    })
+
+    test('matches whole-template execution across adjacent tags, whitespace and edits', async () => {
+        const tags = [
+            '{{char}}', '{{bot}}', '{{user}}', '{{getvar::gold}}', '{{getvar:: gold }}',
+            '{{getvar::hp}}', '{{getvar::없음}}', '{{getglobalvar::gv}}', '{{getglobalvar::absent}}',
+            '{{arraylength::{{getvar::list}}}}', '{{arrayelement::{{getvar::list}}::-1}}',
+            '{{dictelement::{{getvar::dict}}::k}}', '{{calc::(2+3)*7}}',
+            '{{#if {{equal::{{getvar::gold}}::5}}}} true {{:else}} false {{/if}}',
+            '{{#each {{getvar::list}} as i}} [{{slot::i}}] {{/each}}',
+            '{{#each::keep {{getvar::list}} as i}} {{slot::i}} {{/each}}',
+            '{{img::image.png}}', '{{slot::n}}', '{{inlay::123}}', '{{data::a::b}}',
+        ]
+        const templates = tags.flatMap(a => tags.map(b => '한글 ' + a + b + '\n' + b + ' ' + a + ' 🌤️'))
+        const run = async (v: 1 | 2) => {
+            h.db = { ...makeDb(true), rapidCbsVersion: v }
+            const chara = h.db.characters[0]
+            await ensureRapidCbsReady(v === 1 ? wasmBytes : nextBytes, v)
+            const args = { db: h.db, chara, chatID: -1 }
+            return templates.map(text => {
+                const state = chara.chats[0].scriptstate
+                state.$gold = '5'
+                state.$list = '["a","b","c"]'
+                const first = tryRenderRapidCbs(text, args)
+                const second = tryRenderRapidCbs(text, args)
+                state.$gold = '0'
+                state.$list = '["라","마","바"]'
+                return [first, second, tryRenderRapidCbs(text, args)]
+            })
+        }
+        const expected = await run(1)
+        const actual = await run(2)
+        for (const [i, text] of templates.entries()) {
+            expect(actual[i], text).toEqual(expected[i])
+        }
+    })
+
+    test('reads the variable table once per render, then observes replacements, defaults and field changes', async () => {
+        const { parse, chat } = await useNext()
+        const char = h.db.characters[0]
+        const template = '{{getvar::a}}|{{getvar::b}}|{{getvar::c}}|{{getvar::hp}}'
+        let table: Record<string, string | number | boolean> = { $a: 0, $b: false, $c: '' }
+        const read = vi.fn(() => table)
+        Object.defineProperty(chat, 'scriptstate', { configurable: true, get: read })
+
+        expect(parse(template)).toBe('0|false||10')
+        expect(read).toHaveBeenCalledTimes(1)
+        table.$b = true
+        expect(parse(template)).toBe('0|true||10')
+        table = { $a: 7, $c: 'new' }
+        char.defaultVariables = 'hp=50\nb=fallback'
+        expect(parse(template)).toBe('7|fallback|new|50')
+        expect(parse(template)).toBe('7|fallback|new|50')
+        expect(read).toHaveBeenCalledTimes(4)
+    })
+
+    test('reuses only unchanged portions of the same template, and clears on trim', async () => {
+        const { parse, chat } = await useNext()
+        const tpl = '<section>{{char}} · {{getvar::gold}} · {{arrayelement::{{getvar::list}}::1}} · {{getglobalvar::gv}}</section>'
+        expect(parse(tpl)).toBe('<section>Alice · 5 · b · global value</section>')
+        const before = rapidCbsStats()!
+        expect(parse(tpl)).toContain('Alice · 5')
+        expect(rapidCbsStats()!.fullHits).toBe(before.fullHits + 1)
+        chat.scriptstate.$gold = '6'
+        expect(parse(tpl)).toContain('Alice · 6')
+        expect(rapidCbsStats()!.updatedParts).toBe(before.updatedParts + 1)
+        expect(rapidCbsStats()!.reusedParts).toBe(before.reusedParts + 3)
+        expect(rapidCbsStats()!.wasmCalls).toBe(before.wasmCalls)
+        chat.scriptstate.$list = '["changed","same length"]'
+        expect(parse(tpl)).toContain('same length')
+        expect(rapidCbsStats()!.wasmCalls).toBe(before.wasmCalls + 1)
+        runMemoryTrim()
+        expect(parse(tpl)).toContain('same length')
+        expect(rapidCbsStats()!.compiles).toBe(before.compiles + 1)
+        expect(parse('{{img::smile}}|{{inlay::image-42}}')).toBe('{{img::smile}}|{{inlay::image-42}}')
+    })
+
+    test('traces dynamic variable names and branches without caching time, writes, or randomness', async () => {
+        const { parse, chat } = await useNext()
+        chat.scriptstate.$ref = 'gold'
+        const tpl = '{{#when::{{equal::{{getvar::{{getvar::ref}}}}::5}}}}A{{:else}}B{{/when}}'
+        expect(parse(tpl)).toBe('A')
+        const before = rapidCbsStats()!
+        expect(parse(tpl)).toBe('A')
+        expect(rapidCbsStats()!.fullHits).toBe(before.fullHits + 1)
+        chat.scriptstate.$ref = 'hp'
+        expect(parse(tpl)).toBe('B')
+        chat.scriptstate.$hp = '5'
+        expect(parse(tpl)).toBe('A')
+        const hits = rapidCbsStats()!.fullHits
+        for (let i = 0; i < 2; i++) {
+            expect(parse('{{addvar::gold::1}}{{getvar::gold}}', { runVar: true })).toBe(String(6 + i))
+            parse('{{random::A::B}}')
+            parse('{{unixtime}}')
+        }
+        expect(rapidCbsStats()!.fullHits).toBe(hits)
+        expect(chat.scriptstate.$gold).toBe('7')
+    })
+
+    test('does not replay effects or leak buffered writes on errors, including budget failure', async () => {
+        const { parse, chat } = await useNext()
+        const chara = h.db.characters[0]
+        const args = { db: h.db, chara, chatID: -1, runVar: true }
+        expect(tryRenderRapidCbs('{{addvar::gold::2}}{{getvar::list}}', {
+            ...args, budget: { alloc: 1 },
+        })).toBe('ERROR: Allocation limit reached')
+        expect(chat.scriptstate.$gold).toBe('5')
+        const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        try {
+            const code = '{{addvar::gold::2}}{{element::[1]::0}}'
+            expect(tryRenderRapidCbs(code, args)).toBeNull()
+            expect(chat.scriptstate.$gold).toBe('5')
+            expect(parse(code, { runVar: true })).toBe('1')
+            expect(chat.scriptstate.$gold).toBe('7')
+        } finally {
+            log.mockRestore()
+            await syncRapidCbsState(false)
+        }
+    })
+
+    test('backs off after repeated engine errors and resumes after 30 seconds', async () => {
+        await syncRapidCbsState(false)
+        await useNext()
+        const args = { db: h.db, chara: h.db.characters[0], chatID: -1 }
+        const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        try {
+            for (let i = 0; i < 3; i++) {
+                expect(tryRenderRapidCbs('{{char}}', args)).toBe('Alice')
+                expect(tryRenderRapidCbs('{{element::[1]::0}}', args)).toBeNull()
+            }
+            expect(tryRenderRapidCbs('{{char}}', args)).toBeNull()
+            expect(risuChatParser('{{char}}', { chara: args.chara })).toBe('Alice')
+            vi.setSystemTime(NOW + 30_001)
+            expect(tryRenderRapidCbs('{{char}}', args)).toBe('Alice')
+        } finally {
+            log.mockRestore()
+            vi.setSystemTime(NOW)
+            await syncRapidCbsState(false)
+        }
+    })
+
+    test('respects pins, chat switches, role/visualization and volatile context', async () => {
+        const { parse, chat } = await useNext()
+        const tpl = '{{char}}/{{getvar::gold}}/{{getglobalvar::toggle_x}}'
+        const pinId = pin.pinGenerationTarget({ chaId: 'char-a', chatId: 'chat-a' },
+            { charIndex: 0, chatIndex: 0 }, { toggle_x: 'A' })
+        try {
+            expect(parse(tpl)).toBe('Alice/5/A')
+            expect(parse(tpl, { chara: h.db.characters[1] })).toBe('Bella/99/null')
+        } finally { pin.releaseGenerationPin(pinId) }
+        expect(parse(tpl)).toBe('Alice/5/null')
+        expect(parse('{{char}}:{{user}}', { consistantChar: true })).toBe('botname:username')
+        expect(parse('{{char}}:{{user}}')).toBe('Alice:Bob')
+        expect(parse('{{role}}', { role: 'user' })).toBe('user')
+        expect(parse('{{role}}', { role: 'char' })).toBe('char')
+        expect(parse('{{comment::hi}}')).not.toBe(parse('{{comment::hi}}', { visualize: true }))
+        chat.message = Array.from({ length: 1000 }, () => ({ data: '::{{addvar::gold::1}}', role: 'char' }))
+        const before = rapidCbsStats()!
+        expect(parse('{{arraylength::{{history::role}}}}', { runVar: true })).toBe('1000')
+        chat.message.pop()
+        expect(parse('{{arraylength::{{history::raw}}}}')).toBe('999')
+        expect(rapidCbsStats()!.historyLengths).toBe(before.historyLengths + 2)
+        expect(rapidCbsStats()!.wasmCalls).toBe(before.wasmCalls)
+        expect(chat.scriptstate.$gold).toBe('5')
     })
 })

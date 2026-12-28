@@ -23,6 +23,7 @@ import { reopeningAfterSync, trackHomeArrival } from '../sync/editorEntry'
 import { isScreenResting, pendingScreenSwitch, SCREEN_REST_EVENT } from "../sync/screenRest.svelte";
 import { canDecodeRisuSaveOffline, decodeRisuSave, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type toSaveType } from "./risuSave";
 import { isHydrating, saveChatToServer, chatToStub, stubToPlaceholder, hydrationJustApplied, classifyChat, convertStubsToPlaceholders } from "./chatStorage";
+import { ChatEditConflictError } from "./chatDeltaSync";
 import { registerMemoryTrimHook } from "../memoryTrim";
 import { ConflictError, type PersistWarning } from "./nodeStorage";
 import { supportsPatchSync } from "../platform";
@@ -438,6 +439,7 @@ interface SaveLoopRun {
     // unsaved edits downloadable first. Cancel keeps the tab open with saving
     // paused.
     handoffDialogOpen: boolean
+    chatEditConflict: boolean
     lastHandoffClosedAt: number
     // "Rest this screen" (sync/screenRest): another screen on this server is
     // in use. This one saves nothing and never reloads, asks or takes the
@@ -542,6 +544,7 @@ function createSaveLoopRun(): SaveLoopRun {
         knownChatIdsByCharacter,
         channel: undefined,
         handoffDialogOpen: false,
+        chatEditConflict: false,
         lastHandoffClosedAt: 0,
         screenResting,
         lastLockReturnCheck: 0,
@@ -1237,7 +1240,7 @@ async function resolveSessionHandoff(run: SaveLoopRun, kind: 'tab' | 'return', r
             if (await claimAndReload(run)) return
         }
         while (true) {
-            const choice = await alertConfirmMulti(language.sessionUnsavedTitle, [
+            const choice = await alertConfirmMulti(run.chatEditConflict ? language.chatEditConflictTitle : language.sessionUnsavedTitle, [
                 language.sessionUnsavedDownload,
                 { label: language.sessionUnsavedReload, variant: 'destructive' },
             ], language.sessionUnsavedDetail)
@@ -1250,7 +1253,7 @@ async function resolveSessionHandoff(run: SaveLoopRun, kind: 'tab' | 'return', r
                 continue
             }
             if (choice === 1) {
-                if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
+                if (run.chatEditConflict || reason === 'ACCOUNT_IMPORT_ACTIVE') {
                     location.reload()
                     return
                 }
@@ -1790,6 +1793,7 @@ async function persistTrackedChanges(run: SaveLoopRun,
         try {
             await saveChatToServer(chaId, chatIndex, chatId, chat)
         } catch (e) {
+            if (e instanceof ChatEditConflictError) throw e
             console.error(`[Save] Failed to save chat ${chaId}/${chatId}:`, e)
             failedChats.push({ chaId, chatId, message: errorMessage(e) })
         }
@@ -2228,6 +2232,17 @@ async function triggerSave(run: SaveLoopRun, options?: {
         } catch (error) {
             recordSample('error')
             requeueTrackedChanges(run, toSave)
+            if (error instanceof ChatEditConflictError) {
+                // Neither retrying this baseline nor writing the whole DB can
+                // resolve an overlapping chat edit. Keep the tracker intact
+                // for export, and reload only after an explicit user choice.
+                run.gotChannel = true
+                run.chatEditConflict = true
+                run.editSeq = Math.max(run.editSeq, run.savedEditSeq + 1)
+                run.savetrys = run.consecutiveRetries = run.saveRetryAt = 0
+                void resolveSessionHandoff(run, 'tab')
+                return
+            }
             if (error instanceof SaveRejectedError) {
                 // Deterministic rejection: the generic backoff below would
                 // only repeat the download/replay cycle (up to 30 full

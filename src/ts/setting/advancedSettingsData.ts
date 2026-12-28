@@ -1,7 +1,7 @@
 import { standaloneWeb } from '../web/standalone'
 import type { SettingItem } from './types';
 import { loadPlugins } from '../plugins/plugins.svelte';
-import { syncRapidCbsState } from '../parser/rapidCbs';
+import { rapidCbsMode, selectRapidCbs } from '../parser/rapidCbs';
 
 // Advanced settings, split into four tabs (AdvancedSettings.svelte). Items
 // that belong to another page moved there with their ids unchanged:
@@ -166,11 +166,15 @@ export const advancedDevToolItems: SettingItem[] = [
 /** Developer & experimental tab — Experimental section (flask-marked items; most show only with "show experimental") */
 export const advancedExperimentalItems: SettingItem[] = [
     {
-        id: 'adv.useRapidCbs', type: 'check', labelKey: 'useRapidCbs', bindKey: 'useRapidCbs',
+        id: 'adv.useRapidCbs', type: 'select', labelKey: 'useRapidCbs',
         helpKey: 'useRapidCbs', showExperimental: true, classes: 'mt-4',
-        onChange: (val) => {
-            void syncRapidCbsState(!!val);
-        }
+        getValue: rapidCbsMode,
+        setValue: (db, val) => { void selectRapidCbs(db, val) },
+        options: { selectOptions: [
+            { value: 'js', labelKey: 'rapidCbsBuiltin' },
+            { value: 'rapid', label: 'RapidCBS' },
+            { value: 'rapid2', labelKey: 'rapidCbsExperimental' },
+        ] },
     },
     { id: 'adv.claudeBatch', type: 'check', labelKey: 'claudeBatching', bindKey: 'claudeBatching', helpKey: 'claudeBatching', showExperimental: true, classes: 'mt-4' },
     {

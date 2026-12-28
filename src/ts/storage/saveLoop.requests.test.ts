@@ -23,7 +23,7 @@ const h = vi.hoisted(() => {
     ;(globalThis as any).__PATCH_SYNC__ = true
     // Auxiliary startup requests must never leave the isolated test.
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
-    return { uuid: 0, alerts: [] as any[] }
+    return { uuid: 0, alerts: [] as any[], dialogs: [] as string[] }
 })
 
 vi.mock('uuid', () => {
@@ -35,7 +35,7 @@ vi.mock('../alert', () => {
     return {
         alertError: rec('alertError'), alertNormal: rec('alertNormal'), alertNormalWait: async () => {},
         alertWait: rec('alertWait'), alertClear: () => {}, alertConfirm: async () => false,
-        alertConfirmMulti: async () => -1, alertMd: rec('alertMd'), alertSelect: async () => '',
+        alertConfirmMulti: async (title: string) => { h.dialogs.push(title); return -1 }, alertMd: rec('alertMd'), alertSelect: async () => '',
         alertTOS: async () => true, alertInput: async () => '', waitAlert: async () => {},
         notifySuccess: rec('notifySuccess'), notifyError: rec('notifyError'), notifyInfo: rec('notifyInfo'),
         notifyWarning: rec('notifyWarning'), doingAlert: () => false,
@@ -77,7 +77,7 @@ const server = {
     inFlight: 0,
     lastActivity: 0,
     patchReplies: [] as ((body: any) => { status: number, body: any })[],
-    chatReplies: [] as { status: number, body?: any }[],
+    chatReplies: [] as { status: number, body?: any, headers?: Record<string, string> }[],
 }
 
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex').slice(0, 16)
@@ -164,7 +164,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
             entry.body = { sha: sha(raw), id: chat?.id, name: chat?.name, messages: (chat?.message ?? []).map((m: any) => `${m.role}:${m.data}`) }
             const reply = server.chatReplies.shift() ?? { status: 200, body: { success: true } }
             entry.reply = reply.status
-            return json(reply.status, reply.body ?? {})
+            return json(reply.status, reply.body ?? {}, reply.headers)
         }
         if (url.pathname === '/api/session/lock-status') {
             entry.reply = 200
@@ -319,6 +319,44 @@ describe('save loop requests', () => {
         expect(await globalApi.flushSavesFull()).toBe(true)
         await waitQuiet()
         await expect(takeLog()).toMatchFileSnapshot(`${SNAP}09-flush-full.json`)
+        expect(loopError).toBeNull()
+    })
+
+    test('a sparse body edit and a rename in one cycle update both the body and the stub', async () => {
+        const chat = DBState.db.characters[0].chats[0]
+        const ack = { status: 200, headers: { 'x-chat-edit-v1': '1'.repeat(64) } }
+        server.chatReplies.push(ack)
+        chat.message = Array.from({ length: 100 }, (_, i) => msg('user', 'row ' + i, 'id-' + i)) as any
+        globalApi.trackChatForSave('char-a', 'chat-a1')
+        expect(await globalApi.flushSaves()).toBe(true)
+        await waitQuiet(300)
+        takeLog()
+        server.chatReplies.push(ack)
+        chat.message[5].data = 'body edit'
+        chat.name = 'New room name'
+        chat.modules = ['mod-a']
+        globalApi.trackChatForSave('char-a', 'chat-a1')
+        expect(await globalApi.flushSaves()).toBe(true)
+        await waitQuiet(300)
+        expect(server.log[0]).toMatchObject({ method: 'PATCH', path: '/api/chat-content/char-a/0', body: { messages: ['user:body edit'] } })
+        expect(server.log[1]).toMatchObject({ method: 'POST', path: '/api/patch' })
+        expect(JSON.stringify(server.log[1].body)).toContain('New room name')
+        expect(JSON.stringify(server.log[1].body)).toContain('mod-a')
+        takeLog()
+    })
+
+    test('a sparse save conflict pauses writes and offers recovery with unsaved edits intact', async () => {
+        server.chatReplies.push({ status: 409, body: { code: 'CHAT_DELTA_BASE_MISMATCH' } })
+        DBState.db.characters[0].chats[0].message[6].data = 'keep this local edit'
+        globalApi.trackChatForSave('char-a', 'chat-a1')
+        expect(await globalApi.flushSaves()).toBe(false)
+        await waitQuiet()
+        expect(await globalApi.flushSaves()).toBe(false)
+        expect(globalApi.hasUnsavedChanges()).toBe(true)
+        expect(h.dialogs).toEqual(['chatEditConflictTitle'])
+        expect(server.log).toHaveLength(1)
+        expect(server.log[0]).toMatchObject({ method: 'PATCH', path: '/api/chat-content/char-a/0', reply: 409 })
+        expect(DBState.db.characters[0].chats[0].message[6].data).toBe('keep this local edit')
         expect(loopError).toBeNull()
     })
 })

@@ -42,18 +42,21 @@ function getDefaultVarMap(raw?: string): Map<string, string> | null {
 }
 
 /** getChatVar for a given chat instead of the open one. */
-export function getChatVarOf(chat:Chat, key:string, defaultVariables?:string): string {
+export function getChatVarOf(chat: Pick<Chat, 'scriptstate'>, key:string, defaultVariables?:string): string {
     // Rendering a greeting or a message may evaluate this inside $derived.
     // Create the dictionary only on an actual variable write.
     const state = chat.scriptstate?.['$' + key]
     if(state === undefined || state === null){
-        const charMap = getDefaultVarMap(defaultVariables)
-        if (charMap?.has(key)) return charMap.get(key)!
-        const tplMap = getDefaultVarMap(DBState.db.templateDefaultVariables)
-        if (tplMap?.has(key)) return tplMap.get(key)!
-        return 'null'
+        return getDefaultChatVar(key, defaultVariables)
     }
     return state.toString()
+}
+
+/** A buffered unset must reveal defaults without changing the live chat. */
+export function getDefaultChatVar(key: string, defaultVariables?: string): string {
+    return getDefaultVarMap(defaultVariables)?.get(key)
+        ?? getDefaultVarMap(DBState.db.templateDefaultVariables)?.get(key)
+        ?? 'null'
 }
 
 export function setChatVar(key:string, value:string): boolean {

@@ -1,16 +1,16 @@
 <script lang="ts">
     import isEqual from "lodash/isEqual"
+    import { performanceFeatures } from '../../ts/performanceOptions'
     import { DBState } from 'src/ts/stores.svelte'
     import { sleep } from "src/ts/util"
     import { alertError } from "../../ts/alert"
-    import { tick } from 'svelte'
-    import { addMetadataToElement, getDistance, ParseMarkdown, postTranslationParse, resolveInlayPlaceholders, trimMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
+    import { onDestroy, tick } from 'svelte'
+    import { addMetadataToElement, inlineImageAssets, ParseMarkdown, postTranslationParse, releaseMarkdownDraft, resolveInlayPlaceholders, trimMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
     import { getLLMCache, translateHTML } from "../../ts/translator/translator"
-    import { getModuleAssets, getModules } from "src/ts/process/modules";
+    import { getModules } from "src/ts/process/modules";
     import { withShownScope } from "src/ts/process/generationPin";
     import { getShownCharacter } from "src/ts/storage/database.svelte";
     import { getFileSrc, resolvePrioritizedAssetManifestNames } from "src/ts/globalApi.svelte";
-    import { get } from "svelte/store";
 
     interface Props {
         character?: simpleCharacterArgument|string|null
@@ -25,6 +25,7 @@
         renderRevision?: number
         bodyRoot?: HTMLElement|null
         isStreaming?: boolean
+        generationId?: string
         modelShortName: string
         renderRawStreaming?: boolean
         rawStreamingText?: string
@@ -42,13 +43,18 @@
         renderRevision = 0,
         bodyRoot,
         isStreaming = false,
+        generationId,
         modelShortName = '',
         renderRawStreaming = false,
         rawStreamingText = '',
     }: Props =  $props()
 
-    // svelte-ignore non_reactive_update
     let lastParsed = ''
+    let lastParsedDraft: object | undefined
+    let displayed = $state.raw<{ md: string, draft?: object } | null>(null)
+    let parseSequence = 0
+    let activeDraft: object | undefined
+    let pendingParse: AbortController | undefined
     let cameFromRawStreaming = $state(false)
     let lastCharArg:string|simpleCharacterArgument = null
     let lastChatId = -10
@@ -154,13 +160,9 @@
             retranslate = false
         }, 10);
 
-        if(hasRenderableResult(transResult)){
-            lastParsed = transResult
-            lastCharArg = request.charArg
-            return transResult
-        }
-
-        return lastParsed === translationLoadingHTML ? fallbackParsed : lastParsed
+        // Only the latest markParsing call can publish a result. A previous
+        // generation's automatic translation may finish during a reroll.
+        return hasRenderableResult(transResult) ? transResult : fallbackParsed
     }
 
     const startTranslationFlight = (request: TranslationRequest, mode: 'notrim') => {
@@ -176,7 +178,7 @@
             if (DBState.db.showTranslationLoading && !request.preserveContent && (!hasExistingDisplay || request.retranslate)) {
                 lastParsed = translationLoadingHTML
             }
-            // Leave the $derived sync section before writing bound state (state_unsafe_mutation)
+            // Finish reading the current request before writing bound state.
             await Promise.resolve()
             translating = true
 
@@ -184,7 +186,7 @@
                 let currentRequest = request
                 while(true){
                     translationActiveRequest = currentRequest
-                    const translatedResult = await translateOnce(currentRequest, mode, fallbackParsed)
+                    const translatedResult = await translateOnce(currentRequest, mode, finalResult)
                     if(hasRenderableResult(translatedResult)){
                         finalResult = translatedResult
                     }
@@ -202,7 +204,7 @@
             finally {
                 // A failed flight must never leave the spinner on screen.
                 if(lastParsed === translationLoadingHTML){
-                    lastParsed = hasRenderableResult(finalResult) ? finalResult : fallbackParsed
+                    lastParsed = fallbackParsed
                 }
                 translating = false
                 translationActiveRequest = null
@@ -235,28 +237,43 @@
     }
 
     let shouldRenderRawStreaming = $derived(renderRawStreaming && !translated && !retranslate)
+    // Chats remounts a row when the room or message changes. A reroll in
+    // that same row gets a new draft even when streaming stays true.
+    const streamDraft = $derived(performanceFeatures.streamDrafts && isStreaming && !shouldRenderRawStreaming ? { generationId } : undefined)
 
-    $effect.pre(() => {
-        if (shouldRenderRawStreaming) {
-            cameFromRawStreaming = true
-            lastParsed = ''
-        }
-    })
+    function stopParsing() {
+        parseSequence++
+        pendingParse?.abort()
+        pendingParse = undefined
+        if (activeDraft) releaseMarkdownDraft(activeDraft)
+        activeDraft = undefined
+    }
+    onDestroy(stopParsing)
 
-    const markParsing = async (data: string, charArg: string | simpleCharacterArgument, chatID: number, requestedRevision: number, tries?:number) => {
+    const markParsing = async (data: string, charArg: string | simpleCharacterArgument, chatID: number, requestedRevision: number, tries = 0, sequence = ++parseSequence) => {
         // track 'translated', 'retranslate', and 'isStreaming' state
         translated;
         retranslate;
         const streamingNow = isStreaming;
+        // This signal is for speculative worker work only. Display scripts
+        // and translations keep their normal lifetime and ordering.
+        pendingParse?.abort()
+        pendingParse = undefined
+        let draft: object | undefined = streamDraft
+        const finishedStream = lastWasStreaming && !streamingNow
+        const finalDraft = activeDraft && activeDraft !== draft
+            ? releaseMarkdownDraft(activeDraft, finishedStream)
+            : undefined
+        activeDraft = draft
+        lastWasStreaming = streamingNow
         const preservePendingContent = lastRenderedRevision !== null && requestedRevision !== lastRenderedRevision
         let lastParsedQueue = ''
         let mode = 'notrim' as const
         try {
-            if((!isSameCharArg(lastCharArg, charArg)) || (chatID !== lastChatId) || (lastWasStreaming && !streamingNow)){
+            if((!isSameCharArg(lastCharArg, charArg)) || (chatID !== lastChatId) || finishedStream){
                 lastParsedQueue = ''
                 lastCharArg = charArg
                 lastChatId = chatID
-                lastWasStreaming = streamingNow
                 let translateText = false
                 try {
                     // The Auto Translation checkbox is hidden while Translator Language is
@@ -276,18 +293,21 @@
                         }
                     }
 
+                    if (sequence !== parseSequence) return lastParsed
                     const lastTranslated = translated
 
                     // Only schedule state update when translation mode actually flips;
                     // avoids a per-message timer on every chat open when unchanged.
                     if (lastTranslated !== translateText) {
                         setTimeout(() => {
-                            translated = translateText
+                            if (streamingNow === isStreaming) translated = translateText
                         }, 10)
                         lastParsedQueue = lastParsed
+                        draft = lastParsedDraft
                         return lastParsed;
                     }
                 } catch (error) {
+                    if (sequence !== parseSequence) return lastParsed
                     console.error(error)
                 }
             }
@@ -316,12 +336,14 @@
                 return transResult
             }
             else{
-                const marked = await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition())
+                const controller = pendingParse = new AbortController()
+                const marked = await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition(), draft ?? finalDraft, controller.signal)
                 lastParsedQueue = marked
-                lastCharArg = charArg
+                if (sequence === parseSequence) lastCharArg = charArg
                 return marked
             }   
         } catch (error) {
+            if (sequence !== parseSequence) return lastParsed
             //retry
             if(tries > 2){
                 const err = error as Error
@@ -333,22 +355,26 @@
                 lastParsedQueue = hasRenderableResult(data) ? data : lastParsed
                 return lastParsedQueue
             }
-            const retryResult = await markParsing(data, charArg, chatID, requestedRevision, (tries ?? 0) + 1)
+            const retryResult = await markParsing(data, charArg, chatID, requestedRevision, tries + 1, sequence)
             if(hasRenderableResult(retryResult)){
                 lastParsedQueue = retryResult
             }
             return retryResult
         }
         finally{
-            //since trimMarkdown is fast, we don't need to cache it
-            if(hasRenderableResult(lastParsedQueue) && lastParsedQueue !== translationLoadingHTML){
-                lastParsed = lastParsedQueue
+            // Only the current parse can supply the next pending placeholder.
+            if (sequence === parseSequence) {
+                pendingParse = undefined
+                if(hasRenderableResult(lastParsedQueue) && lastParsedQueue !== translationLoadingHTML){
+                    lastParsed = lastParsedQueue
+                    lastParsedDraft = draft
+                }
+                lastRenderedRevision = requestedRevision
             }
-            lastRenderedRevision = requestedRevision
         }
     }
 
-    const checkImg = async () => {
+    const checkImg = async (isCurrent: () => boolean) => {
         if(!DBState.db.newImageHandlingBeta || !bodyRoot){
             return
         }
@@ -359,17 +385,11 @@
             // No character on screen (deselected, removed): nothing to resolve.
             if (!currentCharacter) return
             const styl = currentCharacter.prebuiltAssetStyle
-            const assets = withShownScope(() => getModuleAssets()).concat(currentCharacter.additionalAssets ?? [])
-            const moduleManifests = withShownScope(() => getModules())
+            const modules = withShownScope(() => getModules())
+            const assets = inlineImageAssets(currentCharacter, modules)
+            const moduleManifests = modules
                 .map((module) => module?.assetManifest)
                 .filter((manifest) => !!manifest)
-            const normalizedAssets = assets.map((asset) => {
-                return {
-                    name: asset[0].toLocaleLowerCase(),
-                    path: asset[1]
-                }
-            })
-            const exactAssets = new Map(normalizedAssets.map((asset) => [asset.name, asset.path]))
             const requestedNames = [...imgs]
                 .map((img) => img.getAttribute('src')?.toLocaleLowerCase() || '')
                 .filter((name) => name.length >= 3 && name.length <= 200 && !name.includes(':'))
@@ -384,6 +404,7 @@
                 } catch (error) {
                     console.warn('[Assets] Failed to resolve lazy asset manifests', error)
                 }
+                if (!isCurrent()) return
             }
 
             imgs.forEach(async (img) => {
@@ -397,14 +418,16 @@
                     return
                 }
                 
-                const manifestHit = manifestResolved[name]
+                const manifestHit = Object.hasOwn(manifestResolved, name) ? manifestResolved[name] : undefined
                 // Exact manifest match, then the inline exact list; a fuzzy
                 // manifest match is only a last resort below.
-                const foundAsset = (manifestHit && !manifestHit.fuzzy ? manifestHit.path : undefined) ?? exactAssets.get(name)
+                const foundAsset = (manifestHit && !manifestHit.fuzzy ? manifestHit.path : undefined) ?? assets.exactImage(name)
                 if(foundAsset){
                     img.classList.add('root-loaded-image')
                     img.classList.add('root-loaded-image-' + styl)
-                    img.src = await getFileSrc(foundAsset)
+                    const src = await getFileSrc(foundAsset)
+                    if (!isCurrent() || name !== img.getAttribute('src')?.toLocaleLowerCase()) return
+                    img.src = src
                     return
                 }
 
@@ -412,27 +435,13 @@
                     img.setAttribute('noimage', 'true')
                     return
                 }
-                const prefixLoc = name.lastIndexOf('.')
-                const prefix = prefixLoc > 0 ? name.substring(0, prefixLoc) : ''
-                let currentDistance = 1000
-                let currentFound = ''
-                for(const asset of normalizedAssets){
-                    if(!asset.name.startsWith(prefix)){
-                        continue
-                    }
-                    const distance = getDistance(name, asset.name)
-                    if(distance < currentDistance){
-                        currentDistance = distance
-                        currentFound = asset.path
-                    }
-                }
+                let currentFound = assets.closestImage(name)
                 if(!currentFound && manifestHit?.fuzzy) currentFound = manifestHit.path
                 if(currentFound){
                     const got = await getFileSrc(currentFound)
                     const name2 = img.getAttribute('src')?.toLocaleLowerCase() || ''
-                    if(name === name2){
-                        img.setAttribute('src', got)
-                    }
+                    if (!isCurrent() || name !== name2) return
+                    img.setAttribute('src', got)
 
                     if(img.classList.length === 0){
                         img.classList.add('root-loaded-image')
@@ -447,16 +456,25 @@
         }
     }
 
-    let markParsingResult = $derived.by(() => markParsing(msgDisplay, character, idx, renderRevision))
-
+    // A single row-owned slot keeps identical HTML mounted during a new
+    // parse. Resolved {#await} sources in Svelte 5.56.8 otherwise retain
+    // the old HTML after a row is destroyed on room change.
     $effect(() => {
         if(shouldRenderRawStreaming){
+            stopParsing()
+            lastWasStreaming = true
+            cameFromRawStreaming = true
+            lastParsed = ''
+            lastParsedDraft = undefined
+            displayed = null
             return
         }
         let active = true
-        const current = markParsingResult
+        const current = markParsing(msgDisplay, character, idx, renderRevision)
+        displayed = { md: lastParsed, draft: lastParsedDraft }
         current.then(async (md) => {
             if (!active) return
+            displayed = { md, draft: lastParsedDraft }
             // Only this render may retire the raw stream. An earlier async
             // parse can finish after the next stream has already started.
             if (hasRenderableResult(md) && md !== translationLoadingHTML) cameFromRawStreaming = false
@@ -464,9 +482,9 @@
             const needsImgCheck = hasHtml && !!DBState.db.newImageHandlingBeta && /<img\b/i.test(md)
             const needsInlayResolve = hasHtml && /data-inlay-/i.test(md)
             if (!needsImgCheck && !needsInlayResolve) return
-            await tick() // Wait for Svelte to re-render the {:then} block into DOM
+            await tick() // Wait until the current HTML is in the DOM
             if (!active) return
-            if (needsImgCheck) await checkImg()
+            if (needsImgCheck) await checkImg(() => active)
             if (active && needsInlayResolve && bodyRoot) resolveInlayPlaceholders(bodyRoot)
         })
         return () => {
@@ -477,18 +495,8 @@
 
 {#if shouldRenderRawStreaming}
     <span class="whitespace-pre-wrap">{rawStreamingText}</span>
-{:else}
-    {#await markParsingResult}
-        {#if hasRenderableResult(lastParsed)}
-            {@html addMetadataToElement(trimMarkdown(lastParsed), modelShortName)}
-        {:else if cameFromRawStreaming && hasRenderableResult(rawStreamingText)}
-            <span class="whitespace-pre-wrap">{rawStreamingText}</span>
-        {/if}
-    {:then md}
-        {#if hasRenderableResult(md)}
-            {@html addMetadataToElement(trimMarkdown(md), modelShortName)}
-        {:else if cameFromRawStreaming && hasRenderableResult(rawStreamingText)}
-            <span class="whitespace-pre-wrap">{rawStreamingText}</span>
-        {/if}
-    {/await}
+{:else if displayed && hasRenderableResult(displayed.md)}
+    {@html addMetadataToElement(trimMarkdown(displayed.md, displayed.draft), modelShortName)}
+{:else if cameFromRawStreaming && hasRenderableResult(rawStreamingText)}
+    <span class="whitespace-pre-wrap">{rawStreamingText}</span>
 {/if}

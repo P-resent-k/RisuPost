@@ -42,7 +42,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/api/db/storage-format/setting", post(db::storage_format_setting))
         .route("/api/db/storage-format/drop-legacy-copy", post(db::storage_format_drop_legacy_copy))
         .route("/api/patch", post(db::patch))
-        .route("/api/chat-content/{cha}/{idx}", get(db::chat_content_get).post(db::chat_content_post))
+        .route("/api/chat-content/{cha}/{idx}", get(db::chat_content_get).post(db::chat_content_post).patch(db::chat_content_post))
         .route("/api/plugin-storage/index", get(db::plugin_storage_index))
         .route("/api/plugin-storage/all", get(db::plugin_storage_all))
         .route("/api/asset-manifests/stats", get(db::manifests_stats))

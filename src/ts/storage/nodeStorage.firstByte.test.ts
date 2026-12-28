@@ -104,6 +104,20 @@ describe('NodeStorage first-byte timeout on chat-entry GETs', () => {
         expect((fetchMock.mock.calls[0][1] as RequestInit).signal?.aborted).toBe(false)
     })
 
+    test('full headers release the local checker before downloading the body, valid partial headers keep it alive', async () => {
+        const response = octetResponse()
+        const discard = vi.fn()
+        const bytes = vi.spyOn(response, 'arrayBuffer')
+        const fetchMock = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(deltaResponse('60'))
+        const storage = setUpStorage(fetchMock)
+        const open = () => storage.fetchChatContentDelta('char-1', 0, 'chat-1', { count: 60, fp: 'base' }, discard)
+        await open()
+        expect(discard).toHaveBeenCalledBefore(bytes)
+        expect(new Headers(fetchMock.mock.calls[0][1].headers).get('x-chat-base-exact')).toBe('1')
+        await open()
+        expect(discard).toHaveBeenCalledTimes(1)
+    })
+
     test.each(['59', '060', '6e1', 'bad'])('an inconsistent delta header %s triggers one full retry', async header => {
         const fetchMock = vi.fn().mockResolvedValueOnce(deltaResponse(header)).mockResolvedValueOnce(octetResponse())
         const storage = setUpStorage(fetchMock)
@@ -114,6 +128,7 @@ describe('NodeStorage first-byte timeout on chat-entry GETs', () => {
         expect(retry.get('x-chat-id')).toBe('chat-1')
         expect(retry.has('x-chat-base-count')).toBe(false)
         expect(retry.has('x-chat-base-fp')).toBe(false)
+        expect(retry.has('x-chat-base-exact')).toBe(false)
     })
 
     test('a partial response to a full request is rejected, including exports and after one retry', async () => {

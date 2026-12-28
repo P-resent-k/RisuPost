@@ -66,6 +66,7 @@ vi.stubGlobal("fetch", async (url: string) => {
 });
 
 import { ChatTokenizer, encode, encodeWithTokenizer, strongBan, tokenize } from "./tokenizer";
+import { runMemoryTrim } from "./memoryTrim";
 
 const sample = "안녕하세요, 오늘은 날씨가 정말 좋네요. 你好，世界。こんにちは。Hello, world!";
 const ids = async (tokens: Promise<ArrayLike<number>>) => Array.from(await tokens);
@@ -216,5 +217,119 @@ it('scales both image dimensions for vision presets', () => {
     const tokenizer = new ChatTokenizer(0, 'noName', undefined, undefined, true)
     for (const [width, height] of [[2048, 1024], [1024, 2048]]) {
         expect(tokenizer.tokenizeMultiModal({ width, height } as any)).toBe(85 + 2 * 3 * 2)
+    }
+    for (const width of [undefined, -52_000, Number.NaN, Infinity]) {
+        expect(tokenizer.tokenizeMultiModal({ type: 'image', base64: '', width, height: 512 })).toBe(85)
+    }
+})
+
+it('reuses the exact bodies of a cloned long history past the LRU limit, including the final recheck', async () => {
+    const { Tokenizer } = await import('@mlc-ai/web-tokenizers')
+    // Use a cheap counter so the test measures cache misses rather than WASM speed.
+    const encoder = vi.spyOn(Tokenizer.prototype, 'encode').mockImplementation(s => new Int32Array(s.startsWith('!') ? 8 : 5))
+    const owner = {}
+    database.useTokenizerCaching = true
+    const messages = Array.from({ length: 5000 }, (_, i) => ({
+        role: 'user' as const, memo: 'm' + i, content: String(i).padStart(1024, 'x'),
+    }))
+    const collect = async (room = 'chat') => {
+        const tokenizer = new ChatTokenizer(3, 'noName', 'model', 'llama')
+        tokenizer.beginHistory(owner, room, messages.length)
+        let total = 0
+        for (const m of messages) total += await tokenizer.tokenizeChat({ ...m }, { historySource: m.content })
+        tokenizer.endHistory(owner)
+        return { total, tokenizer }
+    }
+    try {
+        expect((await collect()).total).toBe(40_000)
+        expect(encoder).toHaveBeenCalledTimes(5000)
+        encoder.mockClear()
+        const { tokenizer } = await collect()
+        expect(await tokenizer.tokenizeChats(messages)).toBe(40_000)
+        expect(encoder).not.toHaveBeenCalled()
+        const stopped = new ChatTokenizer(3, 'noName', 'model', 'llama')
+        stopped.beginHistory(owner, 'chat', messages.length)
+        await stopped.tokenizeChat(messages[0], { historySource: messages[0].content })
+        // An interrupted pass never reaches endHistory.
+        messages[0].content = '!' + messages[0].content.slice(1)
+        messages.push({ ...messages[0], content: 'new' }) // repeated id, different text
+        expect((await collect()).total).toBe(40_011)
+        expect(encoder).toHaveBeenCalledTimes(2)
+        encoder.mockClear()
+        await collect('branch')
+        expect(encoder.mock.calls.length).toBeGreaterThan(4000)
+        runMemoryTrim()
+        encoder.mockClear()
+        await collect('branch')
+        expect(encoder).toHaveBeenCalledTimes(5001)
+        database.useTokenizerCaching = false
+        encoder.mockClear()
+        await collect('branch')
+        expect(encoder).toHaveBeenCalledTimes(5001)
+    } finally {
+        runMemoryTrim()
+        encoder.mockRestore()
+    }
+}, 20_000)
+
+it('checks the live tokenizer scope and recomputes all non-body costs on a history hit', async () => {
+    database.aiModel = 'openrouter'
+    database.useTokenizerCaching = true
+    database.customTokenizer = 'llama'
+    const owner = {}
+    const llama = (await encodeWithTokenizer(sample, 'llama')).length
+    const llama3 = (await encodeWithTokenizer(sample, 'llama3')).length
+    const first = new ChatTokenizer(3, 'noName')
+    first.beginHistory(owner, 'room', 5000)
+    const msg = { role: 'user' as const, content: sample }
+    expect(await first.tokenizeChat(msg, { historySource: sample })).toBe(llama + 3)
+    first.endHistory(owner)
+    const next = new ChatTokenizer(1, 'name', undefined, undefined, true)
+    next.beginHistory(owner, 'room', 5001)
+    const image = { type: 'image' as const, base64: '', width: 500, height: 500 }
+    const extra = (await encodeWithTokenizer('author', 'llama')).length + 1
+    const thought = (await encodeWithTokenizer('thought', 'llama')).length + 1
+    const changed = { ...msg, name: 'author', multimodals: [image], thoughts: ['thought'] }
+    expect(await next.tokenizeChat(changed, { historySource: sample, countThoughts: true }))
+        .toBe(llama + 1 + extra + thought + next.tokenizeMultiModal(image))
+    database.customTokenizer = 'llama3'
+    expect(await next.tokenizeChat(msg, { historySource: sample })).toBe(llama3 + 1)
+    next.endHistory(owner)
+    expect(await next.tokenizeChat({ ...msg, content: 'changed' })).toBe((await encodeWithTokenizer('changed', 'llama3')).length + 1)
+})
+
+it('does not let history turn a remote fallback or plugin result into a permanent local count', async () => {
+    database.useTokenizerCaching = true
+    database.googleClaudeTokenizing = true
+    modelTokenizers.set('cloud', LLMTokenizer.GoogleCloud)
+    const owner = {}
+    const message = { role: 'user' as const, content: 'provider test' }
+    const read = async (model: string) => {
+        const active = new ChatTokenizer(3, 'noName', model)
+        active.beginHistory(owner, 'room', 5000)
+        const tokens = await active.tokenizeChat(message, { historySource: message.content })
+        active.endHistory(owner)
+        return tokens
+    }
+    const fallback = (await encodeWithTokenizer(message.content, 'gemma')).length
+    const remote = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(Response.json({ totalTokens: 97 }))
+    try {
+        expect(await read('cloud')).toBe(fallback + 3)
+        expect(await read('cloud')).toBe(100)
+        expect(remote).toHaveBeenCalledTimes(2)
+    } finally {
+        remote.mockRestore()
+    }
+    database.currentPluginProvider = 'changing'
+    const tokenizerFunc = vi.fn().mockResolvedValueOnce([1]).mockResolvedValueOnce([1, 2])
+    providerOptions.set('changing', { tokenizer: 'custom', tokenizerFunc } as any)
+    expect(await read('custom')).toBe(4)
+    expect(await read('custom')).toBe(5)
+    modelTokenizers.set('a', LLMTokenizer.Llama)
+    modelTokenizers.set('b', LLMTokenizer.Llama3)
+    for (const [model, vocab] of [['a', 'llama'], ['b', 'llama3'], ['a', 'llama']]) {
+        expect(await read(model)).toBe((await encodeWithTokenizer(message.content, vocab)).length + 3)
     }
 })

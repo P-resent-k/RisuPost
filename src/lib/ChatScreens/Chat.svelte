@@ -1165,6 +1165,7 @@
                     {bodyRoot}
                     renderRevision={chatBodyRevision}
                     {isStreaming}
+                    generationId={isStreaming ? messageGenerationInfo?.generationId : undefined}
                     modelShortName={
                         messageGenerationInfo ? getModelInfo(messageGenerationInfo?.model).shortName : ''
                     }

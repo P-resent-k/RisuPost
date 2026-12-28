@@ -5,9 +5,7 @@
     import { language } from "src/lang";
     import { onMount } from "svelte";
 
-    onMount(() => {
-        langState.changed = false;
-    });
+    onMount(() => { langState.changed = false; });
 </script>
 
 <SettingPage title={language.language}>

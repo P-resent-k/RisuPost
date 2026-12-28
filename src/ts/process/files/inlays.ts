@@ -512,7 +512,7 @@ export async function saveInlayedSignature(sigid: string, signature: InlaySignat
 }
 
 // Returns with base64 data URI
-export async function getInlayAsset(id: string) {
+export async function getInlayAsset(id: string, options?: { knownInfo?: boolean }) {
     const img = await getInlayStorage().getItem<InlayAsset | null>(id)
     if (img === null) return null
     let data: string
@@ -521,8 +521,9 @@ export async function getInlayAsset(id: string) {
     } else {
         data = img.data as string
     }
-    const existingInfo = await getInlayInfoStorage().getItem<InlayExplorerInfo>(id)
-    if (!existingInfo) {
+    // A send that just read this sidecar in a batch only needs the body.
+    // Keep that read free of writes even if the attachment is removed mid-send.
+    if (!options?.knownInfo && !await getInlayInfoStorage().getItem<InlayExplorerInfo>(id)) {
         await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
     }
     return { ...toCoreInlayAsset(img), data }
@@ -778,10 +779,10 @@ export function scanLocalInlayReferences(): InlayScanResult {
     return { scannedAt: Date.now(), totalMessages, refCounts }
 }
 
-export function supportsInlayImage() {
-    const db = getDatabase()
-    // A running send's rotated main model (0.9.4), else the global one.
-    return getModelInfo(pinnedMainModel() ?? db.aiModel).flags.includes(LLMFlags.hasImageInput)
+export function supportsInlayImage(modelId?: string) {
+    // A slot can pin a classic model without changing the global selection
+    // or the rotation pin. An explicit send target takes precedence.
+    return getModelInfo(modelId || pinnedMainModel() || getDatabase().aiModel).flags.includes(LLMFlags.hasImageInput)
 }
 
 export async function reencodeImage(img: Uint8Array) {

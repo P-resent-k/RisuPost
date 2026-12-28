@@ -100,7 +100,7 @@ export async function fetchChatFromServer(chaId: string, chatIndex: number, chat
 // changed crosses the wire for long chats. Exports and backups keep using
 // fetchChatFromServer above, which always transfers the whole chat.
 const chatDeltaSync = createChatDeltaSync({
-    fetchChatContentDelta: (chaId, chatIndex, chatId, base) => forageStorage.realStorage.fetchChatContentDelta(chaId, chatIndex, chatId, base),
+    fetchChatContentDelta: (chaId, chatIndex, chatId, base, discardPrefix) => forageStorage.realStorage.fetchChatContentDelta(chaId, chatIndex, chatId, base, discardPrefix),
     saveChatContentDelta: (chaId, chatIndex, chatId, chat, base) => forageStorage.realStorage.saveChatContentDelta(chaId, chatIndex, chatId, chat, base),
 }, indexedDbChatCopies)
 

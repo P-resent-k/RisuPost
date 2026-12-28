@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { readdir, readFile, writeFile, unlink, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { collectBundleChunkSets, isCoreOfflineAsset } from './bundle-policy.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 process.chdir(root)
@@ -18,15 +19,7 @@ process.env.RISUPOST_BUNDLE_YUMI = '0'
 process.env.TAURI_ENV_DEBUG = 'false'
 const result = await build({ base, envDir: false, build: { outDir: out, emptyOutDir: true, sourcemap: false } })
 const output = (Array.isArray(result) ? result : [result]).flatMap(r => r.output)
-const mandatory = new Set()
-function follow(chunk) {
-    if (!chunk || chunk.type !== 'chunk' || mandatory.has(chunk.fileName)) return
-    mandatory.add(chunk.fileName)
-    for (const name of chunk.imports) follow(output.find(c => c.fileName === name))
-}
-for (const chunk of output) {
-    if (chunk.type === 'chunk' && (chunk.isEntry || /\/(?:main|ts\/web\/(?:storage|library))\.ts$/.test(chunk.facadeModuleId ?? ''))) follow(chunk)
-}
+const { mandatory, lazyLangFiles } = collectBundleChunkSets(output)
 const manifest = JSON.parse(await readFile(path.join(out, 'manifest.json'), 'utf8'))
 delete manifest.file_handlers
 Object.assign(manifest, { scope: './', id: './', start_url: './', name: 'RisuPost', display: 'standalone' })
@@ -37,7 +30,7 @@ const assets = {}
 const core = []
 const fragments = []
 const lengths = {}
-let total = 0, offline = 0
+let total = 0, offline = 0, mandatoryJs = 0, mandatoryJsGzip = 0, lazyLangBytes = 0, lazyLangGzip = 0
 for (const rel of (await readdir(out, { recursive: true })).sort()) {
     const file = path.join(out, rel)
     const name = rel.replaceAll('\\','/')
@@ -50,11 +43,18 @@ for (const rel of (await readdir(out, { recursive: true })).sort()) {
     if (!test && name.endsWith('.js') && bytes.includes('__risupostTest')) throw Error('Test hook in ' + name)
     assets[name] = digest(bytes)
     total += bytes.length
+    if (mandatory.has(name)) {
+        mandatoryJs += bytes.length
+        mandatoryJsGzip += gzipSync(bytes).length
+    } else if (lazyLangFiles.has(name)) {
+        lazyLangBytes += bytes.length
+        lazyLangGzip += gzipSync(bytes).length
+    }
     // Keep the app and reading UI available on the first offline launch.
     // Tokenizers, ML runtimes and advanced editors are cached on first use.
-    if (mandatory.has(name) || /\.(?:html|css|woff2|svg)$/i.test(name) || /^logo_\d+\.png$/.test(name) ||
-        ['manifest.json','none.webp','bg.webp','logo_typo_small.avif'].includes(name) ||
-        name.endsWith('.js') && !/(?:\.worker-|\.worker\.|\.worker\.js|translator-worker|^assets\/(?:ts\.|editor\.api|worker-|transformers|cl100k|o200k|lib-|protonDrive))/.test(name)) {
+    // On-demand language packs stay out of `mandatory` (deferred at boot)
+    // while remaining in `core` so offline relaunch and language switching work.
+    if (isCoreOfflineAsset(name, mandatory, lazyLangFiles)) {
         core.push(name)
         offline += bytes.length
         // Avoid hundreds of round trips for tiny chunks on mobile. The
@@ -76,4 +76,4 @@ const template = await readFile(new URL('./service-worker.js', import.meta.url),
 const version = digest(template + JSON.stringify(assets) + JSON.stringify(core)).slice(0,20)
 await writeFile(path.join(out, 'app-worker.js'),
     'const version = ' + JSON.stringify(version) + ', files = ' + JSON.stringify(assets) + ', core = ' + JSON.stringify(core) + ';\nconst pack = ' + JSON.stringify(pack) + ';\n' + template)
-console.log('RisuPost web', { path: out, version, test, total, offline, count: Object.keys(assets).length, core: core.length, combined: fragments.length, packed: packed.length })
+console.log('RisuPost web', { path: out, version, test, total, offline, mandatoryCount: mandatory.size, mandatoryJs, mandatoryJsGzip, lazyLangCount: lazyLangFiles.size, lazyLangBytes, lazyLangGzip, count: Object.keys(assets).length, core: core.length, combined: fragments.length, packed: packed.length })

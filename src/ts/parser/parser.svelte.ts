@@ -6,9 +6,12 @@ import { appVer, getCurrentCharacter, getDatabase, type Database, type character
 import { DBState, selIdState } from '../stores.svelte';
 import { aiWatermarkingLawApplies, getFileSrc, prefetchAssetManifests, resolvePrioritizedAssetManifestNames } from '../globalApi.svelte';
 import { hydrateAssetListsForCbs } from './assetListHydration';
+import { InlineAssetIndex, type AssetMatch } from './inlineAssets'
+export { getDistance } from './inlineAssets'
 import { isNodeServer } from "src/ts/platform"
 import { getChatVar, setChatVar, getGlobalChatVar } from './chatVar.svelte';
 import { isRapidCbsEnabled, isRapidCbsReady, tryRenderRapidCbs } from './rapidCbs';
+import { hasPotentialCbs } from './cbsSyntax'
 import { processScriptFull } from '../process/scripts';
 import { get } from 'svelte/store';
 import css, { type CssAtRuleAST } from '@adobe/css-tools'
@@ -17,7 +20,7 @@ import { calcString } from '../process/infunctions';
 import { findCharacterbyId, getPersonaPrompt, getUserIcon, getUserName, pickHashRand, replaceAsync} from '../util';
 
 import { getInlayInfosBatch } from '../process/files/inlays';
-import { getModuleAssets, getModuleLorebooks, getModules } from '../process/modules';
+import { getModuleLorebooks, getModules } from '../process/modules';
 import hljs from 'highlight.js/lib/core'
 import 'highlight.js/styles/atom-one-dark.min.css'
 import { language } from 'src/lang';
@@ -218,10 +221,46 @@ function renderMarkdown(md:markdownit, data:string, inline = false){
 // so a hit is the same string. Bounded by the characters it holds.
 import { isLowSpecDevice } from '../gui/lowSpec.svelte'
 import { registerMemoryTrimHook } from '../memoryTrim'
+import { performanceFeatures } from '../performanceOptions'
 
 const mdRenderCache = new Map<string, string>()
 let mdRenderCacheKey = ''
 let mdRenderCacheChars = 0
+
+// A ChatBody owns one opaque key for the lifetime of a stream. Keep only the
+// latest draft in each stage; partial answers must not evict completed chats.
+type MarkdownDraft = {
+    markdown?: { input: string, settings: string, output: string }
+    html?: { key: string, output: string }
+    final?: boolean
+}
+let markdownDrafts = new WeakMap<object, MarkdownDraft>()
+
+function beginMarkdownDraft(stream: object) {
+    const previous = markdownDrafts.get(stream)
+    if (previous?.final) {
+        markdownDrafts.delete(stream)
+        return previous
+    }
+    // Take a new slot *before* any async display script or highlighter.
+    // When an older parse resumes it can only write to its detached slot.
+    const draft = { ...previous }
+    markdownDrafts.set(stream, draft)
+    return draft
+}
+
+export function releaseMarkdownDraft(stream: object, forFinalRender = false): object | undefined {
+    const draft = markdownDrafts.get(stream)
+    markdownDrafts.delete(stream)
+    if (forFinalRender && (draft?.markdown || draft?.html)) {
+        // A one-use snapshot of completed stages only. Outstanding promises
+        // cannot update it. The final display scripts still run before use.
+        const final = {}
+        markdownDrafts.set(final, { ...draft, final: true })
+        return final
+    }
+}
+
 function mdRenderCacheMaxChars(): number {
     if (isLowSpecDevice()) return 1_500_000
     if (typeof window !== 'undefined' && window.innerWidth <= 900) return 3_000_000
@@ -237,18 +276,25 @@ function mdRenderSettingsKey(){
     ])
 }
 
-async function renderHighlightableMarkdown(data:string) {
+async function renderHighlightableMarkdown(data:string, draft?: MarkdownDraft, completed?: MarkdownDraft, signal?: AbortSignal) {
+    const last = draft?.markdown ?? completed?.markdown
+    if (draft) draft.markdown = undefined
     // Short texts render fast enough; caching them would only churn the map.
     if(data.length < MD_RENDER_CACHE_MIN_INPUT){
         return renderHighlightableMarkdownUncached(data)
     }
     const settingsKey = mdRenderSettingsKey()
-    if(settingsKey !== mdRenderCacheKey){
+    const reusable = last?.input === data && last.settings === settingsKey
+    if(draft && reusable){
+        draft.markdown = last
+        return last.output
+    }
+    if(!draft && settingsKey !== mdRenderCacheKey){
         mdRenderCache.clear()
         mdRenderCacheChars = 0
         mdRenderCacheKey = settingsKey
     }
-    const cached = mdRenderCache.get(data)
+    const cached = settingsKey === mdRenderCacheKey ? mdRenderCache.get(data) : undefined
     if(cached !== undefined){
         // most recently used last
         mdRenderCache.delete(data)
@@ -256,17 +302,22 @@ async function renderHighlightableMarkdown(data:string) {
         return cached
     }
     const status = { failed: false }
-    const rendered = await renderHighlightableMarkdownUncached(data, status)
+    const rendered = reusable ? last.output : await renderHighlightableMarkdownUncached(data, status)
+    if (signal?.aborted) return ''
     // A code block that failed to highlight (e.g. a language module that did
     // not load) is retried next time; settings changed while highlight.js
     // loaded a language: the result is filed only under the settings it was
     // rendered with, and only while those are still the current ones.
-    if(status.failed || mdRenderSettingsKey() !== settingsKey || mdRenderCacheKey !== settingsKey){
+    if(status.failed || mdRenderSettingsKey() !== settingsKey || (!draft && mdRenderCacheKey !== settingsKey)){
         return rendered
     }
     const size = data.length + rendered.length
     const maxChars = mdRenderCacheMaxChars()
     if(size > maxChars / 4){
+        return rendered
+    }
+    if(draft){
+        draft.markdown = { input: data, settings: settingsKey, output: rendered }
         return rendered
     }
     if(!mdRenderCache.has(data)){
@@ -284,6 +335,16 @@ async function renderHighlightableMarkdown(data:string) {
 /** Test helper: entries in the rendered-markdown cache. */
 export function _mdRenderCacheSizeForTest(){
     return mdRenderCache.size
+}
+
+export function _markdownCacheStatsForTest(stream: object){
+    const draft = markdownDrafts.get(stream)
+    return {
+        markdown: mdRenderCache.size,
+        html: trimCache.size,
+        draftMarkdownChars: draft?.markdown?.input.length ?? 0,
+        draftHtmlChars: draft?.html?.output.length ?? 0,
+    }
 }
 
 async function renderHighlightableMarkdownUncached(data:string, status?:{ failed:boolean }) {
@@ -490,33 +551,16 @@ async function renderHighlightableMarkdownUncached(data:string, status?:{ failed
 
 export const assetRegex = /{{(raw|path|img|image|video|audio|bgm|bg|emotion|asset|video-img|source)::(.+?)}}/gms
 
-function getAssetSrc(assetArr: string[][], assetPaths: AssetPaths) {
-    for (const asset of assetArr) {
-        const key = asset[0].toLocaleLowerCase()
-        assetPaths[key] ??= {
-            srcPaths: [],
-            ext: asset[2]
-        }
-        if(assetPaths[key].ext === asset[2]){
-            assetPaths[key].srcPaths.push(asset[1])
-        }
-    }
-}
-
-function getEmoSrc(emoArr: string[][], emoPaths: AssetPaths) {
-    for (const emo of emoArr) {
-        emoPaths[emo[0].toLocaleLowerCase()] = {
-            srcPaths: [emo[1]]
-        }
-    }
-}
-
 const fileSrcCache = new Map<string, string>()
 const FILE_SRC_CACHE_MAX = 500
 
 registerMemoryTrimHook(() => {
     mdRenderCache.clear()
     mdRenderCacheChars = 0
+    markdownDrafts = new WeakMap()
+    assetsCache?.read().index.clearDerived()
+    previewAssets?.dispose?.()
+    previewAssets = undefined
     fileSrcCache.clear()
     trimCache.clear()
     trimCacheChars = 0
@@ -544,56 +588,123 @@ async function getFileSrcCached(path:string){
     return src
 }
 
-type AssetPaths = {[key:string]:{
-    srcPaths:string[]
-    ext?:string
-}}
+function buildAssets(charAssets: string[][], emoAssets: string[][], moduleAssets: string[][], characterId: string) {
+    const emotions = new Map<string, string>()
+    for (const [name, path] of emoAssets) emotions.set(name.toLocaleLowerCase(), path)
+    return { characterId, emotions, index: new InlineAssetIndex(charAssets, moduleAssets) }
+}
 
-let assetsCache: AssetPaths | null = null
-let emoAssetsCache: AssetPaths | null = null
-// Cache owner guard: parsing a character other than the one the cache was built
-// for (group members, previews, parses racing a selection switch) must rebuild
-// instead of reusing the previous character's assets.
-let assetsCacheCharacterId = ''
+type AssetTable = ReturnType<typeof buildAssets>
+type DisplayModules = ReturnType<typeof getModules>
+type AssetCache = ReturnType<typeof createAssetCache>
+let assetsCache: AssetCache | undefined
+let previewAssets: AssetCache | undefined
+const emptyAssets: string[][] = []
+
+function assetSources(char: simpleCharacterArgument | character, modules: DisplayModules) {
+    return [char.additionalAssets ?? emptyAssets, char.emotionImages ?? emptyAssets,
+        ...modules.map(module => module?.assets ?? emptyAssets)]
+}
+
+function sameAssets(snapshot: string[][], list: string[][]) {
+    return snapshot.length === list.length && snapshot.every((item, i) =>
+        item[0] === list[i][0] && item[1] === list[i][1] && item[2] === list[i][2])
+}
+
+function trackedAssets(rows: string[][]) {
+    // $state preserves an existing reactive proxy. Plain editor/serialized
+    // arrays have no change signal: snapshot those instead of trusting their
+    // object identity. Never read a newly wrapped proxy as the caller's data.
+    const wrapped = $state(rows)
+    return Object.getPrototypeOf(rows) === Array.prototype && Object.is(rows, wrapped)
+}
+
+function createAssetCache(characterId: string, sources: string[][][]) {
+    const inputs = sources.map(rows => trackedAssets(rows) ? rows : rows.map(row => [...row]))
+    const build = () => buildAssets(inputs[0], inputs[1], inputs.slice(2).flat(), characterId)
+    let read: () => AssetTable
+    let dispose: (() => void) | undefined
+    if (inputs.some((input, i) => Object.is(input, sources[i]))) {
+        // A subscribed derived tracks tuple edits and length changes. Reading
+        // it here is up to date even before Svelte flushes the display effect.
+        // Keep it subscribed when a module is refreshed under the same id.
+        dispose = $effect.root(() => {
+            const table = $derived.by(build)
+            read = () => table
+            $effect(() => { void table })
+        })
+    } else {
+        const table = build()
+        read = () => table
+    }
+    function matches(id: string, lists: string[][][]) {
+        return id === characterId && lists.length === inputs.length && inputs.every((input, i) => {
+            if (Object.is(input, sources[i])) return Object.is(input, lists[i])
+            // An equal reactive replacement needs its own subscription. Only
+            // ordinary copies may share a snapshot after comparing values.
+            if (!Object.is(sources[i], lists[i]) && trackedAssets(lists[i])) return false
+            return sameAssets(input, lists[i])
+        })
+    }
+    return { read, matches, dispose }
+}
+
+function resetShownAssets(id: string, sources: string[][][]) {
+    assetsCache?.dispose?.()
+    // A parse may already have indexed the new lists before this effect ran.
+    if (previewAssets?.matches(id, sources)) {
+        assetsCache = previewAssets
+    } else {
+        previewAssets?.dispose?.()
+        assetsCache = createAssetCache(id, sources)
+    }
+    previewAssets = undefined
+}
 
 export function resetAssetsCache(charAssets: string[][], emoAssets: string[][], moduleAssets: string[][], characterId = '') {
-    const assetPaths: AssetPaths = {}
-    const charEmoPaths: AssetPaths = {}
-
-    getAssetSrc(charAssets, assetPaths)
-    getAssetSrc(moduleAssets, assetPaths)
-    getEmoSrc(emoAssets, charEmoPaths)
-
-    assetsCache = assetPaths
-    emoAssetsCache = charEmoPaths
-    assetsCacheCharacterId = characterId
+    resetShownAssets(characterId, moduleAssets.length ? [charAssets, emoAssets, moduleAssets] : [charAssets, emoAssets])
 }
 
 $effect.root(() => {
     $effect(() => {
         const charId = selIdState?.selId
-        if (charId === undefined) return
-        const char = DBState.db.characters?.[charId]
+        const char = charId === undefined ? undefined : DBState.db.characters?.[charId]
         if (!char || char.type !== 'character') {
+            assetsCache?.dispose?.()
+            previewAssets?.dispose?.()
+            assetsCache = previewAssets = undefined
             return
         }
 
-        const charAssets = char.additionalAssets ?? []
-        const emoAssets = char.emotionImages ?? []
         // The chat on screen, even while a reply generates elsewhere.
-        const moduleAssets = withShownScope(() => getModuleAssets())
-
-        resetAssetsCache(charAssets, emoAssets, moduleAssets, char.chaId)
+        const modules = withShownScope(() => getModules())
+        resetShownAssets(char.chaId, assetSources(char, modules))
 
         // Warm the full-manifest cache the moment a chat opens, so message
         // parses resolve {{img::}} names and CBS asset lists locally instead
         // of waiting on the server mid-render.
         prefetchAssetManifests([
             char.additionalAssetManifest,
-            ...withShownScope(() => getModules()).map((module) => module?.assetManifest),
+            ...modules.map((module) => module?.assetManifest),
         ])
     })
 })
+
+function renderAssets(char: simpleCharacterArgument | character, activeModules: DisplayModules): AssetTable {
+    // A group member or editor snapshot can have the same (even empty) id
+    // but different assets. Always use this call's ordered module sources.
+    const inputs = assetSources(char, activeModules)
+    if (assetsCache?.matches(char.chaId, inputs)) return assetsCache.read()
+    if (!previewAssets?.matches(char.chaId, inputs)) {
+        previewAssets?.dispose?.()
+        previewAssets = createAssetCache(char.chaId, inputs)
+    }
+    return previewAssets.read()
+}
+
+export function inlineImageAssets(char: character, modules = withShownScope(() => getModules())) {
+    return renderAssets(char, modules).index.forImages()
+}
 
 const imageCBS = ['img', 'image', 'emotion', 'asset', 'bg', 'raw', 'path']
 const videoExtensions = ['mp4', 'webm', 'avi', 'm4p', 'm4v']
@@ -602,20 +713,11 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
     if (!data.includes('{{')) return data
     const assetWidthString = (DBState.db.assetWidth && DBState.db.assetWidth !== -1 || DBState.db.assetWidth === 0) ? `max-width:${DBState.db.assetWidth}rem;` : ''
 
-    // Both the full-character path and the chat-render path (simple objects from
-    // createSimpleCharacter) carry chaId + asset lists, so both enforce cache
-    // ownership; group members and selection races rebuild instead of reusing
-    // the previous character's assets.
-    if ((char.type === 'character' || char.type === 'simple') && (!assetsCache || !emoAssetsCache || assetsCacheCharacterId !== char.chaId)) {
-        // Rendering is for the screen: the open chat's modules, even while a
-        // reply generates elsewhere (process/generationPin.ts).
-        resetAssetsCache(char.additionalAssets ?? [], char.emotionImages ?? [], withShownScope(() => getModuleAssets()), char.chaId)
-    }
+    const modules = withShownScope(() => getModules())
+    const { index, emotions } = renderAssets(char, modules)
+    let manifestHits: Record<string, { path: string, fuzzy: boolean }> | undefined
 
-    const assetPaths = assetsCache ?? {}
-    const emoPaths = emoAssetsCache ?? {}
-
-    const moduleManifests = withShownScope(() => getModules())
+    const moduleManifests = modules
         .map((module) => module?.assetManifest)
         .filter((manifest) => !!manifest)
     if (moduleManifests.length > 0 || char.additionalAssetManifest) {
@@ -624,17 +726,11 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
             .filter((name) => name.length > 0)
         if (names.length > 0) {
             try {
-                const resolved = await resolvePrioritizedAssetManifestNames(
+                manifestHits = await resolvePrioritizedAssetManifestNames(
                     char.additionalAssetManifest,
                     moduleManifests,
                     names,
                 )
-                for (const [name, hit] of Object.entries(resolved)) {
-                    // An exact manifest hit replaces whatever the cache held; a
-                    // fuzzy near-miss only fills a gap, never an inline exact match.
-                    if (hit.fuzzy) assetPaths[name] ??= { srcPaths: [hit.path] }
-                    else assetPaths[name] = { srcPaths: [hit.path] }
-                }
             } catch (error) {
                 console.warn('[Assets] Failed to resolve parser asset manifests', error)
             }
@@ -654,7 +750,7 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
         }
 
         if(type === 'emotion'){
-            const srcPath = emoPaths?.[name]?.srcPaths?.[0]
+            const srcPath = emotions.get(name)
             const path = srcPath ? await getFileSrcCached(srcPath) : null
             if(!path){
                 return ''
@@ -674,16 +770,18 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
             }
         }
 
-        let match = assetPaths?.[name]
+        // Resolved manifests have their own revision/threshold cache. Never
+        // file such a result under an inline asset's exact name.
+        const hit = manifestHits && Object.hasOwn(manifestHits, name) ? manifestHits[name] : undefined
+        let match: AssetMatch | undefined = index.exactMatch(name)
+        if (hit && (!hit.fuzzy || !match)) match = { srcPaths: [hit.path] }
 
         if(!match){
             if(DBState.db.legacyMediaFindings){
                 return ''
             }
 
-            if(assetPaths){
-                match = getClosestMatch(char, name, assetPaths)
-            }
+            match = index.closestMatch(name, DBState.db.assetMaxDifference)
 
             if(!match){
                 return ''
@@ -749,71 +847,6 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
     }
     
     return data
-}
-
-function getClosestMatch(char: simpleCharacterArgument|character, name:string, assetPaths:AssetPaths){   
-    if(!char.additionalAssets) return null
-
-    let closest = ''
-    let closestDist = 999999
-    let targetPath = ''
-    let targetExt = ''
-
-    const trimmedName = trimmer(name)
-    for(const asset of char.additionalAssets) {
-        const key = asset[0].toLocaleLowerCase()
-        const dist = getDistance(trimmedName, trimmer(key))
-        if(dist < closestDist){
-            closest = key
-            closestDist = dist
-            targetPath = asset[1]
-            targetExt = asset[2]
-        }
-    }
-    
-    if(closestDist > DBState.db.assetMaxDifference){
-        return null
-    }
-
-    assetPaths[closest] = {
-        srcPaths: [targetPath],
-        ext: targetExt
-    }
-
-    return assetPaths[closest]
-}
-
-//Levenshtein distance, new with 1d array
-export function getDistance(a:string, b:string) {
-    const h = a.length + 1
-    const w = b.length + 1
-    let d = new Int16Array(h * w)
-    for(let i=0;i<h;i++){
-        d[i * w] = i
-    }
-    for(let i=0;i<w;i++){
-        d[i] = i
-    }
-    for(let i=1; i<h; i++){
-        for(let j=1;j<w;j++){
-            d[i * w + j] = Math.min(
-                d[(i-1) * w + j-1] + (a.charAt(i-1)===b.charAt(j-1) ? 0 : 1),
-                d[(i-1) * w + j]+1, d[i * w + j-1]+1
-            )
-        }
-    }
-    return d[h * w - 1]
-}
-
-function trimmer(str:string){
-    const ext = ['webp', 'png', 'jpg', 'jpeg', 'gif', 'mp4', 'webm', 'avi', 'm4p', 'm4v', 'mp3', 'wav', 'ogg']
-    for(const e of ext){
-        if(str.endsWith('.' + e)){
-            str = str.substring(0, str.length - e.length - 1)
-        }
-    }
-
-    return str.trim().replace(/[_ -.]/g, '')
 }
 
 type InlayCacheEntry = { url: string; type: string; width?: number; height?: number }
@@ -1149,8 +1182,14 @@ export async function ParseMarkdown(
     charArg:(character|simpleCharacterArgument | string) = null,
     mode:'normal'|'back'|'pretranslate'|'notrim' = 'normal',
     chatID=-1,
-    cbsConditions:CbsConditions = {}
+    cbsConditions:CbsConditions = {},
+    stream?: object,
+    signal?: AbortSignal,
 ) {
+    if (signal?.aborted) return ''
+    const slot = stream && beginMarkdownDraft(stream)
+    const draft = slot?.final ? undefined : slot
+    const completed = slot?.final ? slot : undefined
     let firstParsed = ''
     const additionalAssetMode = (mode === 'back') ? 'back' : 'normal'
     let char = (typeof(charArg) === 'string') ? (findCharacterbyId(charArg)) : (charArg)
@@ -1160,20 +1199,24 @@ export async function ParseMarkdown(
         // asks for a complete asset list do we hydrate the corresponding full
         // manifests into the bounded compatibility cache.
         await hydrateAssetListsForCbs(char, [data], withShownScope(() => getModules()))
+        if (signal?.aborted) return ''
         data = await parseAdditionalAssets(data, char, additionalAssetMode, {
             ch: chatID
         })
+        if (signal?.aborted) return ''
         firstParsed = data
     }
 
     if(char){
-        data = (await processScriptFull(char, data, 'editdisplay', chatID, cbsConditions)).data
+        data = (await processScriptFull(char, data, 'editdisplay', chatID, cbsConditions, undefined, signal)).data
+        if (signal?.aborted) return ''
     }
 
     if(firstParsed !== data && char){
         data = await parseAdditionalAssets(data, char, additionalAssetMode, {
             ch: chatID
         })
+        if (signal?.aborted) return ''
     }
 
     data = parseInlayAssets(data ?? '')
@@ -1182,13 +1225,20 @@ export async function ParseMarkdown(
 
     data = encodeStyle(data)
     if(mode === 'normal' || mode === 'notrim'){
-        data = await renderHighlightableMarkdown(data)
+        data = await renderHighlightableMarkdown(data, draft, completed, signal)
+        if (signal?.aborted) return ''
+        // Only transfer HTML we already sanitized under the same image
+        // setting. Scoped CSS can contain dynamic CBS and must be rechecked.
+        const html = completed?.html
+        if (html && html.key === trimCacheKey(data) && !data.includes('<risu-style') && !trimCache.has(html.key)) {
+            rememberTrimmedMarkdown(data, html.key, html.output)
+        }
 
         if(mode === 'notrim'){
             return data
         }
     }
-    return trimMarkdown(data)
+    return trimMarkdownWithCache(data, draft)
 }
 
 const trimPurifyConfig = {
@@ -1198,37 +1248,62 @@ const trimPurifyConfig = {
 
 // LRU cache for DOMPurify + decodeStyle results.
 // Chat re-renders hit the same message text repeatedly; this avoids redundant DOM parsing.
-const trimCache = new Map<string, string>()
+// A null value means that sanitizing this exact input with the settings
+// in its key returned the identical string. A miss is always undefined.
+const trimCache = new Map<string, string | null>()
 const TRIM_CACHE_MAX = 200
 let trimCacheChars = 0
 
-export function trimMarkdown(data:string){
+export function trimMarkdown(data:string, stream?: object){
+    // A pending placeholder can outlive its stream while the final render
+    // loads. Sanitize it without recreating a released draft or caching it.
+    return trimMarkdownWithCache(data, stream && (markdownDrafts.get(stream) ?? {}))
+}
+
+function trimCacheKey(data: string) {
+    // The DOMPurify hook rewrites <img> based on this flag.
+    return (DBState.db?.hideAllImages ? '1|' : '0|') + data
+}
+
+function trimMarkdownWithCache(data:string, draft?: MarkdownDraft){
     if(!data){
         return ''
     }
-    // Include hideAllImages in cache key — DOMPurify hook rewrites <img> based on this flag
-    const cacheKey = (DBState.db?.hideAllImages ? '1|' : '0|') + data
-    let cached = trimCache.get(cacheKey)
+    const cacheKey = trimCacheKey(data)
+    if (draft?.html?.key === cacheKey) return draft.html.output
+    if (draft) draft.html = undefined
+    const cached = trimCache.get(cacheKey)
     if (cached !== undefined) {
         trimCache.delete(cacheKey)
         trimCache.set(cacheKey, cached)
-        return cached
+        return cached ?? data
     }
-    cached = trimMarkdownUncached(data)
+    const sanitized = trimMarkdownUncached(data)
+    rememberTrimmedMarkdown(data, cacheKey, sanitized, draft)
+    return sanitized
+}
+
+function rememberTrimmedMarkdown(input: string, cacheKey: string, cached: string, draft?: MarkdownDraft) {
     const maxChars = isLowSpecDevice() ? 750_000 : 3_000_000
-    const entryChars = cacheKey.length + cached.length
-    if (entryChars <= maxChars / 2) {
+    if (cacheKey.length + cached.length <= maxChars / 2) {
+        if (draft) {
+            draft.html = { key: cacheKey, output: cached }
+            return
+        }
+        // Preserve the admission limit. Plain paragraphs already appear
+        // in full in the key, so do not retain a second copy as the value.
+        const value = performanceFeatures.streamDrafts && input === cached ? null : cached
+        const entryChars = cacheKey.length + (value?.length ?? 0)
         while (trimCache.size > 0 && (trimCache.size >= TRIM_CACHE_MAX || trimCacheChars + entryChars > maxChars)) {
             const firstKey = trimCache.keys().next().value
             if (firstKey === undefined) break
             const prev = trimCache.get(firstKey)
             trimCache.delete(firstKey)
-            if (prev !== undefined) trimCacheChars = Math.max(0, trimCacheChars - (firstKey.length + prev.length))
+            trimCacheChars -= firstKey.length + (prev?.length ?? 0)
         }
-        trimCache.set(cacheKey, cached)
+        trimCache.set(cacheKey, value)
         trimCacheChars += entryChars
     }
-    return cached
 }
 
 function trimMarkdownUncached(data:string){
@@ -2069,19 +2144,8 @@ export function risuChatParser(da:string, arg:RisuChatParserArg = {}):string{
     return risuChatParserInner(da, arg)
 }
 
-/**
- * Fast O(N) check for whether `da` can contain any CBS syntax (`{{...}}`,
- * legacy `{#...#}`, or `<user>`/`<bot>`/`<char>`).
- * Requiring `#}` alongside `{#` avoids sending minified CSS (`@media(...){#id{...}}`)
- * through CBS/RapidCBS, which both wastes WASM copies and can rewrite `{#id` into `{{id`.
- */
-export function hasPotentialCbs(da: string): boolean {
-    if (!da) return false
-    if (da.indexOf('{{') !== -1) return true
-    if (da.indexOf('{#') !== -1 && da.indexOf('#}') !== -1) return true
-    return /<(?:user|bot|char)>/i.test(da)
-}
-
+export { hasPotentialCbs }
+export { tryRapidDisplay } from './rapidCbs'
 function risuChatParserInner(da:string, arg:{
     chatID?:number
     db?:Database

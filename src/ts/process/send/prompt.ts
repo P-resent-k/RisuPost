@@ -21,8 +21,9 @@ import { type Chat, type Message, normalizeChat } from "../../storage/database.s
 import { runTrigger } from "../triggers";
 import { clearPendingSend } from "../request/pendingSends";
 import { v4 } from "uuid";
-import { getModelInfo, LLMFlags } from "../../model/modellist";
+import { getModelInfo, LLMFormat } from "../../model/modellist";
 import { getInlayAsset } from "../files/inlays";
+import { appendInlay, prepareHistoryInlays, type HistoryInlays } from "./historyInlays";
 import { runImageEmbedding } from "../transformers";
 import { getModuleAssets, getModules } from "../modules";
 import { readImage, resolvePrioritizedAssetManifestNames } from "../../globalApi.svelte";
@@ -606,7 +607,8 @@ export async function sendCollectMessages(ctx: SendContext): Promise<boolean | u
 
     let index = 0
     ctx.historyCosts = []
-    const modelinfo = getModelInfo(ctx.mainModel)
+    let historyInlays: HistoryInlays | null | undefined
+    ctx.tokenizer.beginHistory?.(ctx.nowChatroom, ctx.currentChat.id, ms.length)
     let yieldAt = performance.now() + 9
     for(const msg of ms){
         // Promise continuations alone starve scrolling, paint and Stop on
@@ -651,38 +653,26 @@ export async function sendCollectMessages(ctx: SendContext): Promise<boolean | u
 
         let multimodal:MultiModal[] = []
         if(inlays.length > 0){
-            for(const inlay of inlays){
-                const inlayName = inlay.replace('{{inlayed::', '').replace('{{inlay::', '').replace('}}', '').replace('{{inlayeddata::', '')
-                const inlayData = await ctx.owned(getInlayAsset(inlayName))
-                if(inlayData?.type === 'image'){
-                    if(modelinfo.flags.includes(LLMFlags.hasImageInput) || ctx.presetVisionCapable){
-                        multimodal.push({
-                            type: 'image',
-                            base64: inlayData.data,
-                            width: inlayData.width,
-                            height: inlayData.height
-                        })
-                    }
-                    else{
+            const vision = ctx.tokenizer.supportsImageInput
+            if(historyInlays === undefined && vision){
+                historyInlays = getModelInfo(ctx.mainModel).format === LLMFormat.Plugin ||
+                    getResolvedMemoryPreset(DBState.db, ctx.nowChatroom, ctx.currentChat)
+                    ? null : await ctx.owned(prepareHistoryInlays(ctx, ms))
+            }
+            const ids = inlays.map(inlay => inlay.replace('{{inlayed::', '').replace('{{inlay::', '').replace('}}', '').replace('{{inlayeddata::', ''))
+            const deferred = vision && historyInlays?.defer(ctx.chats.length, ids)
+            if(deferred) ctx.historyInlays = historyInlays
+            for(let i = 0; i < inlays.length; i++){
+                if(!deferred){
+                    const inlayData = await ctx.owned(getInlayAsset(ids[i]))
+                    if(inlayData?.type === 'image' && !vision){
                         const captionResult = await ctx.owned(runImageEmbedding(inlayData.data))
                         formatedChat += `[${captionResult[0].generated_text}]`
+                    } else {
+                        appendInlay(multimodal, inlayData)
                     }
                 }
-                if(inlayData?.type === 'video' || inlayData?.type === 'audio'){
-                    if(multimodal.length === 0){
-                        multimodal.push({
-                            type: inlayData.type,
-                            base64: inlayData.data
-                        })
-                    }
-                }
-                if(inlayData?.type === 'signature'){
-                    multimodal.push({
-                        type: 'signature',
-                        base64: inlayData.data
-                    })
-                }
-                formatedChat = formatedChat.replace(inlay, '')
+                formatedChat = formatedChat.replace(inlays[i], '')
             }
         }
 
@@ -761,11 +751,12 @@ export async function sendCollectMessages(ctx: SendContext): Promise<boolean | u
             delete chat.multimodals
         }
         ctx.chats.push(chat)
-        const cost = await ctx.owned(ctx.tokenizer.tokenizeChat(chat))
+        const cost = await ctx.owned(ctx.tokenizer.tokenizeChat(chat, { historySource: msg.data }))
         ctx.historyCosts.push(cost)
         ctx.currentTokens += cost
         index++
     }
+    ctx.tokenizer.endHistory?.(ctx.nowChatroom)
 
 
     ctx.depthPrompts = ctx.lorepmt.actives.filter(v => {

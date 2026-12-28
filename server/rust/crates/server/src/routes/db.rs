@@ -26,32 +26,29 @@ const PREFIX_FP_CACHE_MAX: usize = 256;
 
 // Sync, restore and reload can all replace a conversation without changing
 // the message count. Only reuse a prefix for the exact immutable array.
-type PrefixCache = HashMap<(String, String, usize), (Weak<Vec<Value>>, String)>;
+type PrefixCache = HashMap<(String, String, usize, bool), (Weak<Vec<Value>>, String)>;
 static PREFIX_FP_CACHE: LazyLock<Mutex<PrefixCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn invalidate_prefix_fp(cha: &str, chat_id: &str) {
     if let Ok(mut map) = PREFIX_FP_CACHE.lock() {
-        map.retain(|(c, id, _), _| !(c == cha && id == chat_id));
+        map.retain(|(c, id, _, _), _| !(c == cha && id == chat_id));
     }
 }
 
-fn prefix_matches_cached(cha: &str, chat_id: &str, chat: &Value, base: &(usize, String), use_cache: bool) -> bool {
+fn prefix_matches_cached(cha: &str, chat_id: &str, chat: &Value, base: &(usize, String), exact: bool) -> bool {
     let Value::Arr(m) = chat.get("message") else { return false };
     if base.0 > m.len() {
         return false;
     }
-    if !use_cache {
-        return prefix_fingerprint(m, base.0) == base.1;
-    }
-    let key = (cha.to_string(), chat_id.to_string(), base.0);
+    let key = (cha.to_string(), chat_id.to_string(), base.0, exact);
     let array = Arc::downgrade(m);
     if let Ok(map) = PREFIX_FP_CACHE.lock() {
         if let Some((_, fp)) = map.get(&key).filter(|(old, _)| old.ptr_eq(&array)) {
             return fp == &base.1;
         }
     }
-    let fp = prefix_fingerprint(m, base.0);
+    let fp = if exact { crate::jshash::exact_prefix_fingerprint(m, base.0) } else { prefix_fingerprint(m, base.0) };
     if let Ok(mut map) = PREFIX_FP_CACHE.lock() {
         if map.len() >= PREFIX_FP_CACHE_MAX {
             map.clear();
@@ -749,16 +746,158 @@ fn delta_base(h: &HeaderMap) -> Option<(usize, String)> {
     (n.fract() == 0.0 && n >= 1.0).then(|| (n as usize, fp.to_string()))
 }
 
-fn prefix_matches(chat: &Value, base: &(usize, String)) -> bool {
+fn prefix_matches(chat: &Value, base: &(usize, String), exact: bool) -> bool {
     let Some(m) = chat.get("message").as_arr() else { return false };
-    base.0 <= m.len() && prefix_fingerprint(m, base.0) == base.1
+    let fingerprint = if exact { crate::jshash::exact_prefix_fingerprint } else { prefix_fingerprint };
+    base.0 <= m.len() && fingerprint(m, base.0) == base.1
+}
+
+// Only body-owned metadata belongs to this version. /api/patch owns the
+// stub fields, which can change during a flush (or a cold-chat restore)
+// without any change to the body. The messages have a separate fingerprint.
+const CHAT_EDIT_VERSION: &str = "x-chat-edit-v1";
+const CHAT_EDIT_POSITIONS: &str = "x-chat-edit-positions";
+const CHAT_EDIT_RESULT: &str = "x-chat-edit-result-fp";
+const MIN_CHAT_EDIT_MESSAGES: usize = 40;
+const MAX_CHAT_EDITS: usize = 32;
+const STUB_METADATA: [&str; 4] = ["name", "lastDate", "folderId", "modules"];
+
+fn chat_edit_version(chat: &Value) -> String {
+    use sha2::Digest;
+    let mut metadata = chat.clone();
+    metadata.delete("message");
+    for key in STUB_METADATA {
+        metadata.delete(key);
+    }
+    let mut bytes = Vec::new();
+    crate::jsjson::write(&mut bytes, &metadata);
+    hex::encode(sha2::Sha256::digest(&bytes))
+}
+
+fn chat_stub<'a>(view: &'a Value, cha: &str, id: &str) -> Option<&'a Value> {
+    view.get("characters").as_arr()?.iter().find(|c| c.get("chaId").as_str() == Some(cha))?
+        .get("chats").as_arr()?.iter().find(|c| c.get("id").as_str() == Some(id) && c.get("_stub").truthy())
+}
+
+// Body writes precede the DB patch. A read in the five-second persist
+// window must see the same name, folder and modules as the eventual row.
+fn read_staged_chat(ctx: &crate::db::DbCtx, st: &crate::db::DbState, cha: &str, id: &str, mut chat: Value) -> Value {
+    if ctx.persist_pending() {
+        if let Some(stub) = st.cache.as_ref().and_then(|view| chat_stub(view, cha, id)) {
+            if !ctx.has_clean_row_view(st) {
+                return crate::db::merge_chat_stub(stub, Some(&chat));
+            }
+            // The regular POST can already include a newer value while the
+            // DB patch is in transit. Only supply absent fields in that case.
+            for key in STUB_METADATA {
+                if stub.has(key) && !chat.has(key) {
+                    chat.set(key, stub.get(key).clone());
+                }
+            }
+        }
+    }
+    chat
+}
+
+fn advertise_chat_edits(mut response: Resp, chat: &Value) -> Resp {
+    if chat.get("message").as_arr().is_some_and(|rows| rows.len() >= MIN_CHAT_EDIT_MESSAGES) {
+        if let Ok(version) = HeaderValue::from_str(&chat_edit_version(chat)) {
+            response.headers_mut().insert(CHAT_EDIT_VERSION, version);
+        }
+    }
+    response
+}
+
+fn chat_base_mismatch() -> Resp {
+    express::json(409, &serde_json::json!({"error": "Chat delta base does not match", "code": "CHAT_DELTA_BASE_MISMATCH"}))
+}
+
+struct ChatEdits {
+    version: String,
+    positions: Vec<usize>,
+    result_fp: String,
+}
+
+enum EditResult {
+    Applied,
+    AlreadyStored,
+    Conflict,
+}
+
+impl ChatEdits {
+    fn parse(h: &HeaderMap, id: &str, chat: &Value, base: &(usize, String)) -> Option<Self> {
+        let replacements = chat.get("message").as_arr()?;
+        if chat.get("id").as_str() != Some(id) || chat.get("_stub").truthy() || chat.get("_placeholder").truthy()
+            || base.0 < MIN_CHAT_EDIT_MESSAGES || !(1..=MAX_CHAT_EDITS).contains(&replacements.len()) {
+            return None;
+        }
+        let version = header_str(h, CHAT_EDIT_VERSION)?;
+        let result_fp = header_str(h, CHAT_EDIT_RESULT)?;
+        let is_hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex(version, 64) || !is_hex(&base.1, 16) || !is_hex(result_fp, 16) {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(replacements.len());
+        for raw in header_str(h, CHAT_EDIT_POSITIONS)?.split(',') {
+            if !raw.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let index = raw.parse::<usize>().ok()?;
+            if index >= base.0 || positions.len() >= replacements.len() || positions.last().is_some_and(|&prev| index <= prev) {
+                return None;
+            }
+            positions.push(index);
+        }
+        if positions.len() != replacements.len() { return None; }
+        Some(Self { version: version.to_owned(), positions, result_fp: result_fp.to_owned() })
+    }
+
+    // The entire stored sequence must match. Verifying only the prefix up
+    // to the first edit could silently discard a newer append or later edit.
+    fn apply(&self, id: &str, stored: &Value, chat: &mut Value, base: &(usize, String)) -> EditResult {
+        let Some(rows) = stored.get("message").as_arr() else { return EditResult::Conflict };
+        if stored.get("id").as_str() != Some(id) || rows.len() != base.0 {
+            return EditResult::Conflict;
+        }
+        let changes = chat.get("message").as_arr().unwrap();
+        for (&index, row) in self.positions.iter().zip(changes) {
+            let Some(row_id) = row.get("chatId").as_str().filter(|s| !s.is_empty()) else { return EditResult::Conflict };
+            if rows[index].get("chatId").as_str() != Some(row_id) {
+                return EditResult::Conflict;
+            }
+        }
+        let version = chat_edit_version(stored);
+        let Some((before, after)) = crate::jshash::edit_fingerprints(rows, self.positions.iter().zip(changes)) else {
+            return EditResult::Conflict;
+        };
+        if after != self.result_fp { return EditResult::Conflict; }
+        if version != self.version || before != base.1 {
+            // A lost acknowledgement can cause a byte-for-byte retry. Only
+            // acknowledge it if the *entire* requested result already exists.
+            if before == self.result_fp && version == chat_edit_version(chat)
+                && self.positions.iter().zip(changes).all(|(&i, row)| {
+                    // Row persistence omits undefined object properties.
+                    rows[i].deep_eq(row) || rows[i].normalized().deep_eq(&row.normalized())
+                }) {
+                return EditResult::AlreadyStored;
+            }
+            return EditResult::Conflict;
+        }
+        let mut merged = rows.clone();
+        for (&index, row) in self.positions.iter().zip(changes) {
+            merged[index] = row.clone();
+        }
+        chat.set("message", Value::from(merged));
+        EditResult::Applied
+    }
 }
 
 fn send_chat(h: &HeaderMap, chat: &Value, cache_ctx: Option<(&str, &str)>) -> Resp {
     let base = delta_base(h);
+    // New clients verify explicit nulls even when only a cached prefix is
+    // returned. A legacy GET and a normal append keep the old wire format.
+    let exact = header_str(h, "x-chat-base-exact") == Some("1");
     let matches = |b: &(usize, String)| match cache_ctx {
-        Some((cha, id)) => prefix_matches_cached(cha, id, chat, b, true),
-        None => prefix_matches(chat, b),
+        Some((cha, id)) => prefix_matches_cached(cha, id, chat, b, exact),
+        None => prefix_matches(chat, b, exact),
     };
     let (body, delta) = match base.as_ref().filter(|b| matches(b)) {
         Some(b) => {
@@ -770,11 +909,11 @@ fn send_chat(h: &HeaderMap, chat: &Value, cache_ctx: Option<(&str, &str)>) -> Re
         None => (risusave::encode_legacy(chat), None),
     };
     let mut r = express::bytes(200, "application/octet-stream", body);
-    r.headers_mut().insert("vary", HeaderValue::from_static("x-chat-base-count, x-chat-base-fp"));
+    r.headers_mut().insert("vary", HeaderValue::from_static("x-chat-base-count, x-chat-base-fp, x-chat-base-exact"));
     if let Some(n) = delta {
         r.headers_mut().insert("x-chat-delta-base", HeaderValue::from(n));
     }
-    r
+    advertise_chat_edits(r, chat)
 }
 
 pub async fn chat_content_get(State(s): State<AppState>, Path((cha, idx)): Path<(String, String)>, req: Request) -> Resp {
@@ -829,6 +968,7 @@ pub async fn chat_content_get(State(s): State<AppState>, Path((cha, idx)): Path<
             if let Some(id) = lookup_id {
                 match ctx.plan_deferred_chat(st, &cha1, &id)? {
                     crate::db::DeferredChatPlan::InMemory(chat) => {
+                        let chat = read_staged_chat(ctx, st, &cha1, &id, chat);
                         return Ok(ChatPlan::Ready { chat, cache_id: Some(id) });
                     }
                     crate::db::DeferredChatPlan::DiskRow { key, hash } => {
@@ -845,7 +985,9 @@ pub async fn chat_content_get(State(s): State<AppState>, Path((cha, idx)): Path<
                     if ctx.is_cold_chat(chat) && !ctx.restore_cold_chat(chat) {
                         return Ok(ChatPlan::Resp(express::json(500, &serde_json::json!({"error": "Cold storage restore failed"}))));
                     }
-                    return Ok(ChatPlan::Ready { chat: chat.clone(), cache_id: Some(id) });
+                    let body = chat.clone();
+                    let chat = read_staged_chat(ctx, st, &cha1, &id, body);
+                    return Ok(ChatPlan::Ready { chat, cache_id: Some(id) });
                 }
             }
             Ok(ChatPlan::Fallback)
@@ -993,6 +1135,7 @@ pub async fn chat_content_post(State(s): State<AppState>, Path((cha, _idx)): Pat
         Ok(v) => v,
         Err(e) => return e,
     };
+    let edit = parts.method == axum::http::Method::PATCH;
     let h = parts.headers;
     let expected = header_str(&h, "x-chat-id").filter(|v| !v.is_empty()).map(str::to_string);
     // Decode incoming binary chat payloads outside `storage_queue`.
@@ -1008,6 +1151,18 @@ pub async fn chat_content_post(State(s): State<AppState>, Path((cha, _idx)): Pat
     };
     let Some(chat_id) = expected.filter(|_| decoded.truthy()) else {
         return express::json(400, &serde_json::json!({"error": "Chat data and x-chat-id required"}));
+    };
+    let base = delta_base(&h);
+    let edits = if edit {
+        let Some(edits) = base.as_ref().and_then(|b| ChatEdits::parse(&h, &chat_id, &decoded, b)) else {
+            return express::error(400, "Invalid chat edits");
+        };
+        Some(edits)
+    } else {
+        if [CHAT_EDIT_VERSION, CHAT_EDIT_POSITIONS, CHAT_EDIT_RESULT].iter().any(|k| h.contains_key(*k)) {
+            return express::error(400, "Chat edits require PATCH");
+        }
+        None
     };
     s.with_db(move |ctx, st| {
         let mut chat = decoded;
@@ -1027,27 +1182,56 @@ pub async fn chat_content_post(State(s): State<AppState>, Path((cha, _idx)): Pat
         } else if let Err(e) = ctx.refuse_if_locked() {
             return err500(e);
         }
-        if let Some(base) = delta_base(&h) {
+        if let Some(base) = base {
+            let stub = edits.as_ref().and_then(|_| chat_stub(st.cache.as_ref()?, &cha, &chat_id)).cloned();
             let mut disk = match ctx.deferred_chat(st, &cha, &chat_id) {
                 Ok(body) => body,
                 Err(e) => return err500(e),
             };
             let stored = disk.as_mut().or_else(|| st.chat_store.as_mut().and_then(|s| s.get_mut(&cha)).and_then(|m| m.get_mut(&chat_id)));
             let Some(stored) = stored.filter(|s| s.is_obj()) else {
-                return express::json(409, &serde_json::json!({"error": "Chat delta base does not match", "code": "CHAT_DELTA_BASE_MISMATCH"}));
+                return chat_base_mismatch();
             };
-            if !ctx.restore_cold_chat(stored) || !chat.get("message").is_arr() || !prefix_matches_cached(&cha, &chat_id, stored, &base, true) {
-                return express::json(409, &serde_json::json!({"error": "Chat delta base does not match", "code": "CHAT_DELTA_BASE_MISMATCH"}));
+            if !ctx.restore_cold_chat(stored) || !chat.get("message").is_arr() {
+                return chat_base_mismatch();
             }
-            let mut msgs: Vec<Value> = stored.get("message").as_arr().unwrap()[..base.0].to_vec();
-            msgs.extend(chat.get("message").as_arr().unwrap().iter().cloned());
-            chat.set("message", Value::from(msgs));
+            if let Some(edits) = edits {
+                match edits.apply(&chat_id, stored, &mut chat, &base) {
+                    EditResult::Applied => {
+                        // Keep the current stub, even if its newer name or
+                        // folder hasn't reached disk yet. A same-cycle rename
+                        // follows this body save in the regular DB patch.
+                        let owner = stub.as_ref().unwrap_or(stored);
+                        for key in STUB_METADATA {
+                            // Do not retain a fallback value in the body if
+                            // the DB patch removes this optional property.
+                            // Until then merge_chat_stub supplies its value.
+                            let removed = stub.is_some() && key != "name" && matches!(chat.get(key), Value::Undefined);
+                            if owner.has(key) && !removed {
+                                chat.set(key, owner.get(key).clone());
+                            } else {
+                                chat.delete(key);
+                            }
+                        }
+                    }
+                    EditResult::AlreadyStored => return advertise_chat_edits(express::ok_json(serde_json::json!({"success": true})), stored),
+                    EditResult::Conflict => return chat_base_mismatch(),
+                }
+            } else {
+                if !prefix_matches_cached(&cha, &chat_id, stored, &base, false) {
+                    return chat_base_mismatch();
+                }
+                let mut msgs: Vec<Value> = stored.get("message").as_arr().unwrap()[..base.0].to_vec();
+                msgs.extend(chat.get("message").as_arr().unwrap().iter().cloned());
+                chat.set("message", Value::from(msgs));
+            }
         }
+        let response = advertise_chat_edits(express::ok_json(serde_json::json!({"success": true})), &chat);
         invalidate_prefix_fp(&cha, &chat_id);
         ctx.stage_chat(st, cha.clone(), chat_id.clone(), chat);
         ctx.record_chat_post(st, &cha, &chat_id);
         ctx.schedule_persist(SAVE_INTERVAL);
-        express::ok_json(serde_json::json!({"success": true}))
+        response
     })
     .await
 }
@@ -1814,6 +1998,268 @@ mod perf_regression_tests {
         assert_eq!(st, 200);
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         v["token"].as_str().unwrap().to_string()
+    }
+
+    fn chat_edit_fixture() -> (Value, Value, Value, HeaderMap) {
+        let mut original = make_chat("c0-0", "old");
+        let mut rows: Vec<_> = (0..80).map(|i| jsobj! {
+            "role" => "user", "data" => format!("대사 {i}"), "chatId" => format!("id-{i}")
+        }).collect();
+        original.set("message", Value::from(rows.clone()));
+        original.set("oldSetting", Value::Null);
+        let mut edited = original.clone();
+        edited.delete("oldSetting");
+        edited.set("newSetting", Value::Null);
+        edited.set("note", Value::from("updated note"));
+        rows[0].set("data", Value::from("first"));
+        rows[0].set("optional", Value::Undefined);
+        rows[40].set("data", Value::from("middle"));
+        let mut patch = edited.clone();
+        patch.set("message", Value::from(vec![rows[0].clone(), rows[40].clone()]));
+        let mut h = HeaderMap::new();
+        let before = prefix_fingerprint(original.get("message").as_arr().unwrap(), rows.len());
+        h.insert("x-chat-base-count", HeaderValue::from(rows.len()));
+        h.insert("x-chat-base-fp", HeaderValue::from_str(&before).unwrap());
+        h.insert(CHAT_EDIT_VERSION, HeaderValue::from_str(&chat_edit_version(&original)).unwrap());
+        h.insert(CHAT_EDIT_POSITIONS, HeaderValue::from_static("0,40"));
+        h.insert(CHAT_EDIT_RESULT, HeaderValue::from_str(&prefix_fingerprint(&rows, rows.len())).unwrap());
+        edited.set("message", Value::from(rows));
+        (original, patch, edited, h)
+    }
+
+    #[test]
+    fn chat_edits_reject_bad_positions_different_order_or_stale_content() {
+        let (original, patch, _, headers) = chat_edit_fixture();
+        let base = delta_base(&headers).unwrap();
+        for positions in ["", "0", "0,0", "40,0", "0,80", "0,-1", "0,40,60", "0,4.0"] {
+            let mut h = headers.clone();
+            h.insert(CHAT_EDIT_POSITIONS, HeaderValue::from_str(positions).unwrap());
+            assert!(ChatEdits::parse(&h, "c0-0", &patch, &base).is_none(), "{positions}");
+        }
+        for header in [CHAT_EDIT_VERSION, CHAT_EDIT_RESULT, CHAT_EDIT_POSITIONS] {
+            let mut h = headers.clone();
+            h.remove(header);
+            assert!(ChatEdits::parse(&h, "c0-0", &patch, &base).is_none());
+        }
+        assert!(ChatEdits::parse(&headers, "another room", &patch, &base).is_none());
+        let edits = ChatEdits::parse(&headers, "c0-0", &patch, &base).unwrap();
+        // The same fixture lives in chatFingerprint.test.ts. Legacy prefix
+        // hashes ignore these fields; the edit version must distinguish them.
+        let nullable = jsobj! {
+            "chatId" => "1", "note" => Value::Null, "nested" => vec![jsobj! {"value" => Value::Null}], "data" => "내"
+        };
+        let (fp, _) = crate::jshash::edit_fingerprints(&[nullable], std::iter::empty()).unwrap();
+        assert_eq!(fp, "32ea2c5e1ce5e691");
+        let conflict = |old: &Value, incoming: &Value| {
+            let mut body = incoming.clone();
+            assert!(matches!(edits.apply("c0-0", old, &mut body, &base), EditResult::Conflict));
+            assert!(body.deep_eq(incoming));
+        };
+        let mut remote = original.clone();
+        remote.delete("oldSetting"); // missing and explicit null are different
+        conflict(&remote, &patch);
+        let mut remote = original.clone();
+        remote.set("note", Value::from("other device"));
+        conflict(&remote, &patch);
+        let mut remote = original.clone();
+        let mut other_rows = original.get("message").as_arr().unwrap().clone();
+        other_rows[0].set("clear", Value::Null);
+        remote.set("message", Value::from(other_rows.clone()));
+        conflict(&remote, &patch);
+        let mut read = headers.clone();
+        let ctx = Some(("c0", "c0-0"));
+        assert!(send_chat(&read, &remote, ctx).headers().contains_key("x-chat-delta-base"));
+        read.insert("x-chat-base-exact", HeaderValue::from_static("1"));
+        assert!(!send_chat(&read, &remote, ctx).headers().contains_key("x-chat-delta-base"));
+        read.insert("x-chat-base-fp", HeaderValue::from_str(&crate::jshash::exact_prefix_fingerprint(&other_rows, 80)).unwrap());
+        assert!(send_chat(&read, &remote, ctx).headers().contains_key("x-chat-delta-base"));
+        other_rows[0].delete("clear");
+        other_rows.push(jsobj! { "chatId" => "new", "data" => "concurrent append" });
+        remote.set("message", Value::from(other_rows.clone()));
+        conflict(&remote, &patch);
+        other_rows.pop();
+        other_rows[79].set("data", Value::from("another device edited the tail"));
+        remote.set("message", Value::from(other_rows));
+        conflict(&remote, &patch);
+        let mut bad = patch.clone();
+        let mut changed = patch.get("message").as_arr().unwrap().clone();
+        changed[1].set("data", Value::from("result fingerprint does not match"));
+        bad.set("message", Value::from(changed.clone()));
+        conflict(&original, &bad);
+        changed.swap(0, 1);
+        bad.set("message", Value::from(changed));
+        conflict(&original, &bad);
+    }
+
+    #[test]
+    fn chat_edits_are_negotiated_idempotent_and_survive_reopening_rows() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-chat-edits-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = init_state(test_cfg(&folder.0)).unwrap();
+            state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+            state.db.doc.write(&state.db.doc.prepare(&large_row_doc(false))).unwrap();
+            let app = build_app(state.clone());
+            let token = setup_auth(&app).await;
+            let path = "/api/chat-content/c0/0";
+            let (original, patch, edited, headers) = chat_edit_fixture();
+            let mut h = vec![("content-type", "application/octet-stream"), ("x-chat-id", "c0-0"), ("x-user-active", "1")];
+            let bytes = Bytes::from(risusave::encode_legacy(&original));
+            let (status, ack, _) = req_raw(&app, "POST", path, Some(&token), &h, bytes).await;
+            assert_eq!(status, 200);
+            assert_eq!(ack.get(CHAT_EDIT_VERSION), headers.get(CHAT_EDIT_VERSION));
+            state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+            let (status, from_get, _) = req_raw(&app, "GET", path, Some(&token), &h, Bytes::new()).await;
+            assert_eq!(status, 200);
+            assert_eq!(from_get.get(CHAT_EDIT_VERSION), headers.get(CHAT_EDIT_VERSION));
+            let body = Bytes::from(risusave::encode_legacy(&patch));
+            assert_eq!(req_raw(&app, "PATCH", path, Some(&token), &h, body.clone()).await.0, 400);
+            h.extend(headers.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())));
+            assert_ne!(req_raw(&app, "PATCH", path, None, &h, body.clone()).await.0, 200);
+            assert_eq!(req_raw(&app, "POST", path, Some(&token), &h, body.clone()).await.0, 400);
+            for _ in 0..2 {
+                let (status, ack, _) = req_raw(&app, "PATCH", path, Some(&token), &h, body.clone()).await;
+                assert_eq!(status, 200);
+                assert_eq!(header_str(&ack, CHAT_EDIT_VERSION), Some(chat_edit_version(&edited).as_str()));
+            }
+            assert!(state.with_db(|_, st| st.chat_store.is_none()).await);
+            let read = [("x-chat-id", "c0-0")];
+            let (status, _, got) = req_raw(&app, "GET", path, Some(&token), &read, Bytes::new()).await;
+            assert_eq!(status, 200);
+            assert!(risusave::decode(&got, &DecodeOptions::default()).unwrap().deep_eq(&edited));
+            state.with_db(|ctx, st| ctx.flush_pending(st).unwrap()).await;
+            drop(app);
+            drop(state);
+            let reopened = init_state(test_cfg(&folder.0)).unwrap();
+            let app = build_app(reopened);
+            let (status, _, got) = req_raw(&app, "GET", path, Some(&token), &read, Bytes::new()).await;
+            assert_eq!(status, 200);
+            assert!(risusave::decode(&got, &DecodeOptions::default()).unwrap().deep_eq(&edited.normalized()));
+            // Retry after a response was lost and the row was normalized on disk.
+            assert_eq!(req_raw(&app, "PATCH", path, Some(&token), &h, body).await.0, 200);
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn chat_edits_keep_stub_changes_before_and_after_the_body_write() {
+        let rt = runtime().unwrap();
+        for (rename_first, clear) in [(true, false), (false, false), (true, true), (false, true)] {
+            let folder = Folder(std::env::temp_dir().join(format!("risupost-chat-rename-{}", uuid::Uuid::new_v4())));
+            std::fs::create_dir_all(&folder.0).unwrap();
+            rt.block_on(async {
+                let state = init_state(test_cfg(&folder.0)).unwrap();
+                state.kv.set(crate::db::REMOTE_MIGRATION_MARKER, b"done").unwrap();
+                state.db.doc.write(&state.db.doc.prepare(&large_row_doc(false))).unwrap();
+                let app = build_app(state.clone());
+                let token = setup_auth(&app).await;
+                let path = "/api/chat-content/c0/0";
+                let (mut original, mut patch, mut edited, headers) = chat_edit_fixture();
+                if clear {
+                    original.set("modules", Value::from(vec![Value::str("old")]));
+                    original.set("folderId", Value::Null);
+                    if rename_first {
+                        patch.set("modules", original.get("modules").clone());
+                        patch.set("folderId", Value::Null);
+                    }
+                }
+                let mut h = vec![("content-type", "application/octet-stream"), ("x-chat-id", "c0-0"), ("x-user-active", "1")];
+                let bytes = Bytes::from(risusave::encode_legacy(&original));
+                assert_eq!(req_raw(&app, "POST", path, Some(&token), &h, bytes).await.0, 200);
+                state.with_db(|ctx, st| ctx.release_all_caches(st).unwrap()).await;
+                let read = [("x-chat-id", "c0-0")];
+                let (_, from_get, _) = req_raw(&app, "GET", path, Some(&token), &read, Bytes::new()).await;
+                assert_eq!(from_get.get(CHAT_EDIT_VERSION), headers.get(CHAT_EDIT_VERSION));
+                h.extend(headers.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())));
+                let metadata = jsobj! {
+                    "name" => "Renamed", "lastDate" => 1_700_000_001_234.0,
+                    "folderId" => "folder", "modules" => vec![Value::str("mod-a")]
+                };
+                for key in STUB_METADATA {
+                    if clear && matches!(key, "modules" | "folderId") { continue; }
+                    edited.set(key, metadata.get(key).clone());
+                    if !rename_first {
+                        patch.set(key, metadata.get(key).clone());
+                    }
+                }
+                let db_hex = hex::encode(DB_BLOB_KEY.as_bytes());
+                for rename in [rename_first, !rename_first] {
+                    if rename {
+                        let expected = state.with_db(|ctx, st| hex(ctx.view_hash(st).unwrap())).await;
+                        let mut operations = STUB_METADATA.map(|key| {
+                            let path = format!("/characters/0/chats/0/{key}");
+                            if clear && matches!(key, "modules" | "folderId") {
+                                serde_json::json!({"op": "remove", "path": path})
+                            } else {
+                                let value = serde_json::from_slice::<serde_json::Value>(&crate::jsjson::to_vec(metadata.get(key))).unwrap();
+                                serde_json::json!({"op": "add", "path": path, "value": value})
+                            }
+                        }).to_vec();
+                        operations.push(serde_json::json!({
+                            "op": "add", "path": "/characters/0/chatFolders",
+                            "value": [{"id": "folder", "name": "Folder"}]
+                        }));
+                        let body = serde_json::json!({"expectedHash": expected, "patch": operations});
+                        let (status, _, resp) = req_raw(&app, "POST", "/api/patch", Some(&token),
+                            &[("file-path", &db_hex), ("content-type", "application/json"), ("x-user-active", "1")],
+                            Bytes::from(body.to_string())).await;
+                        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&resp));
+                    } else {
+                        let body = Bytes::from(risusave::encode_legacy(&patch));
+                        assert_eq!(req_raw(&app, "PATCH", path, Some(&token), &h, body).await.0, 200);
+                    }
+                    // Other-room rename can be persisted first; in a single
+                    // save cycle the body is staged until the DB patch arrives.
+                    if rename_first && rename {
+                        state.with_db(|ctx, st| ctx.flush_pending(st).unwrap()).await;
+                    }
+                }
+                let (status, _, got) = req_raw(&app, "GET", path, Some(&token), &read, Bytes::new()).await;
+                assert_eq!(status, 200);
+                let staged = risusave::decode(&got, &DecodeOptions::default()).unwrap();
+                for key in STUB_METADATA {
+                    assert!(staged.get(key).deep_eq(edited.get(key)), "rename first: {rename_first}, clear: {clear}, staged {key}: {:?}", staged.get(key));
+                }
+                assert!(staged.normalized().deep_eq(&edited.normalized()), "staged body mismatch");
+                state.with_db(|ctx, st| ctx.flush_pending(st).unwrap()).await;
+                drop(app);
+                drop(state);
+                let app = build_app(init_state(test_cfg(&folder.0)).unwrap());
+                let (status, _, got) = req_raw(&app, "GET", path, Some(&token), &read, Bytes::new()).await;
+                assert_eq!(status, 200);
+                let saved = risusave::decode(&got, &DecodeOptions::default()).unwrap();
+                for key in STUB_METADATA {
+                    assert!(saved.get(key).deep_eq(edited.get(key)), "rename first: {rename_first}, clear: {clear}, wrong {key}: {:?}", saved.get(key));
+                }
+                assert!(saved.deep_eq(&edited.normalized()), "rename first: {rename_first}, body mismatch");
+            });
+        }
+        drop(rt);
+    }
+
+    #[test]
+    fn chat_edits_accept_two_independent_cold_storage_restores() {
+        let folder = Folder(std::env::temp_dir().join(format!("risupost-edit-cold-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let state = init_state(test_cfg(&folder.0)).unwrap();
+            let (mut original, mut patch, _, headers) = chat_edit_fixture();
+            let rows = crate::jsjson::to_vec(original.get("message"));
+            state.kv.set("coldstorage/fixture", &risusave::gzip(&rows)).unwrap();
+            original.set("message", Value::from(vec![jsobj! {"data" => "\u{EF01}COLDSTORAGE\u{EF01}fixture"}]));
+            let mut read = original.clone();
+            assert!(state.db.restore_cold_chat(&mut read));
+            assert!(state.db.restore_cold_chat(&mut original));
+            // Make the two restore timestamps differ even on a fast machine.
+            read.set("lastDate", Value::Num(1.0));
+            assert_eq!(chat_edit_version(&read), chat_edit_version(&original));
+            let base = delta_base(&headers).unwrap();
+            let edits = ChatEdits::parse(&headers, "c0-0", &patch, &base).unwrap();
+            assert!(matches!(edits.apply("c0-0", &original, &mut patch, &base), EditResult::Applied));
+        });
+        drop(rt);
     }
 
     #[test]

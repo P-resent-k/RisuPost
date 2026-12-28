@@ -12,6 +12,14 @@
 // full transfer — never a wrong merge.
 
 export function canon(value: unknown): string {
+    return canonical(value)
+}
+
+// Legacy deltas omit null object fields. Sparse saves must distinguish
+// explicit clearing from removal, even in nested fields on other rows.
+// Detect these during the existing scan so that only rows with such fields
+// need a second fingerprint.
+function canonical(value: unknown, nulls?: { found: boolean } | true): string {
     if (value === null || value === undefined) return 'null';
     const type = typeof value;
     if (type === 'string') return JSON.stringify(value);
@@ -20,7 +28,7 @@ export function canon(value: unknown): string {
     if (type === 'bigint') return `"${(value as bigint).toString()}n"`;
     if (Array.isArray(value)) {
         let out = '[';
-        for (let i = 0; i < value.length; i++) out += (i ? ',' : '') + canon(value[i]);
+        for (let i = 0; i < value.length; i++) out += (i ? ',' : '') + canonical(value[i], nulls);
         return out + ']';
     }
     if (ArrayBuffer.isView(value)) {
@@ -37,8 +45,12 @@ export function canon(value: unknown): string {
         let first = true;
         for (const key of keys) {
             const v = record[key];
-            if (v === undefined || v === null || typeof v === 'function') continue;
-            out += (first ? '' : ',') + JSON.stringify(key) + ':' + canon(v);
+            if (v === undefined || typeof v === 'function') continue;
+            if (v === null && nulls !== true) {
+                if (nulls) nulls.found = true
+                continue
+            }
+            out += (first ? '' : ',') + JSON.stringify(key) + ':' + canonical(v, nulls);
             first = false;
         }
         return out + '}';
@@ -61,6 +73,16 @@ export function hash64(str: string): string {
 
 export function messageFingerprint(message: unknown): string {
     return hash64(canon(message));
+}
+
+export function createFingerprintReader() {
+    const nulls = { found: false }
+    return (message: unknown) => {
+        nulls.found = false
+        const fingerprint = hash64(canonical(message, nulls))
+        const nullFingerprint = nulls.found ? hash64(canonical(message, true)) : ''
+        return { fingerprint, nullFingerprint }
+    }
 }
 
 export function messageFingerprints(messages: readonly unknown[]): string[] {
@@ -110,24 +132,25 @@ function stillMatches(value: object, shape: Shape): boolean {
 }
 
 export function createMessageFingerprinter() {
-    const known = new WeakMap<object, { shape: Shape, fingerprint: string }>()
-    return (messages: readonly unknown[]) => {
+    const known = new WeakMap<object, { shape: Shape, fingerprint: string, nullFingerprint: string }>()
+    const detailsFor = createFingerprintReader()
+    function read(row: unknown) {
+        if (typeof row !== 'object' || !row || (row as { data?: string }).data?.length < 256) {
+            return detailsFor(row)
+        }
+        const cached = known.get(row)
+        if (cached && stillMatches(row, cached.shape)) return cached
+        const shape = rememberShape(row, { left: 64 })
+        const details = detailsFor(row)
+        if (shape) known.set(row, { shape, ...details })
+        else known.delete(row)
+        return details
+    }
+    return (messages: readonly unknown[], nulls?: Map<number, string>) => {
         const result = new Array<string>(messages.length)
         for (let i = 0; i < messages.length; i++) {
-            const row = messages[i]
-            if (typeof row !== 'object' || !row || (row as { data?: string }).data?.length < 256) {
-                result[i] = messageFingerprint(row)
-                continue
-            }
-            const cached = known.get(row)
-            if (cached && stillMatches(row, cached.shape)) {
-                result[i] = cached.fingerprint
-                continue
-            }
-            const shape = rememberShape(row, { left: 64 })
-            const fingerprint = messageFingerprint(row)
-            if (shape) known.set(row, { shape, fingerprint })
-            else known.delete(row)
+            const { fingerprint, nullFingerprint } = read(messages[i])
+            if (nullFingerprint) nulls?.set(i, nullFingerprint)
             result[i] = fingerprint
         }
         return result
@@ -136,8 +159,12 @@ export function createMessageFingerprinter() {
 
 // Fingerprint of the first `count` messages (count included, so a shorter
 // prefix can never collide with a longer one).
-export function prefixFingerprint(fingerprints: readonly string[], count: number): string {
-    return hash64(`${count}|` + fingerprints.slice(0, count).join(''));
+export function prefixFingerprint(fingerprints: readonly string[], count: number, nulls?: ReadonlyMap<number, string>): string {
+    const prefix = fingerprints.slice(0, count)
+    if (nulls?.size) {
+        for (const [i, fp] of nulls) if (i < count) prefix[i] = fp
+    }
+    return hash64(`${count}|` + prefix.join(''));
 }
 
 

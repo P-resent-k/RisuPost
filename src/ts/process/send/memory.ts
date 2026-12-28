@@ -23,6 +23,13 @@ export async function sendMemory(ctx: SendContext): Promise<boolean | undefined>
     const offset = original.length - costs.length
     let dropped = 0
     let keptPrefix = 0
+    const inlays = ctx.historyInlays
+    ctx.historyInlays = undefined
+    // A preset may have been enabled while the plain history was collected.
+    // Never expose a partially populated message to another consumer.
+    if (preset && inlays) {
+        while (inlays.hasRowFrom(0)) await ctx.owned(inlays.loadLatest(ctx))
+    }
     if (preset?.canon?.source === 'hypaV3') {
         ctx.stageTimings.stage1Duration = Date.now() - ctx.stageTimings.stage1Start
         setGenerationStage(ctx.genKey, 2)
@@ -74,7 +81,18 @@ export async function sendMemory(ctx: SendContext): Promise<boolean | undefined>
     }
     else{
         ctx.stageTimings.stage1Duration = Date.now() - ctx.stageTimings.stage1Start
-        while(ctx.currentTokens > ctx.maxContextTokens){
+        // Unread images contribute zero so far. If this lower bound is
+        // already over budget the oldest row must go, whatever its images
+        // cost. Otherwise price the newest remaining attachment row using
+        // the actual bodies and check again. Include the last row even for
+        // the error below so its required-token count stays exact.
+        while(true){
+            const overBudget = ctx.currentTokens > ctx.maxContextTokens
+            if (inlays?.hasRowFrom(dropped) && (!overBudget || original.length - dropped <= 1)) {
+                await ctx.owned(inlays.loadLatest(ctx))
+                continue
+            }
+            if (!overBudget) break
             if(original.length - dropped <= 1){
                 // Spell out the budget: most reports of this error are a stray
                 // max-response (e.g. 65535 from an imported prompt preset) or
@@ -88,6 +106,8 @@ export async function sendMemory(ctx: SendContext): Promise<boolean | undefined>
             ctx.currentTokens -= costs[dropped - offset] ?? await ctx.owned(ctx.tokenizer.tokenizeChat(original[dropped]))
             dropped++
         }
+        // Deferred reads are still part of preparation in the timing report.
+        if (inlays) ctx.stageTimings.stage1Duration = Date.now() - ctx.stageTimings.stage1Start
         const start = mode ? recallStart(costs, mode) : 0
         if (start > Math.max(0, dropped - offset)) {
             // A soft history limit must not discard examples or the greeting.

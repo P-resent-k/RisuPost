@@ -13,6 +13,7 @@ import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./databaseDefaults"
+import type { ChatFetchResult, ChatSaveBase, ChatSaveResult } from "./chatDeltaSync"
 import type { PatchServerTimings } from "./saveMetrics"
 import { newStorageFormatErrorFrom } from "./newStorageFormat"
 
@@ -514,11 +515,11 @@ export class NodeStorage{
     }
 
     // A half-open remote link (a phone on Tailscale that silently dropped)
-    // leaves a fetch hanging forever. For the idempotent GETs on the chat
-    // entry path, give the server this long to send response headers, then
+    // leaves a fetch hanging forever. For idempotent GETs and verified
+    // chat replacements, give the server this long to send headers, then
     // abort and try once more. The body is deliberately not limited: once
     // headers arrive the link is alive, and a large chat may take a while.
-    private async authFetchGetWithFirstByteTimeout(
+    private async authFetchWithFirstByteTimeout(
         input: RequestInfo | URL,
         init: RequestInit = {},
         timeoutMs = FIRST_BYTE_TIMEOUT_MS,
@@ -1043,7 +1044,7 @@ export class NodeStorage{
         if (descriptor?.version != null) params.set('v', String(descriptor.version))
         const query = params.toString()
         for (let attempt = 0; attempt < 2; attempt++) {
-            const da = await this.authFetchGetWithFirstByteTimeout(`/api/asset-manifests/${encodeURIComponent(manifestId)}${query ? `?${query}` : ''}`)
+            const da = await this.authFetchWithFirstByteTimeout(`/api/asset-manifests/${encodeURIComponent(manifestId)}${query ? `?${query}` : ''}`)
             if (da.ok) return await da.json()
             if (da.status !== 404 || !descriptor?.ownerKind || !descriptor.ownerId || attempt > 0) {
                 throw new Error(`asset manifest read error: ${da.status}`)
@@ -1735,16 +1736,20 @@ export class NodeStorage{
      * answers with only the messages after it when the prefix verifies —
      * `deltaBase` is then set and `chat.message` holds just the rest.
      */
-    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{ chat: any, deltaBase: number | null } | null> {
+    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null, discardPrefix?: () => void): Promise<ChatFetchResult> {
         const headers: Record<string, string> = { 'x-chat-id': chatId }
         if (base) {
             headers['x-chat-base-count'] = String(base.count)
             headers['x-chat-base-fp'] = base.fp
+            headers['x-chat-base-exact'] = '1'
         }
-        const da = await this.authFetchGetWithFirstByteTimeout(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, { headers })
+        const da = await this.authFetchWithFirstByteTimeout(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, { headers })
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const deltaHeader = da.headers.get('x-chat-delta-base')
+        // Stop verifying the old copy as soon as headers rule out reuse,
+        // even while a multi-megabyte full body is still downloading.
+        if (deltaHeader === null || deltaHeader !== String(base?.count)) discardPrefix?.()
         if (deltaHeader !== null && (!base || deltaHeader !== String(base.count))) {
             // A partial body cannot be used as a full chat. Retry once
             // without a prefix, then surface a protocol error to hydration.
@@ -1754,16 +1759,31 @@ export class NodeStorage{
         }
         const deltaBase = deltaHeader === null ? null : base!.count
         const buffer = new Uint8Array(await da.arrayBuffer())
-        return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
+        const raw = await decodeRisuSave(buffer)
+        // Normalization would turn a missing message array into an empty
+        // conversation. A damaged response must never establish a baseline.
+        if (raw?.id !== chatId || !Array.isArray(raw.message) || raw._placeholder) {
+            if (deltaBase !== null) {
+                discardPrefix?.()
+                return this.fetchChatContentDelta(chaId, chatIndex, chatId, null)
+            }
+            throw new Error('Invalid chat response')
+        }
+        // normalizeChat assigns IDs to old messages. The server does not
+        // have those IDs yet, so first let a regular save establish them.
+        const version = chatEditVersion(da)
+        const canEdit = version && raw.message.every((m: any) => m?.chatId)
+        return { chat: normalizeChat(raw), deltaBase, ...(canEdit ? { editVersion: version } : {}) }
     }
 
     /**
      * Save a chat, optionally as a delta: `base` names the prefix the server
      * already holds and `chat.message` carries only the messages after it.
      * The body is gzipped when the browser can. Returns 'base-mismatch' when
-     * the server could not verify the prefix (the caller then saves in full).
+     * the server could not verify the prefix. Sparse edits are PATCH only:
+     * an older POST handler must never interpret replacements as a tail.
      */
-    async saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'> {
+    async saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: ChatSaveBase | null): Promise<ChatSaveResult> {
         const encoded = encodeRisuSaveLegacy(chat)
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
@@ -1772,20 +1792,34 @@ export class NodeStorage{
         if (base) {
             headers['x-chat-base-count'] = String(base.count)
             headers['x-chat-base-fp'] = base.fp
+            if (base.edits) {
+                headers['x-chat-edit-v1'] = base.edits.version
+                headers['x-chat-edit-positions'] = base.edits.positions.join(',')
+                headers['x-chat-edit-result-fp'] = base.edits.resultFp
+            }
         }
         const gzipped = await gzipForUpload(encoded)
         if (gzipped) headers['content-encoding'] = 'gzip'
-        const da = await this.authFetch(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, {
-            method: 'POST',
+        const path = `/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`
+        const init: RequestInit = {
+            method: base?.edits ? 'PATCH' : 'POST',
             headers,
             body: (gzipped ?? encoded) as BodyInit,
-        })
+        }
+        // A timed-out edit may have reached the server. Retry the identical
+        // request, whose complete expected result the server can recognize.
+        const da = base?.edits ? await this.authFetchWithFirstByteTimeout(path, init) : await this.authFetch(path, init)
+        if (base?.edits && (da.status === 405 || (da.status === 404 && await unsupportedChatEditRoute(da, path)))) {
+            return 'unsupported'
+        }
         if (base && da.status === 409) {
             const body = await da.json().catch(() => ({})) as { code?: string }
             if (body?.code === 'CHAT_DELTA_BASE_MISMATCH') return 'base-mismatch'
         }
         if (da.status < 200 || da.status >= 300) throw new Error(`saveChatContent error: ${da.status}`)
-        return 'ok'
+        const version = chatEditVersion(da)
+        if (base?.edits && !version) throw new Error('Missing acknowledgement for chat edits')
+        return version ? { editVersion: version } : 'ok'
     }
 
     async saveChatContent(chaId: string, chatIndex: number, chatId: string, chat: any): Promise<void> {
@@ -2010,6 +2044,20 @@ export class CharacterArchiveError extends Error {
 // through the stream. The server's express.raw() inflates Content-Encoding
 // gzip transparently, and old servers never see this header from old code.
 const GZIP_MIN_BYTES = 8 * 1024
+
+function chatEditVersion(response: Response): string | undefined {
+    const version = response.headers.get('x-chat-edit-v1')
+    return version && /^[a-f0-9]{64}$/.test(version) ? version : undefined
+}
+
+// Older RisuPost servers route an unknown method to the Express HTML 404
+// handler. A missing room, an unrelated route or a JSON 404 is not consent
+// to retry the same edit as an ordinary save.
+async function unsupportedChatEditRoute(response: Response, path: string) {
+    if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/html') return false
+    const html = await response.text()
+    return html.includes(`<pre>Cannot PATCH ${path.replaceAll("'", '&#39;')}</pre>`)
+}
 
 async function gzipForUpload(bytes: Uint8Array): Promise<Uint8Array | null> {
     if (bytes.byteLength < GZIP_MIN_BYTES || typeof CompressionStream === 'undefined') return null

@@ -467,6 +467,19 @@ describe('G17 send pipeline (real sendChat, recording request layer)', () => {
         await expect(pretty(normalize(indexModule.previewFormated))).toMatchFileSnapshot(`${SNAP}preview-formated.json`)
     })
 
+    test('the prompt inspector releases its own preview so the same chat can be measured twice', async () => {
+        const { runPromptDryRun } = await import('../debug/promptInspector.svelte')
+        const key = pin.shownChatGenKey()
+        for (let n = 0; n < 2; n++) {
+            expect(await runPromptDryRun()).toBe(true)
+            expect(gs.isChatGenerating(key)).toBe(false)
+        }
+        expect(h.requests).toEqual([])
+        gs.startGeneration(key, 'live-send')
+        expect(await runPromptDryRun()).toBe(false)
+        expect(get(gs.generationStates).get(key)?.generationId).toBe('live-send')
+    })
+
     test('Stop mid-stream: the partial reply is kept and post-processed, send returns false', async () => {
         stores.DBState.db.streamingDisplayOptimizationMode = 'off'
         h.responses = [stream(['Partial rep'], { hold: true })]

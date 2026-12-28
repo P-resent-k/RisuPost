@@ -61,7 +61,9 @@ export function registerArraysCBS(arg: CBSRegisterArg) {
                         return 'null'
                     }
                 }
-                return current
+                // JSON values are data, never the matcher's { text, var }
+                // control result. This also keeps a compat WASM retry safe.
+                return typeof current === 'object' ? JSON.stringify(current) : String(current)
             } catch (error) {
                 return 'null'
             }

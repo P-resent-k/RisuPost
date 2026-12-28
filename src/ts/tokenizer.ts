@@ -1,4 +1,5 @@
 import type { Tiktoken } from "@dqbd/tiktoken";
+import { performanceFeatures } from './performanceOptions'
 import type { Tokenizer } from "@mlc-ai/web-tokenizers";
 import { type character, type Chat, getShownCharacter, getDatabase } from "./storage/database.svelte";
 import type { MultiModal, OpenAIChat } from "./process/index.svelte";
@@ -22,9 +23,25 @@ const encodeCache = new WeightedCache<number[] | Uint32Array | Int32Array>(
 // Most callers need a number, not a retained token array. Exact text keys
 // avoid collisions; WeightedCache also charges the UTF-16 key against RAM.
 const counts = new WeightedCache<number>((isMobile ? 2 : 6) * 1024 * 1024, 6000, () => 8)
+// A scan longer than the LRU evicts its own next hits. Keep one generation
+// of *existing source strings*, without concatenated vocabulary prefixes or
+// token arrays. Keying by the exact string also works when a start trigger
+// clones a chat or two messages have the same id. Never retain transformed
+// text (which can be a very large, freshly generated string).
+type HistoryCounts = {
+    room: string
+    scope: string
+    previous?: Map<string, number>
+    current: Map<string, number>
+    chars: number
+}
+const HISTORY_MAX_ENTRIES = 12_000
+const HISTORY_MAX_CHARS = 6 * 1024 * 1024
+let histories = new WeakMap<object, HistoryCounts>()
 registerMemoryTrimHook(() => {
     counts.clear()
     encodeCache.clear()
+    histories = new WeakMap()
 })
 
 function getHash(
@@ -96,30 +113,29 @@ export async function encode(data:string, modelId?:string):Promise<(number[]|Uin
     return encodeOrCount(data, modelId, false)
 }
 
-function encodeOrCount(data: string, modelId: string | undefined, onlyCount: true): Promise<number>
-function encodeOrCount(data: string, modelId: string | undefined, onlyCount: false): Promise<number[] | Uint32Array | Int32Array>
-async function encodeOrCount(data: string, modelId: string | undefined, onlyCount: boolean) {
-    const db = getDatabase();
-    const aiModel = modelId || pinnedMainModel() || db.aiModel;
-    const modelInfo = getModelInfo(aiModel);
-    const pluginTokenizer = pluginV2.providerOptions.get(db.currentPluginProvider)?.tokenizer ?? "none";
-
-    let cacheKey = ''
+function resolveEncoding(modelId?: string) {
+    const db = getDatabase()
+    const aiModel = modelId || pinnedMainModel() || db.aiModel
+    const modelInfo = getModelInfo(aiModel)
+    const pluginTokenizer = pluginV2.providerOptions.get(db.currentPluginProvider)?.tokenizer ?? 'none'
     // A loaded local model or custom plugin can change without a new id.
-    // The remote counter has a separate success-only cache below, so its
-    // temporary offline fallback is not memoized as a real provider count.
-    if (db.useTokenizerCaching && modelInfo.tokenizer !== LLMTokenizer.Local &&
-        !(aiModel === 'custom' && pluginTokenizer === 'custom') &&
-        !(modelInfo.tokenizer === LLMTokenizer.GoogleCloud && db.googleClaudeTokenizing)) {
-        cacheKey = getHash(
-            data,
-            aiModel,
-            db.customTokenizer,
-            db.currentPluginProvider,
-            db.googleClaudeTokenizing,
-            modelInfo,
-            pluginTokenizer
-        );
+    // Remote counters have a separate success-only cache; their temporary
+    // offline fallback must never enter either local count table.
+    const uncached = !db.useTokenizerCaching || modelInfo.tokenizer === LLMTokenizer.Local ||
+        (aiModel === 'custom' && pluginTokenizer === 'custom') ||
+        (modelInfo.tokenizer === LLMTokenizer.GoogleCloud && db.googleClaudeTokenizing)
+    const scope = uncached ? '' : getHash('', aiModel, db.customTokenizer, db.currentPluginProvider,
+        db.googleClaudeTokenizing, modelInfo, pluginTokenizer)
+    return { db, aiModel, modelInfo, pluginTokenizer, scope }
+}
+
+type Encoding = ReturnType<typeof resolveEncoding>
+function encodeOrCount(data: string, modelId: string | undefined, onlyCount: true, resolved?: Encoding): Promise<number>
+function encodeOrCount(data: string, modelId: string | undefined, onlyCount: false): Promise<number[] | Uint32Array | Int32Array>
+async function encodeOrCount(data: string, modelId: string | undefined, onlyCount: boolean, resolved?: Encoding) {
+    const { db, aiModel, modelInfo, pluginTokenizer, scope } = resolved ?? resolveEncoding(modelId)
+    const cacheKey = scope && scope + data
+    if (cacheKey) {
         if (onlyCount) {
             const count = counts.get(cacheKey)
             if (count !== undefined) return count
@@ -440,13 +456,47 @@ export class ChatTokenizer {
     // `modelId`: the classic model the counted prompt is sent to; defaults to
     // the global db.aiModel inside encode.
     constructor(chatAdditionalTokens:number, useName:'name'|'noName', modelId?:string,
-        private presetTokenizer?: RegistryTokenizer, private presetVision?: boolean){
+        private presetTokenizer?: RegistryTokenizer, private imageInput?: boolean){
         this.chatAdditionalTokens = chatAdditionalTokens
         this.useName = useName
         this.modelId = modelId
     }
-    private async count(text: string) {
-        if (!this.presetTokenizer) return encodeOrCount(text, this.modelId, true)
+
+    private historyScope() {
+        if (!this.presetTokenizer) return resolveEncoding(this.modelId).scope
+        const db = getDatabase()
+        if (!db.useTokenizerCaching) return ''
+        const model = this.modelId || pinnedMainModel() || db.aiModel
+        return 'preset:' + this.presetTokenizer + ':' + model
+    }
+
+    beginHistory(owner: object, room: string | undefined, length: number) {
+        const old = histories.get(owner)
+        // Only the last active chat. Older sends completing after a trim or
+        // a room change can fill only their own, now detached, table.
+        histories = new WeakMap()
+        if (!performanceFeatures.historyTokens || !owner || !room || length < 256) return
+        const scope = this.historyScope()
+        if (!scope) return
+        // Publish only a complete pass. Stopping partway through a scan
+        // should not replace a full reusable history with its first few rows.
+        const previous = old?.room === room && old.scope === scope ? old : undefined
+        if (previous) histories.set(owner, previous)
+        histories.set(this, {
+            room, scope, previous: previous?.current ?? new Map(),
+            current: new Map(), chars: 0,
+        })
+    }
+
+    endHistory(owner: object) {
+        const table = histories.get(this)
+        if (!table) return
+        table.previous = undefined
+        histories.set(owner, table)
+    }
+
+    private async count(text: string, resolved?: Encoding) {
+        if (!this.presetTokenizer) return encodeOrCount(text, this.modelId, true, resolved)
         const key = getDatabase().useTokenizerCaching ? 'preset:' + this.presetTokenizer + ':' + text : ''
         const cached = key ? counts.get(key) : undefined
         if (cached !== undefined) return cached
@@ -457,8 +507,28 @@ export class ChatTokenizer {
 
     async tokenizeChat(data:OpenAIChat, args:{
         countThoughts?:boolean,
+        historySource?: string,
     } = {}) {
-        let encoded = (await this.count(data.content)) + this.chatAdditionalTokens
+        const text = data.content
+        let history = histories.get(this)
+        // Resolving a classic model can clone its descriptor. Do that once,
+        // even when a miss has to continue into the ordinary counter.
+        const resolved = history && !this.presetTokenizer ? resolveEncoding(this.modelId) : undefined
+        if (history && history.scope !== (resolved?.scope ?? this.historyScope())) {
+            histories = new WeakMap()
+            history = undefined
+        }
+        // During collection only cache unchanged source text. The final
+        // budget recheck can also hit, but only with an exact text match.
+        if (history?.previous && (typeof text !== 'string' || text !== args.historySource)) history = undefined
+        const current = history?.current.get(text)
+        const body = current ?? history?.previous?.get(text) ?? await this.count(text, resolved)
+        if (history?.previous && current === undefined &&
+            history.current.size < HISTORY_MAX_ENTRIES && history.chars + text.length <= HISTORY_MAX_CHARS) {
+            history.current.set(args.historySource!, body)
+            history.chars += text.length
+        }
+        let encoded = body + this.chatAdditionalTokens
         if(data.name && this.useName ==='name'){
             encoded += (await this.count(data.name)) + 1
         }
@@ -482,9 +552,17 @@ export class ChatTokenizer {
         return encoded
     }
 
+    // Share one decision between prompt collection, deferred image reads
+    // and the final budget check. A preset's explicit false is authoritative.
+    get supportsImageInput(): boolean {
+        // Standalone counters without a bound model follow the live selection.
+        if (!this.modelId) return this.imageInput ?? supportsInlayImage()
+        return this.imageInput ??= supportsInlayImage(this.modelId)
+    }
+
     tokenizeMultiModal(data:MultiModal){
         const db = getDatabase()
-        if(!(this.presetVision ?? supportsInlayImage())){
+        if(!this.supportsImageInput){
             return this.chatAdditionalTokens
         }
         if(db.gptVisionQuality === 'low'){
@@ -492,8 +570,10 @@ export class ChatTokenizer {
         }
 
         let encoded = this.chatAdditionalTokens
-        let height = data.height ?? 0
-        let width = data.width ?? 0
+        // A missing or damaged dimension cannot provide negative tokens.
+        // History trimming relies on every attachment having nonnegative cost.
+        let height = Number.isFinite(data.height) && data.height > 0 ? data.height : 0
+        let width = Number.isFinite(data.width) && data.width > 0 ? data.width : 0
 
         // Preserve the aspect ratio before clamping the shorter side.
         const short = Math.min(width, height)
