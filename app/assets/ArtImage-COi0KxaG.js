@@ -1,1 +1,0 @@
-export{t as default}from"./ArtImage-C-Fjr4Fs.js";
