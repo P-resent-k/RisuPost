@@ -30,6 +30,9 @@ pub(super) struct Retry {
     pub stopped: Option<Value>,
     quiet: bool,
     quiet_attempt: usize,
+    // Set only by an authenticated recovery probe. The next selected
+    // comparison consumes it, even when that comparison also fails.
+    pub(super) recovered: bool,
     next_quiet_at: Option<Instant>,
     /// Set when a lightweight probe or inbound contact releases a quiet peer
     /// for one real pass without discarding its quiet backoff progress.
@@ -47,6 +50,7 @@ impl Retry {
             stopped: None,
             quiet: false,
             quiet_attempt: 0,
+            recovered: false,
             next_quiet_at: None,
             pass_pending_since: None,
             last_inbound_wake: None,
@@ -148,6 +152,7 @@ impl Retry {
 
     pub(super) fn clear_quiet_cooldown(&mut self) {
         self.quiet = false;
+        self.recovered = false;
         self.quiet_attempt = 0;
         self.next_quiet_at = None;
         self.pass_pending_since = None;
@@ -280,47 +285,37 @@ impl Sync {
         let _ = self.start_recovery(id, remote, None, Some(stopped));
     }
 
-    /// Schedule quiet low-cost rediscovery without spinning the fast reconnect
-    /// banner (used for initial offline, post-exhaustion, or `OTHER_DEVICE`).
-    pub(super) fn schedule_quiet_recovery(&self, id: &str, stopped: Option<Value>) {
+    /// An earlier /version can finish LAN discovery after the independent
+    /// watch recovery has verified the new route. Check under the same lock
+    /// that installs the cooldown so the old result cannot postpone that pass.
+    /// Returns true only if a newly authenticated comparison is already due.
+    pub(super) fn retry_offline_pass(&self, id: &str, peer: &Value, other_device: bool) -> bool {
         let override_ms = self.quiet_retry_override_ms();
         let mut v = self.vol.lock_or_recover();
         if v.reconnecting.contains_key(id) {
-            if let Some(at) = stopped {
-                v.retries.entry(id.to_owned()).or_insert_with(Retry::new).stopped = Some(at);
-            }
-            return;
+            return false;
         }
-        let retry = v.retries.entry(id.to_owned()).or_insert_with(Retry::new);
-        if stopped.is_some() {
-            retry.stopped = stopped;
+        if v.retries.get(id).is_some_and(|r| r.recovered) {
+            return true;
         }
-        retry.schedule_quiet(Instant::now(), override_ms);
-        drop(v);
-        self.notify_quiet();
-    }
-
-    /// Called by `passes.rs` when an offline pass finishes (after any immediate
-    /// relocation check): previously live watches run fast recovery, while
-    /// initial offline or `OTHER_DEVICE` go straight to quiet rediscovery.
-    pub(super) fn retry_offline_pass(&self, id: &str, peer: &Value, other_device: bool) {
-        let has_live_watch = self.vol.lock_or_recover().watching.contains_key(id);
-        if has_live_watch && !other_device {
+        if v.watching.contains_key(id) && !other_device {
+            drop(v);
             let url = peer.get("url").as_str().unwrap_or("");
             self.retry_link(id, self.remote_for(peer, url), None);
         } else {
-            self.schedule_quiet_recovery(id, None);
+            v.retries.entry(id.to_owned()).or_insert_with(Retry::new)
+                .schedule_quiet(Instant::now(), override_ms);
+            drop(v);
+            self.notify_quiet();
         }
+        false
     }
 
     fn start_recovery(&self, id: &str, remote: Remote, watcher: Option<tokio::task::Id>, stopped: Option<Value>) -> bool {
         if self.state.stopping.load(SeqCst) || self.locked() {
             return true;
         }
-        if self.updating() {
-            self.schedule_quiet_recovery(id, stopped);
-            return true;
-        }
+        let updating = self.updating();
         let delays = self.retry_delays_ms();
         let quiet_override = self.quiet_retry_override_ms();
         let mut v = self.vol.lock_or_recover();
@@ -328,7 +323,14 @@ impl Sync {
         if watcher.is_some() && v.has_active_transfer(id) {
             return false;
         }
-        if v.offline_halted {
+        // A second failure must not arm a quiet timer over a live recovery.
+        if v.reconnecting.contains_key(id) {
+            if let Some(at) = stopped {
+                v.retries.entry(id.to_owned()).or_insert_with(Retry::new).stopped = Some(at);
+            }
+            return true;
+        }
+        if updating || v.offline_halted {
             let retry = v.retries.entry(id.to_owned()).or_insert_with(Retry::new);
             if stopped.is_some() {
                 retry.stopped = stopped;
@@ -353,16 +355,12 @@ impl Sync {
             self.notify_quiet();
             return true;
         }
-        let busy = v.reconnecting.contains_key(id);
         let retry = v.retries.entry(id.to_owned()).or_insert_with(Retry::new);
-        if !busy && !retry.quiet && retry.attempt < delays.len() && retry.started.elapsed() >= Duration::from_secs(60) {
+        if !retry.quiet && retry.attempt < delays.len() && retry.started.elapsed() >= Duration::from_secs(60) {
             *retry = Retry::new();
         }
         if stopped.is_some() {
             retry.stopped = stopped;
-        }
-        if busy {
-            return true;
         }
         // Once the 4 fast attempts have been spent (or the peer is already in
         // quiet mode), stay on the low-cost quiet backoff schedule instead of
@@ -518,6 +516,7 @@ impl Sync {
                 if reached {
                     if let Some(r) = v.retries.get_mut(&pid) {
                         r.clear_quiet_cooldown();
+                        r.recovered = true;
                     }
                     wake_pass = !v.offline_halted;
                 } else if schedule_quiet_on_exit {
@@ -770,6 +769,7 @@ impl Sync {
                             let mut v = self.vol.lock_or_recover();
                             if let Some(r) = v.retries.get_mut(&pid) {
                                 r.release_quiet_for_pass(Instant::now());
+                                r.recovered = true;
                             }
                         }
                         any_reached = true;

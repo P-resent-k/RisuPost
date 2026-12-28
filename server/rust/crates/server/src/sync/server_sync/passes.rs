@@ -367,7 +367,11 @@ impl Sync {
                 let stopped = self.vol.lock_or_recover().progress.clone()
                     .filter(|p| p.get("peerId").as_str() == Some(&id));
                 let transient_gateway = matches!(error.status, Some(408 | 502 | 503 | 504));
-                if offline && !relocated && stopped.is_none() {
+                // An existing recovery already checks every known route and
+                // performs LAN discovery. Do not race a second UDP timeout.
+                if offline && !relocated && stopped.is_none()
+                    && !self.vol.lock_or_recover().reconnecting.contains_key(&id)
+                {
                     if let Some(moved) = self.relocate(&reached).await {
                         self.clear_progress(&id);
                         return Box::pin(self.sync_peer(moved, true)).await;
@@ -382,7 +386,12 @@ impl Sync {
                 } else if offline || transient_gateway {
                     // A gateway may answer /version before we have a progress
                     // record. Retain its status code and retry the comparison.
-                    self.retry_offline_pass(&id, &reached, error.code.as_deref() == Some("OTHER_DEVICE"));
+                    if self.retry_offline_pass(&id, &reached, error.code.as_deref() == Some("OTHER_DEVICE")) {
+                        // A newer authenticated probe won while this failure
+                        // was pending. Only a fresh full pass can claim success.
+                        self.pass_wake.notify_one();
+                        return Ok(None);
+                    }
                 } else {
                     let mut v = self.vol.lock_or_recover();
                     if let Some(task) = v.reconnecting.remove(&id) {
@@ -825,6 +834,9 @@ impl Sync {
                                 if let Some(r) = v.retries.get_mut(pid.as_str()) {
                                     r.clear_quiet_cooldown();
                                 }
+                            }
+                            if let Some(retry) = v.retries.get_mut(pid.as_str()) {
+                                retry.recovered = false;
                             }
                             chosen.push((pid.clone(), peer.clone()));
                         }

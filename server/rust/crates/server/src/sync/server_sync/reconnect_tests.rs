@@ -783,6 +783,39 @@ async fn reconnect_offline_diagnostic_error_is_preserved_and_sanitized() {
 }
 
 #[tokio::test]
+async fn reconnect_late_offline_result_cannot_delay_an_authenticated_recovery() {
+    // Model the ordering when /watch and a simultaneous /version both
+    // disconnect. The watch probe wins while the old pass is in LAN discovery.
+    let ts = new_test_sync("late-offline", &[
+        ("POCKETRISU_SYNC_RETRY_DELAYS_MS", "10,20,30,40"),
+        ("POCKETRISU_SYNC_QUIET_RETRY_MS", "60000"),
+    ]);
+    let srv = spawn_mock_peer("back", "token", true).await;
+    let peer = save_test_peer(&ts.sync, "back", &srv.url, &[], "token");
+    let watch = tokio::spawn(std::future::pending::<()>());
+    {
+        let mut v = ts.sync.vol.lock_or_recover();
+        v.watching.insert("back".into(), (srv.url.clone(), "token".into(), watch.abort_handle()));
+        v.status.insert("back".into(), jsobj! {"state" => "idle"});
+    }
+    assert!(ts.sync.retry_link("back", ts.sync.remote_for(&peer, &srv.url), Some(watch.id())));
+    tokio::time::timeout(Duration::from_secs(3), ts.sync.pass_wake.notified()).await.unwrap();
+    watch.abort();
+    // The old /version failure is delivered *after* a successful revision
+    // probe but before the notified pass can acquire the single-flight slot.
+    ts.sync.retry_offline_pass("back", &peer, false);
+    {
+        let v = ts.sync.vol.lock_or_recover();
+        assert!(!v.retries["back"].quiet_cooling_down(Instant::now()));
+        assert_eq!(v.status["back"].get("state").as_str(), Some("offline"));
+    }
+    ts.sync.sync_background().await;
+    let v = ts.sync.vol.lock_or_recover();
+    assert_eq!(v.status["back"].get("state").as_str(), Some("paused")); // real full /version
+    assert!(!v.retries.contains_key("back"));
+}
+
+#[tokio::test]
 async fn reconnect_does_not_fake_connected_when_probe_succeeds_but_full_version_fails() {
     let ts = new_test_sync("nofake", &[("POCKETRISU_SYNC_PROBE_TIMEOUT_MS", "500")]);
     let peer_srv = spawn_mock_peer("peer-flaky", "tok-flaky", true).await;
