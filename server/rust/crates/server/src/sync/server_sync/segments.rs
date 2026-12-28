@@ -371,7 +371,7 @@ pub(super) async fn handle_read(
                     let Some(known) = cache_get_hash(&lb.save_dir, kind, &name, &stamp) else {
                         // A restart or cache eviction loses the head. A multi-GiB
                         // rehash here can exceed the chunk timeout several times.
-                        return Ok(Err(json_resp(409, jsobj! {"error" => "Refresh file identity", "code" => "SYNC_SEGMENT_REHEAD"})));
+                        return Err("SYNC_SEGMENT_REHEAD".into());
                     };
                     if known != expected_sha256 {
                         return Ok(Err(source_changed_resp()));
@@ -379,16 +379,28 @@ pub(super) async fn handle_read(
                     Ok(Ok(data))
                 })
                 .await;
+            let slot = StagingStore::slot_id(Direction::Pull, &did, kind, &name_for_ticket);
+            let failed = |response| {
+                s.vol.lock_or_recover().activity.interrupt_segment(&slot);
+                response
+            };
             let data = match read_res {
                 Ok(Ok(d)) => d,
-                Ok(Err(resp)) => return resp,
-                Err(e) if e == "SYNC_SEGMENT_SOURCE_CHANGED" => return source_changed_resp(),
-                Err(e) => return err_resp(e),
+                Err(e) if e == "SYNC_SEGMENT_REHEAD" => return json_resp(409, jsobj! {"error" => "Refresh file identity", "code" => "SYNC_SEGMENT_REHEAD"}),
+                Ok(Err(resp)) => return failed(resp),
+                Err(e) if e == "SYNC_SEGMENT_SOURCE_CHANGED" => return failed(source_changed_resp()),
+                Err(e) => return failed(err_resp(e)),
             };
-            let ticket = if offset == 0 {
-                Some(s.track(&did, activity::Flow::Send, activity::Batch::file_request(kind, &[name_for_ticket]), false))
+            // A lost final response may already have been fully served. Keep
+            // that same history entry; a fresh request starting at zero is new.
+            let last = offset + want as u64 == expected_size;
+            let ticket = if last && offset > 0 && s.vol.lock_or_recover().activity.provided_segment(&slot, &sha_for_reply) {
+                activity::Ticket::default()
             } else {
-                None
+                s.track_segment(
+                    &did, activity::Flow::Send, activity::Batch::segment(kind, &name_for_ticket, expected_size),
+                    &slot, &sha_for_reply, &meter,
+                )
             };
             let packed_res = tokio::task::spawn_blocking(move || {
                 let chunk_sha = hex::encode(Sha256::digest(&data));
@@ -407,12 +419,27 @@ pub(super) async fn handle_read(
                 Ok(b) => b,
                 Err(e) => return err_resp(e.to_string()),
             };
-            if let Some(t) = ticket {
-                t.finish("provided");
-            }
+            let mut remaining = bytes.len();
             let mut resp = express::bytes(200, "application/octet-stream", bytes);
             resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-transform"));
-            meter.send(resp)
+            // Hold the ticket until the body has actually been consumed, even
+            // for a final chunk too small for a nonzero byte meter. A cancelled
+            // stream drops the ticket as interrupted. The peer alone can
+            // confirm its own disk write.
+            let mut pending = Some(ticket);
+            meter.send(resp).map(move |body| {
+                use futures_util::StreamExt;
+                axum::body::Body::from_stream(body.into_data_stream().inspect(move |frame| {
+                    if let Ok(data) = frame {
+                        remaining = remaining.saturating_sub(data.len());
+                        if remaining == 0 {
+                            if let Some(t) = pending.take() {
+                                t.finish(if last { "provided" } else { "working" });
+                            }
+                        }
+                    }
+                }))
+            })
         }
         _ => bad_request("Unsupported segment read op"),
     }
@@ -422,6 +449,7 @@ pub(super) async fn handle_write(
     s: &Arc<Sync>,
     device: &Value,
     permit: peer_routes::PeerPermit,
+    meter: Arc<transfer::Meter>,
     body: Value,
 ) -> Resp {
     if !body.as_obj().is_some_and(|o| !o.has_duplicate_keys()) {
@@ -488,7 +516,6 @@ pub(super) async fn handle_write(
     drop(body);
 
     let peer_for_inbound = peer_id.clone();
-    let name_for_ticket = name.clone();
     let outcome = s
         .blocking(move |s| -> Result<Resp, Resp> {
             let check_permit = |s: &Sync, check_writes: bool| -> Result<(), Resp> {
@@ -510,13 +537,18 @@ pub(super) async fn handle_write(
             if matches!(parsed_op, WriteOp::Abort) {
                 check_permit(s, false)?;
                 staging.remove_slot(&slot_id);
+                s.vol.lock_or_recover().activity.interrupt_segment(&slot_id);
                 return Ok(json_resp(200, jsobj! {"v" => 1.0, "aborted" => true}));
             }
 
-            check_permit(s, true)?;
+            if let Err(e) = check_permit(s, true) {
+                s.vol.lock_or_recover().activity.interrupt_segment(&slot_id);
+                return Err(e);
+            }
 
             if target_exists_nonempty(&lb, kind, &name).map_err(err_resp)? {
                 staging.remove_slot(&slot_id);
+                s.vol.lock_or_recover().activity.interrupt_segment(&slot_id);
                 return Ok(json_resp(200, jsobj! {
                     "v" => 1.0,
                     "alreadyExists" => true,
@@ -525,7 +557,11 @@ pub(super) async fn handle_write(
                 }));
             }
 
-            let finalize = |s: &Sync| -> Result<Resp, Resp> {
+            let ticket = s.track_segment(
+                &peer_id, activity::Flow::Receive, activity::Batch::segment(kind, &name, size),
+                &slot_id, &sha256, &meter,
+            );
+            let finalize = |s: &Sync, ticket: activity::Ticket| -> Result<Resp, Resp> {
                 match staging.verify_complete(&slot_id, &peer_id, kind, &name, size, &sha256).map_err(err_resp)? {
                     VerifyOutcome::Incomplete(actual) => {
                         return Ok(json_resp(200, jsobj! {
@@ -548,14 +584,10 @@ pub(super) async fn handle_write(
                         let written = commit_staged_file(&lb, kind, &name, size, &part_path).map_err(err_resp)?;
                         staging.remove_slot(&slot_id);
                         if written {
-                            let ticket = s.track(
-                                &peer_for_inbound,
-                                activity::Flow::Receive,
-                                activity::Batch::file_request(kind, &[name_for_ticket.clone()]),
-                                false,
-                            );
                             ticket.files(1);
                             *s.vol.lock_or_recover().inbound_files.entry(peer_for_inbound.clone()).or_insert(0.0) += 1.0;
+                        } else {
+                            ticket.finish("skipped");
                         }
                         Ok(json_resp(200, jsobj! {
                             "v" => 1.0,
@@ -574,6 +606,7 @@ pub(super) async fn handle_write(
                     let offset = staging
                         .prepare_resume(&slot_id, &peer_id, kind, &name, size, &sha256, now)
                         .map_err(err_resp)?;
+                    ticket.finish("working");
                     Ok(json_resp(200, jsobj! {
                         "v" => 1.0,
                         "offset" => offset as f64,
@@ -605,8 +638,9 @@ pub(super) async fn handle_write(
                         })),
                         ChunkWriteOutcome::Advanced(written) => {
                             if finish && written == size {
-                                finalize(s)
+                                finalize(s, ticket)
                             } else {
+                                ticket.finish("working");
                                 Ok(json_resp(200, jsobj! {
                                     "v" => 1.0,
                                     "offset" => written as f64,
@@ -618,7 +652,7 @@ pub(super) async fn handle_write(
                         }
                     }
                 }
-                WriteOp::Commit => finalize(s),
+                WriteOp::Commit => finalize(s, ticket),
                 WriteOp::Abort => unreachable!(),
             }
         })

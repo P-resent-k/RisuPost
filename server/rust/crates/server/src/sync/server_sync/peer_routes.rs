@@ -688,7 +688,7 @@ async fn blobs_write(Extension(r): Extension<SyncRef>, req: Request) -> Resp {
         Err(e) => return e,
     };
     if is_segment || body.has("segment") {
-        return segments::handle_write(&s, &device, permit, body).await;
+        return segments::handle_write(&s, &device, permit, meter, body).await;
     }
     let (Ok(a), Ok(i)) = (blobs::payload_of(&body, Kind::Assets), blobs::payload_of(&body, Kind::Inlays)) else {
         return json_resp(400, jsobj! {"error" => "Malformed sync file payload"});

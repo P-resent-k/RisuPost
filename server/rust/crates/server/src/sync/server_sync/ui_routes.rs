@@ -57,7 +57,8 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
     }
     let ask = mode == "ask";
     let questions = s.question_list(&peers, &tokens);
-    let vol = s.vol.lock_or_recover();
+    let mut vol = s.vol.lock_or_recover();
+    let progress = vol.ui_progress();
     let peer_list: Vec<Value> = peers
         .as_obj()
         .map(|o| {
@@ -135,7 +136,7 @@ pub(super) async fn status_route(Extension(r): Extension<SyncRef>, req: Request)
         "activationPending" => if activation_pending { Value::Bool(true) } else { Value::Undefined },
         "otherScreens" => other_screens as f64,
         "questions" => Value::from(questions),
-        "progress" => vol.transfers.view(vol.progress.as_ref()),
+        "progress" => progress,
         "transferActive" => vol.activity.active(),
         "transferRevision" => vol.activity.version as f64,
         "latestTransfer" => vol.activity.latest(),

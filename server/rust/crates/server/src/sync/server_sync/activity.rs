@@ -7,6 +7,9 @@ use std::collections::VecDeque;
 const BATCHES: usize = 24;
 const STEPS: usize = 12;
 const SAMPLES: usize = 16;
+// A segment can span many HTTP requests. Bridge short inter-request gaps
+// in the UI only; this lease must never keep a link or a sync pass busy.
+const SEGMENT_GAP: Duration = Duration::from_secs(3);
 const KEEP: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy)]
@@ -163,7 +166,18 @@ impl Batch {
     }
 }
 
+// Local-only identity, never serialized. The slot is scoped to peer, flow,
+// kind and path. Distinguish source replacements even at the same size.
+struct Segment {
+    slot: String,
+    hash: String,
+    // Some while the matching request or response body is still live.
+    sequence: Option<u64>,
+    progress: Value,
+}
+
 struct Record {
+    segment: Option<Segment>,
     id: u64,
     peer: String,
     updated: Instant,
@@ -227,7 +241,7 @@ impl Activity {
         if self.inventory.as_ref().is_some_and(|(time, _)| time.elapsed() >= KEEP) {
             self.inventory = None;
         }
-        self.rows.retain(|r| r.active || r.updated.elapsed() < KEEP);
+        self.rows.retain(|r| (r.active && r.segment.as_ref().is_none_or(|s| s.sequence.is_some())) || r.updated.elapsed() < KEEP);
         if before != self.rows.len() {
             self.version += 1;
         }
@@ -262,8 +276,66 @@ impl Activity {
         );
         data.set("state", Value::from(if pending { "fetching" } else { "working" }));
         data.set("at", Value::Num(now_ms()));
-        self.rows.push_front(Record { id, peer: peer.into(), updated: Instant::now(), active: true, data });
+        self.rows.push_front(Record { segment: None, id, peer: peer.into(), updated: Instant::now(), active: true, data });
         id
+    }
+
+    fn begin_segment(&mut self, peer: &str, flow: Flow, batch: Batch, slot: &str, hash: &str, progress: Value) -> (u64, u64) {
+        if let Some(i) = self.rows.iter().position(|r| r.segment.as_ref().is_some_and(|s| s.slot == slot)
+            && (r.active || r.data.get("state").as_str() == Some("interrupted"))) {
+            let mut row = self.rows.remove(i).unwrap();
+            let part = row.segment.as_mut().unwrap();
+            if part.hash == hash && row.data.get("bytes").as_f64() == Some(batch.bytes as f64) {
+                // Keep one stable detail row across retries. A late dropped
+                // response for the previous range cannot finish the new one.
+                let id = row.id;
+                self.version += 1;
+                part.sequence = Some(self.version);
+                part.progress = progress;
+                row.active = true;
+                row.updated = Instant::now();
+                row.data.set("state", "working".into());
+                self.rows.push_front(row);
+                return (id, self.version);
+            }
+            row.active = false;
+            row.data.set("state", "interrupted".into());
+            row.segment = None;
+            self.rows.push_front(row);
+        }
+        let id = self.add(peer, flow, batch.into_value(), false);
+        self.rows.front_mut().unwrap().segment = Some(Segment {
+            slot: slot.into(), hash: hash.into(), sequence: Some(id), progress,
+        });
+        (id, id)
+    }
+
+    pub(super) fn provided_segment(&self, slot: &str, hash: &str) -> bool {
+        self.rows.iter().find(|r| r.segment.as_ref().is_some_and(|s| s.slot == slot))
+            .is_some_and(|r| r.data.get("state").as_str() == Some("provided")
+                && r.updated.elapsed() < KEEP && r.segment.as_ref().is_some_and(|s| s.hash == hash))
+    }
+
+    pub(super) fn interrupt_segment(&mut self, slot: &str) {
+        for row in &mut self.rows {
+            if row.active && row.segment.as_ref().is_some_and(|s| s.slot == slot) {
+                row.active = false;
+                row.data.set("state", "interrupted".into());
+                self.version += 1;
+            }
+        }
+    }
+
+    fn expire_segments(&mut self, transfers: &transfer::Transfers) {
+        for row in &mut self.rows {
+            if row.active && row.segment.as_ref().is_some_and(|s| s.sequence.is_none())
+                && row.updated.elapsed() >= SEGMENT_GAP
+                && !transfers.has_segment(&row.peer, row.data.get("direction").as_str().unwrap_or("")) {
+                row.active = false;
+                row.data.set("state", "interrupted".into());
+                self.version += 1;
+            }
+        }
     }
 
     // A request becomes a transfer only when its own response starts.
@@ -284,7 +356,10 @@ impl Activity {
         self.version += 1;
         if let Some(state) = state {
             let row = &mut self.rows[idx];
-            row.active = false;
+            if let Some(part) = &mut row.segment {
+                part.sequence = None;
+            }
+            row.active = row.segment.is_some() && state == "working";
             row.updated = Instant::now();
             row.data.set("state", state.into());
             if let Some(n) = written {
@@ -300,7 +375,9 @@ impl Activity {
     }
 
     pub fn has_peer(&self, id: &str) -> bool {
-        self.rows.iter().any(|r| r.active && r.data.get("peerId").as_str() == Some(id))
+        // The HTTP meter already owns the actual inbound request. Keeping
+        // an activity row between chunks must not suppress reconnects.
+        self.rows.iter().any(|r| r.active && r.segment.is_none() && r.peer == id)
     }
     // The shared status reader needs a small, name-free preview even if a
     // quick exchange was already over by the time it woke up. Item titles
@@ -315,7 +392,7 @@ impl Activity {
         }
         out
     }
-    fn view(&mut self) -> Value {
+    pub(super) fn view(&mut self) -> Value {
         self.prune();
         let rows = self.rows.iter().map(|r| r.data.clone()).collect::<Vec<_>>();
         let steps = self.steps.iter().map(|(_, step)| step.clone()).collect::<Vec<_>>();
@@ -327,10 +404,26 @@ impl Activity {
     }
 }
 
+impl Vol {
+    // Refresh before both status and detail samples. Only the last peer's
+    // validated numeric counters survive a gap, never the completed HTTP body.
+    pub(super) fn ui_progress(&mut self) -> Value {
+        self.activity.expire_segments(&self.transfers);
+        let live = self.transfers.view(self.progress.as_ref());
+        if !live.is_nullish() {
+            return live;
+        }
+        self.activity.rows.iter().filter(|r| r.active)
+            .find_map(|r| r.segment.as_ref().map(|s| s.progress.clone()))
+            .unwrap_or(Value::Null)
+    }
+}
+
 // Drop also runs on cancellation, early returns and server shutdown. A
 // transient fetch is replaced by the actual apply/write, never counted twice.
 #[derive(Default)]
 pub(super) struct Ticket {
+    sequence: Option<u64>,
     sync: Weak<Sync>,
     id: u64,
     total: usize,
@@ -364,7 +457,16 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(sync) = self.sync.upgrade() {
-            sync.vol.lock_or_recover().activity.end(self.id, self.state, self.written);
+            {
+                let mut v = sync.vol.lock_or_recover();
+                if let Some(seq) = self.sequence {
+                    if !v.activity.rows.iter().any(|r| r.id == self.id && r.active
+                        && r.segment.as_ref().is_some_and(|s| s.sequence == Some(seq))) {
+                        return;
+                    }
+                }
+                v.activity.end(self.id, self.state, self.written);
+            }
             sync.notify_activity();
         }
     }
@@ -395,6 +497,22 @@ impl Sync {
         });
     }
 
+    pub(super) fn track_segment(&self, peer: &str, flow: Flow, batch: Batch, slot: &str, hash: &str, meter: &transfer::Meter) -> Ticket {
+        let (id, sequence) = {
+            let mut v = self.vol.lock_or_recover();
+            // The request may have been forgotten while its blob was read.
+            if !v.transfers.contains(meter) {
+                return Ticket::default();
+            }
+            v.activity.begin_segment(peer, flow, batch, slot, hash, meter.segment_progress())
+        };
+        self.notify_activity();
+        Ticket {
+            sync: Arc::downgrade(&self.me()), id, sequence: Some(sequence),
+            total: 1, state: Some("interrupted"), written: None,
+        }
+    }
+
     pub(super) fn track(&self, peer: &str, flow: Flow, batch: Batch, pending: bool) -> Ticket {
         let total = batch.total;
         if total == 0 || peer.is_empty() {
@@ -403,7 +521,7 @@ impl Sync {
         let data = batch.into_value();
         let id = self.vol.lock_or_recover().activity.add(peer, flow, data, pending);
         self.notify_activity();
-        Ticket { sync: Arc::downgrade(&self.me()), id, total, state: Some("interrupted"), written: None }
+        Ticket { sequence: None, sync: Arc::downgrade(&self.me()), id, total, state: Some("interrupted"), written: None }
     }
 }
 
@@ -418,8 +536,9 @@ pub(super) async fn activity_route(Extension(r): Extension<SyncRef>, req: Reques
         // Keep the live meter available during long commits, even when
         // /status is waiting for the active editor to finish a handoff.
         let mut v = s.vol.lock_or_recover();
+        let progress = v.ui_progress();
         let mut body = v.activity.view();
-        body.set("progress", v.transfers.view(v.progress.as_ref()));
+        body.set("progress", progress);
         body
     };
     let mut resp = json_resp(200, body);
@@ -518,5 +637,90 @@ mod tests {
             row.updated -= KEEP;
         }
         assert_eq!(a.view().get("batches").as_arr().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn segment_preview_cannot_block_reconnect_or_expose_a_path_and_times_out_between_requests() {
+        let node = super::super::test_peers::new_node("seg-activity");
+        let s = &node.sync;
+        let mk_meter = || {
+            let request = axum::http::Request::builder().uri("/api/sync/blobs/write")
+                .header(transfer::HEADER, "files 1024 4096 0 1")
+                .header(segments::SEGMENT_HEADER, "1")
+                .body(axum::body::Body::empty()).unwrap();
+            s.incoming_meter(&jsobj! {"deviceId" => "pc"}, &request)
+        };
+        let meter = mk_meter();
+        let part = |meter: &transfer::Meter, hash: &str| s.track_segment(
+            "pc", Flow::Receive, Batch::segment(Kind::Assets, "assets/personal/한\u{202e}글.png", 4096),
+            "test-slot", hash, meter,
+        );
+        let previous = part(&meter, "private-version");
+        let id = previous.id;
+        let latest = part(&meter, "private-version");
+        assert_eq!(latest.id, id);
+        drop(previous);
+        latest.finish("working");
+        {
+            let mut v = s.vol.lock_or_recover();
+            v.activity.rows[0].updated -= SEGMENT_GAP;
+            assert_eq!(v.ui_progress().get("done").as_f64(), Some(1024.));
+            assert!(v.activity.active(), "long uploads must stay visible");
+            v.activity.rows[0].updated = Instant::now();
+        }
+        drop(meter);
+        {
+            let mut v = s.vol.lock_or_recover();
+            assert!(!v.has_active_transfer("pc"));
+            let p = v.ui_progress();
+            assert_eq!(p.get("direction").as_str(), Some("receive"));
+            assert!(p.get("segmented").truthy());
+            let public = crate::jsjson::to_vec(&jsobj! {"transfer" => v.activity.latest(), "progress" => p});
+            let detail = crate::jsjson::to_vec(&v.activity.view());
+            assert!(!String::from_utf8(public).unwrap().contains("한글.png"));
+            let text = String::from_utf8(detail).unwrap();
+            assert!(text.contains("한글.png"));
+            assert!(!text.contains("personal") && !text.contains("private-version") && !text.contains("test-slot"));
+            v.activity.rows[0].updated -= SEGMENT_GAP;
+            assert!(v.ui_progress().is_nullish());
+            assert_eq!(v.activity.latest().get("state").as_str(), Some("interrupted"));
+            assert!(!v.activity.active());
+        }
+        let meter = mk_meter();
+        let resumed = part(&meter, "private-version");
+        assert_eq!(resumed.id, id);
+        let changed = part(&meter, "replacement");
+        assert_ne!(changed.id, id);
+        resumed.files(1);
+        assert_eq!(s.vol.lock_or_recover().activity.latest().get("state").as_str(), Some("working"));
+        {
+            let mut v = s.vol.lock_or_recover();
+            v.activity.forget("pc");
+            v.transfers.forget("pc");
+        }
+        changed.files(1);
+        part(&meter, "forgotten").files(1);
+        {
+            let mut v = s.vol.lock_or_recover();
+            assert!(v.ui_progress().is_nullish());
+            assert!(v.activity.latest().is_undefined());
+        }
+
+        // Small replies can lose their HTTP meter before the body drains.
+        // The live ticket also protects commits without a segment header.
+        let meter = mk_meter();
+        let waiting = part(&meter, "waiting");
+        drop(meter);
+        {
+            let mut v = s.vol.lock_or_recover();
+            v.activity.rows[0].updated -= KEEP;
+            v.activity.prune();
+            assert!(v.ui_progress().get("segmented").truthy());
+            assert!(v.activity.active());
+        }
+        waiting.files(1);
+        let mut v = s.vol.lock_or_recover();
+        assert!(v.ui_progress().is_nullish());
+        assert_eq!(v.activity.latest().get("state").as_str(), Some("applied"));
     }
 }

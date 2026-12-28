@@ -86,6 +86,15 @@ impl Transfers {
         self.active.values().any(|s| s.phase.get("peerId").as_str() == Some(id))
     }
 
+    pub(super) fn contains(&self, meter: &Meter) -> bool {
+        self.active.get(&meter.id).is_some_and(|stats| Arc::ptr_eq(stats, &meter.stats))
+    }
+
+    pub(super) fn has_segment(&self, peer: &str, flow: &str) -> bool {
+        self.active.values().any(|s| s.phase.get("segmented").as_bool() == Some(true)
+            && s.direction == flow && s.phase.get("peerId").as_str() == Some(peer))
+    }
+
     pub fn view(&self, local: Option<&Value>) -> Value {
         let Some(stats) = self.active.values().rev().find(|s| {
             local.is_none_or(|p| p.get("peerId").as_str() == s.phase.get("peerId").as_str())
@@ -224,6 +233,13 @@ fn length(h: &axum::http::HeaderMap) -> u64 {
 }
 
 impl Meter {
+    pub(super) fn segment_progress(&self) -> Value {
+        let mut phase = self.stats.phase.clone();
+        phase.set("direction", self.stats.direction.into());
+        phase.set("segmented", Value::Bool(true));
+        phase
+    }
+
     pub(super) fn completed_bytes(&self) -> u64 {
         self.stats.done.load(Relaxed)
     }

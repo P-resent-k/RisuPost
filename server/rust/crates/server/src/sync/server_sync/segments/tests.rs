@@ -614,6 +614,109 @@ async fn pull_and_push_resume_after_interruption_without_restarting_from_zero() 
 }
 
 #[tokio::test]
+async fn served_segments_show_one_live_file_until_final_response_or_verified_commit() {
+    let client = new_node("list-c");
+    let server = new_node("list-s");
+    let (url, srv) = spawn_peer_server(&server).await;
+    let remote = pair_nodes(&client, &server, &url, "test-segment-activity");
+    let source = "assets/from-server.bin";
+    let target = "assets/to-server.bin";
+    let bytes = pattern_bytes(130_009, 7);
+    let total = bytes.len();
+    let hash = sha256_bytes(&bytes);
+    server.sync.state.kv.set(source, &bytes).unwrap();
+
+    let check = |file: &str, flow: &str, state: &str| {
+        let mut vol = server.sync.vol.lock_or_recover();
+        let p = vol.ui_progress();
+        let feed = vol.activity.view();
+        let rows = feed.get("batches").as_arr().unwrap();
+        let matches = rows.iter().filter(|row| {
+            row.get("items").as_arr().unwrap()[0].get("name").as_str() == Some(file)
+        }).collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "one detail entry for {file}");
+        let row = matches[0];
+        assert_eq!(row.get("direction").as_str(), Some(flow));
+        assert_eq!(row.get("state").as_str(), Some(state));
+        assert_eq!(row.get("count").as_f64(), Some(1.0));
+        assert_eq!(row.get("bytes").as_f64(), Some(total as f64));
+        assert_eq!(row.get("written").as_f64(), (state == "applied").then_some(1.));
+        if state == "working" {
+            assert_eq!(p.get("direction").as_str(), Some(flow));
+        }
+        row.get("id").as_f64().unwrap()
+    };
+
+    let tx = Transfer::new(client.sync.clone(), local_blobs(&client.sync), &remote, &server.sync.device_id, "test-segment-activity")
+        .with_chunk_size(64 * 1024);
+    let observed = Mutex::new(Vec::new());
+    let outcome = tx.transfer_large(true, Kind::Assets, source, total as u64, &|done| {
+        if done > 0 && done < total as u64 {
+            observed.lock_or_recover().push(check("from-server.bin", "send", "working"));
+        }
+    }).await.unwrap();
+    assert_eq!(outcome, SegmentOutcome::Written);
+    let sent_id = check("from-server.bin", "send", "provided");
+    assert_eq!(*observed.lock_or_recover(), vec![sent_id]);
+
+    let read_piece = |name: &str, offset: f64| remote.segment_read(jsobj! {
+        "segment" => jsobj! {
+            "v" => 1.0, "op" => "chunk", "kind" => "assets", "name" => name,
+            "offset" => offset, "length" => 65536.0, "expectedSize" => total as f64,
+            "expectedSha256" => hash.as_str(),
+        }
+    }, REQUEST_TIMEOUT);
+    // A retry of a drained final response retains its original history entry.
+    read_piece(source, 65536.).await.unwrap();
+    assert_eq!(check("from-server.bin", "send", "provided"), sent_id);
+
+    let missing = "assets/vanished.bin";
+    server.sync.state.kv.set(missing, &bytes).unwrap();
+    remote.segment_read(jsobj! {
+        "segment" => jsobj! {"v" => 1.0, "op" => "head", "kind" => "assets", "name" => missing}
+    }, REQUEST_TIMEOUT).await.unwrap();
+    read_piece(missing, 0.).await.unwrap();
+    let interrupted_id = check("vanished.bin", "send", "working");
+    server.sync.state.kv.del(missing).unwrap();
+    let error = read_piece(missing, 65536.).await.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("SYNC_SEGMENT_NOT_FOUND"));
+    assert_eq!(check("vanished.bin", "send", "interrupted"), interrupted_id);
+
+    let op = |op: &str| jsobj! {
+        "v" => 1.0, "op" => op, "kind" => "assets", "name" => target,
+        "size" => total as f64, "sha256" => hash.as_str(),
+    };
+    let request = |seg: Value| remote.segment_write(jsobj! {"segment" => seg}, REQUEST_TIMEOUT);
+    let chunk = |offset: usize| {
+        let b = &bytes[offset..(offset + 65_536).min(total)];
+        let mut seg = op("chunk");
+        seg.set("offset", Value::Num(offset as f64));
+        seg.set("data", Value::Bin(Bytes::copy_from_slice(b)));
+        seg.set("chunkSha256", sha256_bytes(b).into());
+        seg.set("finish", Value::Bool(false));
+        seg
+    };
+    request(op("status")).await.unwrap();
+    let id = check("to-server.bin", "receive", "working");
+    request(chunk(0)).await.unwrap();
+    assert_eq!(check("to-server.bin", "receive", "working"), id);
+    request(op("abort")).await.unwrap();
+    assert_eq!(check("to-server.bin", "receive", "interrupted"), id);
+    for offset in [0, 0, 65_536] {
+        request(chunk(offset)).await.unwrap();
+        assert_eq!(check("to-server.bin", "receive", "working"), id);
+        assert!(server.sync.state.kv.get(target).unwrap().is_none());
+    }
+    assert!(request(op("commit")).await.unwrap().get("committed").truthy());
+    assert_eq!(check("to-server.bin", "receive", "applied"), id);
+    assert!(request(op("commit")).await.unwrap().get("alreadyExists").truthy());
+    assert_eq!(check("to-server.bin", "receive", "applied"), id);
+    assert_eq!(server.sync.state.kv.get(target).unwrap().unwrap(), bytes);
+    srv.abort();
+    let _ = srv.await;
+}
+
+#[tokio::test]
 async fn same_size_source_replacement_mid_transfer_never_commits_mixed_bytes() {
     let client = new_node("swap-c");
     let server = new_node("swap-s");
