@@ -20,7 +20,7 @@ import DOMPurify from 'dompurify';
 import { additionalChatMenu, additionalFloatingActionButtons, additionalHamburgerMenu, additionalSettingsMenu, alertStore as alertStateStore, bodyIntercepterStore, chatPanelStore, DBState, selectedCharID, type MenuDef } from "src/ts/stores.svelte";
 import { v4 } from "uuid";
 import { sleep } from "src/ts/util";
-import { alertConfirm, alertError, alertNormal, alertNormalWait } from "src/ts/alert";
+import { alertConfirm, alertError, alertNormal, alertNormalWait, notifyInfo } from "src/ts/alert";
 import { language } from "src/lang";
 import { checkCharOrder, forageStorage, getFetchLogs } from "src/ts/globalApi.svelte";
 import { downloadFile } from "src/ts/storage/fileIO";
@@ -34,7 +34,12 @@ import { risuChatParser, type CbsConditions } from "src/ts/parser/parser.svelte"
 import { hasher } from "src/ts/hasher";
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { readPersistentJson, removePersistentKey, writePersistentJson } from "src/ts/storage/persistentKv";
-import { createPluginPermissionGate, createPluginScriptHashGetter, type PluginPermission, type PluginPermissionAnswer, type PluginPermissionPrompt, type PluginPermissionState } from "./pluginPermissionCache";
+import { createPluginPermissionGate, createPluginScriptHashGetter, normalizePluginPermission, type PluginPermission, type PluginPermissionAnswer, type PluginPermissionPrompt, type PluginPermissionState } from "./pluginPermissionCache";
+import { assertDbFieldFilter, dropFieldFilteredKeys, FIELD_FILTERED_KEYS_TAG, patchReadsDatabase, projectDbValue, type DbFieldFilter } from "./databaseFieldAccess";
+import { patchPluginDatabase, patchTargets } from "./pluginDatabasePatch";
+import { createPluginWriter } from "./pluginWrites.svelte";
+import { createEmbeddingApis } from "./pluginEmbedding";
+import { HypaProcesser } from "src/ts/process/memory/hypamemory";
 import { mount, unmount } from "svelte";
 import { fullscreenPluginFrames, hideFullscreenPluginFrame, isFullscreenPluginFrameShown, noteFullscreenPluginFrameShown, setForceHideRecovery, setPermissionPromptDismiss } from "./pluginOverlays";
 import { createRestartScheduler } from "./restartAfterBack";
@@ -775,12 +780,43 @@ const authorizationHeaders = [
     'proxy-authorization',
 ]
 
+// Keep the descriptor until requested assets have been hydrated. Never load
+// asset lists or chat bodies that a filtered read intentionally omitted.
+function projectionForSnapshot(key: string, options?: DbFieldFilter): DbFieldFilter | undefined {
+    if (!options || (key !== 'characters' && key !== 'modules')) return options
+    const assets = key === 'characters' ? 'additionalAssets' : 'assets'
+    const manifest = key === 'characters' ? 'additionalAssetManifest' : 'assetManifest'
+    const include = options.include?.[key]
+    const exclude = options.exclude?.[key]
+    if (include?.includes(assets)) return { include: { [key]: [...include, manifest] } }
+    if (exclude?.includes(assets)) return { exclude: { [key]: [...exclude, manifest] } }
+    return options
+}
+
 const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:SandboxLifetime) => {
 
     const oldApis = getV2PluginAPIs();
     const getPluginScriptHash = createPluginScriptHashGetter(plugin.script, hasher)
-    const getPermission = async (permissionDesc: PluginPermission, reconfirm: boolean|'periodically' = false) => {
-        return pluginPermissionGate.request(plugin.name, await getPluginScriptHash(), permissionDesc, reconfirm)
+    const getPermission = async (permissionDesc: PluginPermission, reconfirm: boolean|'periodically' = false, beforePrompt?: () => void) => {
+        if (lifetime.closed) return false
+        const hash = await getPluginScriptHash()
+        if (lifetime.closed) return false
+        const granted = await pluginPermissionGate.request(plugin.name, hash, permissionDesc, reconfirm, beforePrompt)
+        return granted && !lifetime.closed
+    }
+    const writer = createPluginWriter(getPermission, () => !lifetime.closed,
+        () => notifyInfo(language.pluginWriteTargetChanged.replace("{}", plugin.name)))
+    const databaseTargets = (input: any) => {
+        const db = DBState.db
+        return Object.keys(input ?? {}).map(key => key !== PLUGIN_CUSTOM_STORAGE_KEY && allowedDbKeys.includes(key)
+            ? db[key as keyof typeof db] : pluginStorageStore.storageWriteRevision())
+    }
+    const completeKeys = (input: any) => {
+        const { db, dropped } = dropFieldFilteredKeys(input)
+        for (const key of dropped) {
+            console.warn(`[RisuPost: ${plugin.name}] Ignored a partial "${key}" write. Use patchDatabase to change individual fields.`)
+        }
+        return db
     }
     // Same character as oldApis.getChar/setChar, but with lazy assets filled
     // on read and the manifest kept on an assets-unchanged write (#80).
@@ -789,9 +825,15 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
         const char = DBState.db.characters?.[pluginCharIndex()]
         return await fillPluginCharacterChats(await hydratePluginCharacterSnapshot(char ? $state.snapshot(char) : char))
     }
-    const setCharacterForPlugin = (char: any) => {
-        oldApis.setChar(restorePluginCharacterManifest(char, DBState.db.characters?.[pluginWriteCharIndex(char?.chaId)]))
+    const characterTarget = (char: any) => DBState.db.characters?.[pluginWriteCharIndex(char?.chaId)]
+    // Match getCharacterFromIndex/getChatFromIndex even for sparse arrays.
+    const characterAt = (index: number) => {
+        const characters = DBState.db.characters
+        return characters[Object.keys(characters)[index]]
     }
+    const setCharacterForPlugin = writer.setter(characterTarget, (char: any) => {
+        oldApis.setChar(restorePluginCharacterManifest(char, characterTarget(char)))
+    })
     const withPluginName = (options: any) => ({
         ...(options ?? {}),
         ...(options?.logCategory ? {} : { logCategory: 'other', logSource: 'plugin' }),
@@ -808,6 +850,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
     const registeredSettingUnloadIds = new Set<string>();
     const registeredButtonUnloadIds = new Set<string>();
     return {
+        ...createEmbeddingApis(() => getPermission('embedding', 'periodically'), () => new HypaProcesser()),
 
         //Old APIs from v2.1
         risuFetch: (url, options) => {
@@ -951,7 +994,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
             lifetime.add(() => oldApis.removeRisuChatListener(mode, func as any));
         },
         removeRisuChatListener: oldApis.removeRisuChatListener,
-        setDatabaseLite: (newDb: any) => {
+        setDatabaseLite: writer.setter(databaseTargets, (newDb: any) => {
+            newDb = completeKeys(newDb)
             if(newDb && Object.hasOwn(newDb, 'plugins')){
                 if(import.meta.env.DEV && !isEqual(newDb.plugins, $state.snapshot(DBState.db.plugins))){
                     console.warn(`Plugin "${plugin.name}" attempted to modify the plugin list using setDatabaseLite. The change was ignored.`);
@@ -963,8 +1007,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
             }
 
             return oldApis.setDatabaseLite(newDb);
-        },
-        setDatabase: oldApis.setDatabase,
+        }),
+        setDatabase: writer.setter(databaseTargets, (newDb: any) => oldApis.setDatabase(completeKeys(newDb))),
         loadPlugins: oldApis.loadPlugins,
         readImage: oldApis.readImage,
         readInlay: async (id: string) => {
@@ -1029,18 +1073,22 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
         },
         saveAsset: oldApis.saveAsset,
         //Same functionality, but new implementation
-        getDatabase: async (includeOnly:string[]|'all' = 'all') => {
+        getDatabase: async (includeOnly:string[]|'all' = 'all', options?: DbFieldFilter) => {
+            assertDbFieldFilter(options, allowedDbKeys)
             const conf = await getPermission('db', 'periodically');
             if(!conf){
                 return null;
             }
             const db = DBState.db
-            let liteDB = {}
+            const liteDB: Record<string, any> = {}
+            const partial = new Set<string>()
             for(const key of allowedDbKeys){
                 if(includeOnly !== 'all' && !includeOnly.includes(key)){
                     continue;
                 }
-                (liteDB as any)[key] = $state.snapshot((db as any)[key]);
+                const projected = projectDbValue(key, (db as any)[key], projectionForSnapshot(key, options))
+                if (projected.filtered) partial.add(key)
+                liteDB[key] = $state.snapshot(projected.value)
             }
             // Lazy asset manifests are filled here for modules, persona-embedded
             // modules (#80 follow-up) and characters — a plugin reading the
@@ -1061,8 +1109,22 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
                     console.warn(`[RisuAI Plugin: ${plugin.name}] getDatabase() returns an empty pluginCustomStorage on PocketRisu. Read other plugins' values with pluginStorage.getItem(key), or allow full storage access for this plugin in Settings > Plugins. See docs/en/plugin-storage.md.`);
                 }
             }
+            if (options) {
+                for (const key of Object.keys(liteDB)) {
+                    const projected = projectDbValue(key, liteDB[key], options)
+                    if (projected.filtered) partial.add(key)
+                    liteDB[key] = projected.value
+                }
+            }
+            if (partial.size) liteDB[FIELD_FILTERED_KEYS_TAG] = [...partial]
             return liteDB;
         },
+        patchDatabase: (operations: unknown) => writer.run(
+            () => patchTargets(DBState.db, operations, allowedDbKeys),
+            check => patchPluginDatabase(() => DBState.db, operations, allowedDbKeys,
+                key => recordOwner('save', key, plugin.name), check),
+            false, patchReadsDatabase(operations),
+        ),
 
         installPlugin: handlePluginInstallViaPlugin,
 
@@ -1160,7 +1222,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
             }
             return null;
         },
-        setCharacterToIndex: (index:number, char:any) => {
+        setCharacterToIndex: writer.setter(characterAt, (index:number, char:any) => {
             const db = DBState.db
             const charIds = Object.keys(db.characters);
             const charId = charIds[index];
@@ -1169,7 +1231,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
                 // the save even when this is not the selected character.
                 applyPluginCharacterWrite(Number(charId), restorePluginCharacterManifest(char, db.characters[charId]))
             }
-        },
+        }),
         getChatFromIndex: async (characterIndex:number, chatIndex:number) => {
             const db = DBState.db
             const charIds = Object.keys(db.characters);
@@ -1233,7 +1295,10 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
 
             return (await processScriptFull(char, parsed, 'editprocess', chatID, cbsConditions)).data;
         },
-        setChatToIndex: async (characterIndex:number, chatIndex:number, chat:any) => {
+        setChatToIndex: writer.setter((characterIndex: number, chatIndex: number) => {
+            const character = characterAt(characterIndex)
+            return [character?.chaId, character?.chats?.[chatIndex]]
+        }, async (characterIndex:number, chatIndex:number, chat:any) => {
             // pluginChatAccess: a placeholder only updates the chat's name and
             // folder fields (a changed body throws, as before); a write while
             // the chat is generating is applied after the reply, keeping it;
@@ -1244,7 +1309,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
             if(charId){
                 await applyPluginChatWrite(Number(charId), chatIndex, chat)
             }
-        },
+        }),
         // Inside a hook the send awaits: the generating chat (0.7.2), which
         // may no longer be on screen. Otherwise the chat on screen.
         getCurrentCharacterIndex: () => {
@@ -1606,9 +1671,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
             return new SafeLocalPluginStorage(plugin.name)
         },
         checkCharOrder: checkCharOrder,
-        requestPluginPermission: (permission:string) => {
-            const normalized = permission === 'createInlay' ? 'inlay' : permission;
-            return getPermission(normalized as any);
+        requestPluginPermission: async (permission: string) => {
+            const normalized = normalizePluginPermission(permission)
+            return normalized ? getPermission(normalized) : false
         },
         //Internal use APIs
         _getOldKeys: () => {

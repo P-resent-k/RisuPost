@@ -7,7 +7,6 @@
     import { DBState } from "src/ts/stores.svelte";
     import ShDialog from "src/lib/UI/GUI/ShDialog.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
-    import CheckInput from "src/lib/UI/GUI/CheckInput.svelte";
     import {
         buildPermissionAnswer,
         groupPermissionItems,
@@ -21,6 +20,7 @@
         onDone: (answer: PluginPermissionAnswer) => void;
     }
     let { prompt, onDone }: Props = $props();
+    const dialogId = $props.id();
 
     let open = $state(true);
     let items = $state<PluginPermissionRequestItem[]>([]);
@@ -69,22 +69,32 @@
     closeOnOutsideClick={false}
     contentClass="plugin-permission-dialog"
 >
-    {#snippet title()}{language.pluginPermissionDialog.title}{/snippet}
+    {#snippet title()}
+        {language.pluginPermissionDialog.title}
+        {#if items.length > 1}
+            <span class="ml-1 text-sm text-textcolor2 tabular-nums" aria-live="polite">{items.length - unchecked.size}/{items.length}</span>
+        {/if}
+    {/snippet}
     {#snippet description()}{language.pluginPermissionDialog.desc}{/snippet}
 
     <div class="flex flex-col gap-4">
-        {#each groups as group (group.pluginName)}
+        {#each groups as group, groupIndex (group.pluginName)}
             <section class="flex flex-col gap-2 rounded-md border border-darkborderc p-3" data-plugin={group.pluginName}>
                 <h3 class="font-semibold text-textcolor break-all">{pluginLabel(group.pluginName)}</h3>
                 {#each group.items as item (item.key)}
+                    {@const descriptionId = `${dialogId}-${groupIndex}-${item.permission}`}
                     <div class="flex flex-col" data-permission={item.permission}>
-                        <CheckInput
-                            check={!unchecked.has(item.key)}
-                            onChange={(check) => setChecked(item.key, check)}
-                            margin={false}
-                            name={language.pluginPermissionDialog.names[item.permission]}
-                        />
-                        <span class="ml-7 text-sm text-textcolor2">{language.pluginPermissionDialog.descs[item.permission]}</span>
+                        <label class="flex items-center gap-2 cursor-pointer py-1">
+                            <input
+                                type="checkbox"
+                                class="size-5 shrink-0 accent-primary cursor-pointer"
+                                aria-describedby={descriptionId}
+                                checked={!unchecked.has(item.key)}
+                                onchange={(e) => setChecked(item.key, e.currentTarget.checked)}
+                            />
+                            {language.pluginPermissionDialog.names[item.permission]}
+                        </label>
+                        <span id={descriptionId} class="ml-7 text-sm text-textcolor2">{language.pluginPermissionDialog.descs[item.permission]}</span>
                     </div>
                 {/each}
             </section>
@@ -93,7 +103,7 @@
 
     {#snippet footer()}
         <ShButton variant="outline" onclick={() => finish(buildPermissionAnswer(items, 'none'))}>{language.pluginPermissionDialog.denyAll}</ShButton>
-        <ShButton variant="outline" onclick={() => finish(buildPermissionAnswer(items, 'selected', unchecked))}>{language.pluginPermissionDialog.allowSelected}</ShButton>
-        <ShButton variant="primary" onclick={() => finish(buildPermissionAnswer(items, 'all'))}>{language.pluginPermissionDialog.allowAll}</ShButton>
+        <ShButton variant={unchecked.size ? 'primary' : 'outline'} onclick={() => finish(buildPermissionAnswer(items, 'selected', unchecked))}>{language.pluginPermissionDialog.allowSelected}</ShButton>
+        <ShButton variant={unchecked.size ? 'outline' : 'primary'} onclick={() => finish(buildPermissionAnswer(items, 'all'))}>{language.pluginPermissionDialog.allowAll}</ShButton>
     {/snippet}
 </ShDialog>

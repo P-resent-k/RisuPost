@@ -721,29 +721,30 @@ await storage.clear();
 
 ### Database Access
 
-Access Risuai's database for characters, personas, and more:
+Request `dbWrite` **before** reading the values you plan to change. Reading via `getDatabase` needs a separate `db` grant and returns `null` on denial. Ask only for the permissions your plugin uses.
 
 ```javascript
-// Get database (remember: async!)
-const db = await Risuai.getDatabase();
-
-// Request only specific keys for better performance
-const db = await Risuai.getDatabase(['characters', 'personas']);
-
-// Access allowed properties
-console.log(db.characters);
-console.log(db.personas);
-console.log(db.modules);
-
-// Update database
-db.characters.push(newCharacter);
-await Risuai.setDatabase(db); // Full save
-
-// Or use lite version (faster)
-await Risuai.setDatabaseLite(db);
+async function renameFirstCharacter(name) {
+    if (!await Risuai.requestPluginPermission('dbWrite')) return false;
+    const db = await Risuai.getDatabase(['characters'], {
+        include: { characters: ['name'] }
+    });
+    const first = db?.characters?.[0];
+    if (!first) return false;
+    return await Risuai.patchDatabase([
+        { op: 'test', path: ['characters', 0, 'chaId'], value: first.chaId },
+        { op: 'test', path: ['characters', 0, 'name'], value: first.name },
+        { op: 'replace', path: ['characters', 0, 'name'], value: name }
+    ]);
+}
 ```
 
-`getDatabase()` returns `null` if the user has not granted database access consent.
+RisuPost 1.6.4 adds these V3 database behaviors.
+
+- `setCharacter` (also `setChar`), `setCharacterToIndex`, `setChatToIndex`, `setDatabase`, `setDatabaseLite` and `patchDatabase` require `dbWrite`. If a call opens a consent dialog, a change to the target during the dialog rejects the write. Read fresh data before retrying. Denied setter calls leave the data untouched.
+- `getDatabase(['characters', 'modules'], { exclude: { characters: ['chats'] } })` omits chat data. Filters preserve character and module IDs. The result lists filtered keys in `__partialKeys`. Both database setters skip these keys. Keep the tag and use `patchDatabase` for a targeted edit. Never pass a filtered entry to a whole-character setter.
+- `patchDatabase` accepts field names and numeric array indexes. All `test` steps check the original values and require `db` in addition to `dbWrite`. The call returns `false` on denied access. Invalid paths, overlapping replacements and failed tests reject the entire batch before applying changes. For a chat that has not been opened, use `getChatFromIndex` and `setChatToIndex`. Plugin installation keeps its own confirmation.
+- For a simple change, `await Risuai.setDatabaseLite({ temperature: 70 })` saves only that field. The full setter `setDatabase` also supports user-confirmed plugin installation.
 
 **Allowed database keys:**
 - `characters`
@@ -1178,7 +1179,38 @@ if (granted) {
 }
 ```
 
-**Available permissions:** `'fetchLogs'`, `'db'`, `'mainDom'`, `'replacer'`
+| Permission | What it covers |
+| --- | --- |
+| `fetchLogs` | Reading the request log |
+| `db` | Reading the permitted database fields |
+| `dbWrite` | Editing database fields, characters and chats |
+| `mainDom` | Accessing the main document |
+| `replacer` | Registering text processors |
+| `provider` | Registering a model provider |
+| `sendChat` | Sending a chat |
+| `embedding` | Running text similarity searches with the configured model |
+| `inlay` | Working with inlays (`createInlay` is a legacy alias) |
+
+RisuPost remembers approvals and denials for each script version. A code change or a reset in Settings → Plugins asks again on next use. Unknown names return `false`.
+
+### Embedding search
+
+The model configured by the user may send documents and queries to a paid external service. Request `embedding` first. A denied search returns an empty array and a denied index request returns `null`.
+
+```javascript
+if (await Risuai.requestPluginPermission('embedding')) {
+    const documents = ['A cat by the window', 'A bus in the rain'];
+    const matches = await Risuai.similaritySearchScored('kitten', documents);
+    console.log(matches[0]); // [text, score]
+
+    // Reuse an index when you have several queries for the same documents.
+    const index = await Risuai.createEmbeddingIndex();
+    if (index) {
+        await index.addText(documents);
+        console.log(await index.similaritySearchScored('public transit'));
+    }
+}
+```
 
 ### Fetch Logs
 

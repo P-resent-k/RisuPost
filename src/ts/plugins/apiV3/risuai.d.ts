@@ -371,11 +371,32 @@ interface Persona {
     note?: string;
 }
 
+type PluginPermission = 'fetchLogs' | 'db' | 'dbWrite' | 'mainDom' | 'replacer'
+    | 'provider' | 'sendChat' | 'embedding' | 'inlay' | 'createInlay';
+
+interface DbFieldFilter {
+    include?: Record<string, string[]>;
+    exclude?: Record<string, string[]>;
+}
+
+/** Tests observe the original values. Use numbers for array indexes. */
+type DatabasePatchOperation =
+    | { op: 'test'; path: (string | number)[]; value?: unknown }
+    | { op: 'replace'; path: (string | number)[]; value: unknown };
+
+/** A live host-side index. Each operation checks the embedding permission. */
+interface EmbeddingIndex {
+    addText(texts: string[]): Promise<void>;
+    similaritySearchScored(query: string): Promise<[string, number][]>;
+}
+
 /**
  * Database subset with limited access to allowed keys only.
  * Plugins can only access these specific database properties for security.
  */
 interface DatabaseSubset {
+    /** Filtered keys ignored by setDatabase and setDatabaseLite. Use patchDatabase to edit them. */
+    readonly __partialKeys?: string[];
     /** Array of characters and group chats */
     characters?: any[];
     /** Risuai modules */
@@ -1318,7 +1339,7 @@ interface RisuaiPluginAPI {
     getCharacter(): Promise<any>;
 
     /**
-     * Sets the current character
+     * Sets the current character. Requires dbWrite. Request it before reading data to edit.
      * @param character - Character object to set
      *
      * @example
@@ -1349,7 +1370,7 @@ interface RisuaiPluginAPI {
     getCharacterFromIndex(index: number): Promise<any|null>;
 
     /**
-     * Saves a character at a specific index
+     * Saves a character at a specific index. Requires dbWrite.
      * @param index - Character index
      * @param character - Character object to save
      */
@@ -1412,7 +1433,7 @@ interface RisuaiPluginAPI {
     
 
     /**
-     * Saves a chat at a specific index
+     * Saves a chat at a specific index. Requires dbWrite.
      *
      * A placeholder chat (`_placeholder: true`, see `getChatFromIndex`) only
      * updates the chat's name/folder fields; a placeholder with an edited body
@@ -1544,17 +1565,24 @@ interface RisuaiPluginAPI {
      * }
      * ```
      */
-    getDatabase(includeOnly:string[]|'all' = 'all'): Promise<DatabaseSubset|null>;
+    getDatabase(includeOnly?: string[] | 'all', options?: DbFieldFilter): Promise<DatabaseSubset | null>;
 
     /**
-     * Sets the database (lightweight save)
+     * Validates all steps before changing the requested fields. Requires dbWrite
+     * and also db when using a test. Returns false on denied access. A failed
+     * test or an invalid path rejects the promise. Read fresh data before retrying.
+     */
+    patchDatabase(operations: DatabasePatchOperation[]): Promise<boolean>;
+
+    /**
+     * Sets the database (lightweight save). Requires dbWrite.
      * The `plugins` property is ignored.
      * @param db - DatabaseSubset object to save, excluding `plugins`
      */
     setDatabaseLite(db: Omit<DatabaseSubset, 'plugins'>): Promise<void>;
 
     /**
-     * Sets the database (full save with sync)
+     * Sets the database (full save with sync). Requires dbWrite.
      * In `plugins`, only API 3.0 plugins that are new or whose script changed are applied,
      * each after the user confirms. Removing, reordering, enabling or disabling plugins is ignored.
      * @param db - DatabaseSubset object to save
@@ -2122,12 +2150,18 @@ interface RisuaiPluginAPI {
         saveMethod: string;
     }>
 
+    /** Ranks unique documents using the configured embedding model. Returns [] on denial. */
+    similaritySearchScored(query: string, documents: string[]): Promise<[string, number][]>;
+
+    /** Creates a reusable search index, or returns null if embedding access is denied. */
+    createEmbeddingIndex(): Promise<EmbeddingIndex | null>;
+
     /**
-     * Requests permission for a specific action
-     * @param permission - Permission string (e.g. 'fetchLogs'|'db'|'mainDom')
+     * Requests one V3 permission. Unknown names always return false.
+     * @param permission - createInlay is a legacy alias for inlay.
      * @returns True if permission granted, false otherwise
      */
-    requestPluginPermission(permission: string): Promise<boolean>;
+    requestPluginPermission(permission: PluginPermission | (string & {})): Promise<boolean>;
 
     /**
      * Unwraps a SafeClassArray into a standard array

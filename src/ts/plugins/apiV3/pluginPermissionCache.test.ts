@@ -4,6 +4,8 @@ import {
     createPluginPermissionGate,
     groupPermissionItems,
     createPluginScriptHashGetter,
+    pluginPermissions,
+    normalizePluginPermission,
     type PluginPermission,
     type PluginPermissionAnswer,
     type PluginPermissionPrompt,
@@ -87,6 +89,38 @@ describe('createPluginScriptHashGetter', () => {
 })
 
 describe('plugin permission gate', () => {
+    it('lists all nine V3 permissions and preserves the createInlay spelling', async () => {
+        const names = ['fetchLogs', 'db', 'dbWrite', 'mainDom', 'replacer', 'provider', 'sendChat', 'embedding', 'inlay']
+        expect(pluginPermissions).toEqual(names)
+        for (const name of names) expect(normalizePluginPermission(name)).toBe(name)
+        expect(normalizePluginPermission('createInlay')).toBe('inlay')
+        for (const invalid of ['__proto__', 'DBWRITE', 'dbWrite ', 'all', null, ['db'], {}]) {
+            expect(normalizePluginPermission(invalid)).toBeUndefined()
+        }
+        const h = makeHarness()
+        const gate = h.restart()
+        const results = await Promise.all(pluginPermissions.map(name => gate.request('A', 'a', name)))
+        expect(results.every(Boolean)).toBe(true)
+        expect(h.dialogs.map(d => d.map(i => i.permission))).toEqual([names])
+        await gate.resetScript('a')
+        expect(h.stored()?.cache).toEqual([])
+    })
+
+    it('does not inherit dbWrite or embedding from a stored read grant and persists each choice', async () => {
+        const h = makeHarness({ cache: [['hash_db', true]] })
+        const gate = h.restart()
+        h.setAnswer((_, permission) => permission === 'dbWrite')
+        const request = (g: typeof gate) => Promise.all(
+            (['db', 'dbWrite', 'embedding'] as const).map(name => g.request('Test', 'hash', name)))
+        expect(await request(gate)).toEqual([true, true, false])
+        expect(await request(h.restart())).toEqual([true, true, false])
+        expect(h.asks()).toEqual(['ask Test dbWrite', 'ask Test embedding'])
+        await gate.resetScript('hash')
+        h.setAnswer(() => true)
+        expect(await request(h.restart())).toEqual([true, true, true])
+        expect(h.dialogs).toHaveLength(2)
+    })
+
     it('asks once for the same code, also after a restart', async () => {
         const h = makeHarness()
         const gate = h.restart()

@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">웹에서 바로 시작</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">내려받기</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.3">1.6.3 변경점</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.4">1.6.4 변경점</a> ·
   <a href="docs/ko/post-tools.md">사용법</a> ·
   <a href="docs/ko/risuregion.md">RisuRegion</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">문제 신고</a><br />
@@ -28,6 +28,12 @@
 설치판은 앱 안의 서버에, 브라우저 단독판은 이 기기의 브라우저에 대화를 저장합니다. 답변과 그림은 직접 고른 모델이 만듭니다. 외부 서비스에 보낸 내용은 해당 서비스가 처리하며 요금이 발생할 수 있습니다.
 
 [설치](#설치와-첫-대화) · [기기 연결](#폰과-pc에서-이어-쓰기) · [긴 대화](#긴-대화와-무거운-봇) · [백업](#업데이트와-백업) · [빌드](#소스에서-빌드)
+
+## 1.6.4에서 달라진 점
+
+- **플러그인이 쓰기 권한을 요청하면 허용 여부를 직접 선택합니다.** `dbWrite`를 요청하자마자 꺼지던 V3 플러그인을 다시 켜 보세요. 기존에 DB 읽기를 허용했어도 쓰기는 따로 묻습니다. 권한 창이 열린 동안 대상 데이터가 바뀌었다면 다시 읽은 뒤 저장해 주세요.
+- **임베딩 검색을 지원합니다.** `embedding`을 허용하면 플러그인이 설정된 모델로 비슷한 문장을 찾을 수 있습니다. 외부 모델을 사용하면 텍스트가 제공업체에 전송되고 요금이 발생할 수 있습니다.
+- **잘못 거부했다면** 설정 → 플러그인에서 해당 플러그인의 메뉴를 열어 **권한 응답 초기화**를 누르세요. 다음에 권한을 요청할 때 다시 선택할 수 있습니다. [개발자용 권한 목록](plugins.md#permissions)
 
 ## 1.6.3에서 달라진 점
 
@@ -93,7 +99,7 @@ Mac 앱은 임시 서명(ad hoc)으로 빌드하며 Apple의 개발자 ID 서명
 3. **캐릭터를 엽니다.** 직접 만들거나 카드 PNG·`.charx`를 창에 끌어 놓습니다. `.risum` 모듈과 `.risup` 프리셋도 가져올 수 있습니다. Windows에서는 연결된 파일을 두 번 눌러도 됩니다.
 4. **첫 메시지를 보냅니다.** 답변 생성 중 홈이나 다른 채팅으로 이동해도 진행 카드에서 상태와 단어 수를 확인하고 멈출 수 있습니다. 카드를 끌어 옮기거나 접어 두세요.
 
-새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.6.3_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
+새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.6.4_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
 
 <details>
 <summary>PC와 폰에서 홈·채팅 화면 보기</summary>

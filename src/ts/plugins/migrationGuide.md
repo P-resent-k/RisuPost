@@ -159,7 +159,10 @@ The following APIs from v2.1 are still available in v3.0:
 - `addRisuReplacer`: Add a custom text replacer
 - `removeRisuReplacer`: Remove a text replacer
 - `safeLocalStorage`: Secure localStorage wrapper (device-specific)
-- `getDatabase`: Get database with limited access
+- `getDatabase` uses `db`. Request selected keys and optionally filter fields with `include` or `exclude`.
+- In RisuPost 1.6.4, request `dbWrite` before reading data for a character, chat or database edit. A previous `db` grant covers reads only.
+- `patchDatabase` edits specific fields with `dbWrite`. Adding a `test` also requires `db`. Keep filtered snapshots out of whole-character setters.
+- `similaritySearchScored` and `createEmbeddingIndex` use the user's configured model and require `embedding`.
 - `pluginStorage`: Plugin-specific storage (save file-specific, syncable)
 - `setDatabaseLite`: Set database (lightweight)
 - `setDatabase`: Set database (full)

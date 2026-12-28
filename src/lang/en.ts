@@ -2044,6 +2044,7 @@ export const languageEnglish = {
     inlayPermissionConsent: "Plugin {} is requesting permission to access the inlay, which may allow it to read, write or edit the inlay content. Do you want to allow this?",
     sendChatConsent: "Plugin {} is requesting permission to send chat messages on your behalf, which will trigger AI responses. Do you want to allow this?",
     pluginPermissionDenyGuide: "Permission request from plugin \"{}\" was denied. Denied permissions will not be asked again.\n\nIf this was a mistake, you can undo it with \"Reset permission responses\" for this plugin in [Settings] > [Plugins].",
+    pluginWriteTargetChanged: 'Data changed while "{}" was waiting for permission. The older copy was not saved. Read the latest data and try again.',
     pluginPermissionDialog: {
         title: "Plugin permission request",
         desc: "The plugins below are requesting these permissions. Your answer is remembered until the plugin's code changes.",
@@ -2052,7 +2053,9 @@ export const languageEnglish = {
         denyAll: "Deny all",
         names: {
             fetchLogs: "Read request logs",
-            db: "Access the full database",
+            db: "Read the database",
+            dbWrite: "Write to the database",
+            embedding: "Use the embedding model",
             mainDom: "Access the main Document",
             replacer: "Replace chat content",
             provider: "Act as an AI provider",
@@ -2061,7 +2064,9 @@ export const languageEnglish = {
         },
         descs: {
             fetchLogs: "Fetches logs, which may expose sensitive information.",
-            db: "Reads the full database, which may expose sensitive information.",
+            db: "Can read sensitive information such as characters, chats and settings.",
+            dbWrite: "Can change or overwrite characters, chat messages and settings. Allow only plugins you trust.",
+            embedding: "Uses your configured embedding model for text similarity searches. An external provider may receive the text and charge for requests.",
             mainDom: "Accesses the main Document, which may expose sensitive information.",
             replacer: "Replaces content in the chat, which may be used to manipulate the conversation.",
             provider: "Accesses the provider, which may allow it to make unauthorized API calls.",

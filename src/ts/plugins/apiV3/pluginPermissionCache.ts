@@ -9,9 +9,17 @@
 // every request made within a short window — or while the dialog is open — is
 // shown in one dialog that lists them all, grouped by plugin.
 
-export type PluginPermission = 'fetchLogs' | 'db' | 'mainDom' | 'replacer' | 'provider' | 'sendChat' | 'inlay'
+// The prompt, persisted decisions and per-plugin reset share one allowlist.
+// A read grant from an older version never grants write or embedding access.
+export const pluginPermissions = [
+    'fetchLogs', 'db', 'dbWrite', 'mainDom', 'replacer', 'provider', 'sendChat', 'embedding', 'inlay',
+] as const
+export type PluginPermission = typeof pluginPermissions[number]
 
-export const pluginPermissions: PluginPermission[] = ['fetchLogs', 'db', 'mainDom', 'replacer', 'provider', 'sendChat', 'inlay']
+export function normalizePluginPermission(value: unknown): PluginPermission | undefined {
+    if (value === 'createInlay') return 'inlay'
+    return pluginPermissions.find(permission => permission === value)
+}
 
 type PluginScriptHasher = (data: Uint8Array) => Promise<string>
 
@@ -144,6 +152,7 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
         scriptHash: string,
         permission: PluginPermission,
         reconfirm: boolean | 'periodically' = false,
+        beforePrompt?: () => void,
     ): Promise<boolean> {
         // `requestPluginPermission` hands plugins this call with any string.
         if (!pluginPermissions.includes(permission)) return false
@@ -160,6 +169,9 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
             if (early !== undefined) return early
         }
 
+        // Only implicit writes that actually wait for consent need to capture
+        // their targets. This includes requests joining an existing dialog.
+        beforePrompt?.()
         return new Promise<boolean>((resolve, reject) => {
             // A request for a pair already waiting shares its answer; one made
             // while the dialog is open joins that dialog.

@@ -2197,6 +2197,7 @@ export const languageKorean = {
     "플러그인 {} 이(가) 사용자 대신 채팅 메시지를 전송할 권한을 요청합니다. AI 응답이 트리거됩니다. 허용하시겠습니까?",
   pluginPermissionDenyGuide:
     '플러그인 "{}"의 권한 요청을 거부했습니다. 거부한 권한은 다시 묻지 않습니다.\n\n실수로 거부했다면 [설정] > [플러그인]에서 해당 플러그인의 "권한 응답 초기화"로 되돌릴 수 있습니다.',
+  pluginWriteTargetChanged: '"{}"의 쓰기 권한을 확인하는 동안 데이터가 바뀌어 이전 내용을 저장하지 않았습니다. 최신 내용을 확인한 뒤 다시 시도해 주세요.',
   pluginPermissionDialog: {
     title: "플러그인 권한 요청",
     desc: "아래 플러그인이 다음 권한을 요청합니다. 응답은 플러그인 코드가 바뀔 때까지 기억됩니다.",
@@ -2205,7 +2206,9 @@ export const languageKorean = {
     denyAll: "모두 거부",
     names: {
       fetchLogs: "로그 가져오기",
-      db: "전체 데이터베이스 접근",
+      db: "데이터베이스 읽기",
+      dbWrite: "데이터베이스 쓰기",
+      embedding: "임베딩 모델 사용",
       mainDom: "메인 Document 접근",
       replacer: "채팅 내용 교체",
       provider: "Provider 접근",
@@ -2214,7 +2217,9 @@ export const languageKorean = {
     },
     descs: {
       fetchLogs: "로그를 가져옵니다. 민감한 정보가 노출될 수 있습니다.",
-      db: "전체 데이터베이스에 접근합니다. 민감한 정보가 노출될 수 있습니다.",
+      db: "캐릭터, 대화와 설정 등 민감한 정보를 읽을 수 있습니다.",
+      dbWrite: "캐릭터, 대화 내용과 설정을 변경하거나 덮어쓸 수 있습니다. 신뢰하는 플러그인에만 허용하세요.",
+      embedding: "텍스트 유사도 검색에 설정된 임베딩 모델을 사용합니다. 외부 모델을 쓰면 제공업체로 텍스트가 전송되고 요금이 발생할 수 있습니다.",
       mainDom: "메인 Document에 접근합니다. 민감한 정보가 노출될 수 있습니다.",
       replacer: "채팅 내용을 교체합니다. 대화 조작에 사용될 수 있습니다.",
       provider: "Provider에 접근합니다. 무단 API 호출이 발생할 수 있습니다.",

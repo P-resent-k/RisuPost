@@ -336,9 +336,17 @@ async function worker(key: string) {
     workers.delete(key);
 }
 
+// An optimistic guard for a plugin waiting for consent or fetching several
+// keys for a patch. It must not overwrite an intervening local storage edit.
+let writeRevision = 0
+export function storageWriteRevision() {
+    return writeRevision
+}
+
 // Append an intent to the key's FIFO; resolves with `superseded` once the
 // server holds this write or a newer one for the key.
 function enqueue(key: string, op: PendingOp, sync: boolean): Promise<boolean> {
+    writeRevision++
     return new Promise<boolean>((resolve, reject) => {
         let queue = queues.get(key);
         if (!queue) queues.set(key, (queue = []));

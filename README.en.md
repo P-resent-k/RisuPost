@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">Open in browser</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">Download</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.3">1.6.3 notes</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.6.4">1.6.4 notes</a> ·
   <a href="docs/en/post-tools.md">Guide</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">Issues</a><br />
   <a href="README.md">한국어</a> · <strong>English</strong>
@@ -27,6 +27,12 @@
 Installed apps store your library on their built-in server. The browser edition saves it in your browser on this device. You choose the models for replies and images. External providers process what you send them and may charge for requests.
 
 [Install](#install-and-start-a-chat) · [Sync](#switch-devices) · [Long chats](#long-chats-and-large-characters) · [Backups](#backups-and-updates) · [Build](#building-from-source)
+
+## What's new in 1.6.4
+
+- **Approve database changes separately.** Re-enable any V3 plugin that stopped when it requested `dbWrite`. The app asks for permission even if you previously granted read access. If the target changes during approval, read it again before saving.
+- **Allow embedding searches per plugin.** With `embedding`, plugins can search for similar text using the configured model. An external model can send text to the provider and incur charges.
+- **Change an earlier decision** in Settings → Plugins. Open the plugin menu and reset its permission responses. The next request prompts you again. [V3 permissions for developers](plugins.md#permissions)
 
 ## What's new in 1.6.3
 
@@ -92,7 +98,7 @@ The Mac app uses an ad hoc signature. It has no Developer ID signature or Apple 
 3. **Create a character or drop in a card** in PNG or `.charx` format. You can also drop in `.risum` modules and `.risup` presets. Windows can open associated files with a double-click.
 4. **Send a message.** You can visit another chat or the home screen during generation. The floating card shows progress and a word count. Move it, collapse it, or use it to stop generation.
 
-New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.6.3_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
+New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.6.4_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
 
 <details>
 <summary>See the home and chat screens on PC and phone</summary>
