@@ -1,0 +1,1 @@
+export{t as default}from"./GuardedRoot-pr-EDiRi.js";
