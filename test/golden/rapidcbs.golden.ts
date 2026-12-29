@@ -18,7 +18,7 @@ beforeAll(async () => {
 afterAll(async () => { await app?.close() })
 
 describe('Performance features in the production bundle', () => {
-    test('starts with only RapidCBS 2.0 and supports switching without a restart', async () => {
+    test('starts with only PostCBS and supports switching without a restart', async () => {
         await app.page.waitForFunction(async () => {
             const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
             return rapid.isRapidCbsReady()
@@ -184,6 +184,7 @@ describe('Performance features in the production bundle', () => {
             await previous.waitFor({ state: 'visible', timeout: 8000 })
             expect((await previous.innerText()).trim()).toBe('이전 RapidCBS로 돌아가기')
             expect(await selector.inputValue()).toBe('rapid2')
+            expect(await selector.locator('option:checked').textContent()).toBe('PostCBS (기본값)')
             const initial = await selector.elementHandle()
             await previous.click()
             await app.page.waitForFunction(async () => {
@@ -191,7 +192,7 @@ describe('Performance features in the production bundle', () => {
                 return rapid.isRapidCbsReady() && !rapid.rapidCbsStats()
             }, null, { timeout: 5000 })
             expect(await selector.inputValue()).toBe('rapid')
-            expect((await previous.innerText()).trim()).toBe('RapidCBS 2.0 다시 사용하기')
+            expect((await previous.innerText()).trim()).toBe('PostCBS 다시 사용하기')
             await previous.click()
             await app.page.waitForFunction(async () => {
                 const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
@@ -202,9 +203,9 @@ describe('Performance features in the production bundle', () => {
                 await lang.changeLanguage('ja')
             })
             expect(await initial.evaluate((el: HTMLSelectElement) => [el.isConnected, el.value, el.selectedOptions[0].textContent]))
-                .toEqual([true, 'rapid2', 'RapidCBS 2.0（標準）'])
+                .toEqual([true, 'rapid2', 'PostCBS（標準）'])
             expect((await app.page.locator('[data-setting-id="adv.useRapidCbs"] [role="combobox"]').innerText()).trim())
-                .toBe('RapidCBS 2.0（標準）')
+                .toBe('PostCBS（標準）')
             expect((await previous.innerText()).trim()).toBe('以前の RapidCBS に戻す')
             await selector.selectOption('js', { force: true })
             expect(await app.G((G: any) => G.db().useRapidCbs)).toBe(false)

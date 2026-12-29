@@ -4,7 +4,7 @@
 
 검토안 · 2026년 12월 29일 KST · RisuPost 1.6.4 · `native-app` · 기준 커밋 `eacc41a07`
 
-아래 수치는 구현 전 기준선이다. A~H와 RapidCBS 2.0을 적용한 결과, 설정 방법과 재현 명령은 [구현·검증 보고서](./performance-implementation-1.6.4.md)에 정리했다.
+아래 수치는 구현 전 기준선이다. A~H와 PostCBS를 적용한 결과, 설정 방법과 재현 명령은 [구현·검증 보고서](./performance-implementation-1.6.4.md)에 정리했다.
 
 ## 1. 의사결정 요약
 

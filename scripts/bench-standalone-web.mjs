@@ -150,7 +150,7 @@ try {
                         return rapid.isRapidCbsReady() && !!rapid.rapidCbsStats() && !rapid.rapidCbsLoadFailed()
                     })
                     assert.deepEqual(dialogs, [])
-                    console.log(engine, 'cold RapidCBS JS recovery OK')
+                    console.log(engine, 'cold PostCBS JS recovery OK')
                 } finally {
                     await cold.close()
                 }
@@ -189,8 +189,8 @@ try {
                 // Preserve an unchanged optional module, refuse tampered
                 // bytes, and never preload a large unused runtime on update.
                 const service = await readFile(path.join(dir, 'app-worker.js'), 'utf8')
-                const optional = [/assets\/ort-wasm-simd-threaded-[\w-]+\.mjs/, /assets\/worker-[\w-]+\.js/,
-                    /assets\/ort-wasm-simd-threaded-[\w-]+\.wasm/].map(pattern => service.match(pattern)?.[0])
+                const optional = [/assets\/transformers\.web-[\w-]+\.js/, /assets\/editor\.worker-[\w-]+\.js/,
+                    /assets\/ort-wasm-simd-threaded(?:\.jsep)?-[\w-]+\.wasm/].map(pattern => service.match(pattern)?.[0])
                 assert.ok(optional.every(Boolean))
                 await page.evaluate(async ([module, altered]) => {
                     const cache = await caches.open((await caches.keys())[0])
@@ -399,7 +399,7 @@ try {
             }
             if (!prod && flag('rapid')) {
                 await checkRapid()
-                console.log(engine, 'offline default RapidCBS 2.0 startup OK')
+                console.log(engine, 'offline default PostCBS startup OK')
             }
             await shot('offline')
             console.log(engine, live && engine === 'webkit' ? 'reload' : 'offline',(await page.locator('body').innerText()).slice(0,380))

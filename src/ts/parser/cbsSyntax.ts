@@ -7,7 +7,7 @@ export function hasPotentialCbs(text: string): boolean {
     return text.includes('<') && /<(?:user|bot|char)>/i.test(text)
 }
 
-// These commands are consumed by the display pipeline, not by RapidCBS.
+// The display pipeline consumes these commands before either CBS engine runs.
 // Require a complete flat literal: in particular, never skip a nested macro.
 const passthrough = /^\{\{(?:img|image|video|audio|bg|asset|asset_prompt|inlay|inlayed|inlayeddata|raw|slot|data)(?:::[^{}#]*)?\}\}$/
 export function isLiteralMediaTag(tag: string) {

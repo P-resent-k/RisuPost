@@ -1,4 +1,4 @@
-// RapidCBS 2.0. Only split expressions with known dependencies and bounded
+// PostCBS. Only split expressions with known dependencies and bounded
 // expansion. Dynamic control flow stays in one WASM call with one budget.
 import type { RCBSHost } from '@panpka/rapidcbs'
 import type { RapidCbsRenderArgs } from '../rapidCbs'

@@ -276,7 +276,7 @@ async function useNext() {
     return { chat, parse }
 }
 
-describe('RapidCBS 2.0', () => {
+describe('PostCBS', () => {
     test('disabling an engine cancels a pending network request and allows a later clean switch', async () => {
         await syncRapidCbsState(false)
         let started!: () => void
@@ -343,7 +343,7 @@ describe('RapidCBS 2.0', () => {
         expect(parse('{{risu}}|{{getvar::logo}}')).toBe(original.replace('/logo2.png', '/legacy-logo.png') + '|' + original)
     })
 
-    test('defaults unversioned RapidCBS to 2.0 and serializes switches and cancellation', async () => {
+    test('defaults unversioned settings to PostCBS and serializes switches and cancellation', async () => {
         expect(rapidCbsMode(makeDb(false) as any)).toBe('js')
         expect(rapidCbsMode(makeDb(true) as any)).toBe('rapid2')
         expect(rapidCbsMode({ ...makeDb(true), rapidCbsVersion: 1 } as any)).toBe('rapid')

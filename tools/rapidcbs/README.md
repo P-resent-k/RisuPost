@@ -1,13 +1,13 @@
-# RisuPost용 RapidCBS 2.0
+# RisuPost용 PostCBS
 
-RisuPost 1.7.0부터 사용하는 기본 엔진이다. 프로젝트 내 **2.0**은 RisuPost에서 제공하는 두 번째 실행 모드를 뜻한다. 원본 패키지의 버전은 `@panpka/rapidcbs@0.3.2`로 유지한다. 고급 설정의 프롬프트·생성 탭에서 이전 RapidCBS로 돌아가거나 JavaScript를 선택할 수 있다.
+RisuPost 1.7.0부터 사용하는 기본 엔진이다. PostCBS는 RisuPost에서 RapidCBS를 바탕으로 개발한 엔진이다. 기존 설정과 호환되도록 저장된 버전 값은 2로 유지한다. 원본 패키지의 버전은 `@panpka/rapidcbs@0.3.2`로 유지한다. 고급 설정의 프롬프트·생성 탭에서 이전 RapidCBS로 돌아가거나 JavaScript를 선택할 수 있다.
 
 ## 원본과 변경분
 
 - 원본은 panpka의 [RapidCBS v0.3.2](https://github.com/panpka/rapidcbs/tree/c366d2839b00ada0d413c44c108cab45a274e377)이다. 기준 커밋은 `c366d2839b00ada0d413c44c108cab45a274e377`이다.
 - 원본과 파생 엔진은 GPL-3.0-or-later로 제공한다. [원본 라이선스](./LICENSE.txt)를 함께 보관한다.
 - [engine.patch](./engine.patch)는 단일 실행 범위의 호스트 읽기 재사용, RisuPost 플랫폼 정보 전달, 배열·객체 조회와 쓰기 무효화를 추가한다. [indexed.rs](./indexed.rs)는 같은 변수를 재조회할 때 쓰는 인덱스다.
-- 앱은 빌드한 [rcbs2.wasm](../../src/ts/parser/rapid/rcbs2.wasm)을 기본으로 불러온다. 브라우저 단독판은 2.0 WASM과 표시 워커를 오프라인에서도 쓸 수 있도록 저장한다. 기본 앱 빌드에는 Rust 도구나 원본 저장소 연결이 필요 없다. [어댑터](../../src/ts/parser/rapidCbs.ts), [컴파일과 캐시](../../src/ts/parser/rapid/compiled.ts), [표시 워커](../../src/ts/parser/rapid/display.ts)는 앱 소스에 있다.
+- 앱은 빌드한 [rcbs2.wasm](../../src/ts/parser/rapid/rcbs2.wasm)을 기본으로 불러온다. 브라우저 단독판은 PostCBS WASM과 표시 워커를 오프라인에서도 쓸 수 있도록 저장한다. 기본 앱 빌드에는 Rust 도구나 원본 저장소 연결이 필요 없다. [어댑터](../../src/ts/parser/rapidCbs.ts), [컴파일과 캐시](../../src/ts/parser/rapid/compiled.ts), [표시 워커](../../src/ts/parser/rapid/display.ts)는 앱 소스에 있다.
 
 ## 재빌드와 확인
 

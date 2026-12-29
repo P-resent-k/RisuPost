@@ -32,7 +32,7 @@ export const advancedPromptLorebookItems: SettingItem[] = [
 export const advancedPromptTextItems: SettingItem[] = [
     {
         id: 'adv.useRapidCbs', type: 'select', labelKey: 'useRapidCbs',
-        helpKey: 'useRapidCbs', keywords: ['RapidCBS', 'JavaScript', 'WASM'],
+        helpKey: 'useRapidCbs', keywords: ['PostCBS', 'RapidCBS', 'JavaScript', 'WASM'],
         getValue: rapidCbsMode,
         setValue: (db, val) => { void selectRapidCbs(db, val) },
         options: { selectOptions: [
@@ -43,7 +43,7 @@ export const advancedPromptTextItems: SettingItem[] = [
     },
     {
         id: 'adv.rapidCbsPrevious', type: 'button', labelKey: 'rapidCbsCompatibility',
-        keywords: ['RapidCBS', '이전 RapidCBS로 돌아가기'],
+        keywords: ['PostCBS', 'RapidCBS', '이전 RapidCBS로 돌아가기'],
         getValue: db => rapidCbsMode(db) === 'rapid' ? language.rapidCbsRestore : language.rapidCbsPrevious,
         options: { onClick: () => {
             const db = DBState.db
@@ -52,6 +52,7 @@ export const advancedPromptTextItems: SettingItem[] = [
     },
     {
         id: 'adv.rapidCbsRetry', type: 'button', labelKey: 'rapidCbsFallback',
+        keywords: ['PostCBS', 'RapidCBS'],
         condition: ctx => !!ctx.db.useRapidCbs && rapidCbsLoadFailed(),
         getValue: () => language.renderGuard.retry,
         options: { onClick: retryRapidCbs },

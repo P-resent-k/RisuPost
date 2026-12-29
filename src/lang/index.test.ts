@@ -140,6 +140,16 @@ describe('src/lang/index lazy loading (Improvement F)', () => {
         expect(localStorage.getItem('risu-lang')).toBe('en');
     });
 
+    it.each(['en', 'ko', ...LAZY_LANGUAGES])('distinguishes PostCBS from the previous RapidCBS in %s', async (code) => {
+        const pack = await getLanguagePack(code);
+        expect(pack?.rapidCbsDefault).toContain('PostCBS');
+        expect(pack?.rapidCbsRestore).toContain('PostCBS');
+        expect(pack?.rapidCbsLegacy).toContain('RapidCBS');
+        expect(pack?.rapidCbsPrevious).toContain('RapidCBS');
+        expect(pack?.rapidCbsFallback).toContain('JavaScript');
+        expect(pack?.rapidCbsFallback).not.toContain('RapidCBS');
+    });
+
     it.each(LAZY_LANGUAGES)('keeps the pre-auth strings synchronized with the real %s pack', async (code) => {
         localStorage.setItem('risu-lang', code);
         const pending = applyEarlyLanguage();

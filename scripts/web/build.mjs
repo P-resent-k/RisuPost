@@ -69,11 +69,11 @@ for (const rel of (await readdir(out, { recursive: true })).sort()) {
 }
 const engine = core.find(name => /^assets\/rapidEngine-[\w-]+\.js$/.test(name))
 if (!engine || !(await readFile(path.join(out, 'index.html'), 'utf8')).includes(`name="risupost-rapid-engine" content="${engine}"`)) {
-    throw Error('Missing RapidCBS loader or recovery URL in offline install')
+    throw Error('Missing CBS engine loader or recovery URL in offline install')
 }
 if (!core.some(name => /^assets\/rcbs2-[\w-]+\.wasm$/.test(name)) ||
     !core.some(name => /^assets\/display\.worker-[\w-]+\.js$/.test(name))) {
-    throw Error('Missing default RapidCBS engine or display worker in offline install')
+    throw Error('Missing default PostCBS engine or display worker in offline install')
 }
 const packed = gzipSync(Buffer.concat(fragments), { level: 9 })
 const fingerprint = digest(packed)

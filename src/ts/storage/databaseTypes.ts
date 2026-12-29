@@ -414,7 +414,7 @@ export interface Database{
     presetChain: string
     legacyMediaFindings?:boolean
     geminiStream?:boolean
-    /** False selects JavaScript. Defaults to RapidCBS 2.0 from 1.7 onward. */
+    /** False selects JavaScript. Defaults to PostCBS from 1.7 onward. */
     useRapidCbs?:boolean
     /** Absent on pre-1.7 databases. Keep this even for an explicit JS selection. */
     rapidCbsVersion?: 1 | 2

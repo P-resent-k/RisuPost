@@ -3,7 +3,7 @@ import { firstRun, startSession } from './harness/session.mjs'
 
 // A separate page is essential. A previously successful JS import would
 // bypass the network and exercise only the independent WASM retry path.
-test('a cold RapidCBS import survives a failed retry and recovers in the same document', async () => {
+test('a cold PostCBS import survives a failed retry and recovers in the same document', async () => {
     const session = await startSession({ name: 'rapidcbs-reconnect' })
     const { page } = session
     const dialogs: string[] = []

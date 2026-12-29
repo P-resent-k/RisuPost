@@ -427,6 +427,7 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
     },
 }
 
+// 'rapid2' identifies PostCBS in existing settings, plugins and test hooks.
 export type RapidCbsMode = 'js' | 'rapid' | 'rapid2'
 
 export function rapidCbsMode(db: Database): RapidCbsMode {
@@ -489,7 +490,7 @@ async function downloadEngine(src: string | URL) {
     const timeout = setTimeout(() => download.abort(), 20_000)
     try {
         const response = await fetch(src, { signal: download.signal })
-        if (!response.ok) throw new Error('RapidCBS download failed (HTTP ' + response.status + ')')
+        if (!response.ok) throw new Error('CBS engine download failed (HTTP ' + response.status + ')')
         if (WebAssembly.compileStreaming && response.headers.get('content-type')?.includes('application/wasm')) {
             return await WebAssembly.compileStreaming(response)
         }
@@ -570,7 +571,7 @@ export function ensureRapidCbsReady(
         } catch (err) {
             if (id === revision && !warnedLoadFailure) {
                 warnedLoadFailure = true
-                console.warn('[RapidCBS] Initialization failed, using built-in parser:', err)
+                console.warn(requested === 2 ? '[PostCBS]' : '[RapidCBS]', 'Initialization failed, using built-in parser:', err)
             }
             return false
         }
@@ -701,7 +702,7 @@ export function tryRenderRapidCbs(text: string, input: RapidCbsRenderArgs): stri
         if (++consecutiveErrors >= RAPIDCBS_ERROR_THRESHOLD) pausedUntilMs = now + RAPIDCBS_COOLDOWN_MS
         if (!warnedRenderFailure) {
             warnedRenderFailure = true
-            console.warn('[RapidCBS] Render failed; falling back to built-in parser:', err)
+            console.warn(version === 2 ? '[PostCBS]' : '[RapidCBS]', 'Render failed, using built-in parser:', err)
         }
         return null
     }

@@ -2183,7 +2183,7 @@ function risuChatParserInner(da:string, arg:{
         }
     }
 
-    // Opt-in RapidCBS (Rust/WASM): bypass when caller relies on `arg.var`
+    // PostCBS and legacy RapidCBS (Rust/WASM): bypass when caller relies on `arg.var`
     // (`{{declare::...}}` mutation), shared `#func` maps, or re-entrant calls.
     if (
         isRapidCbsEnabled(db)

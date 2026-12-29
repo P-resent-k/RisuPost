@@ -158,7 +158,7 @@ function frozenBackupDb() {
 describe('G14 setDatabase golden', () => {
     // 1.7 adds useRapidCbs and rapidCbsVersion to all four fixtures so a
     // versionless 1.6.x database picks up the new default exactly once.
-    test('RapidCBS 2.0 is the default for new and pre-1.7 databases', () => {
+    test('PostCBS is the default for new and pre-1.7 databases', () => {
         for (const input of [{}, { useRapidCbs: false }, { useRapidCbs: true }]) {
             expect(run(input).db).toMatchObject({ useRapidCbs: true, rapidCbsVersion: 2 })
         }

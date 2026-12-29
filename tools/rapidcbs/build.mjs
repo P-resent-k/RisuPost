@@ -37,7 +37,7 @@ try {
         if (!names.has(name)) throw Error('Missing export ' + name)
     }
     if (process.argv.includes('--check')) {
-        if (!bytes.equals(readFileSync(output))) throw Error('RapidCBS 2.0 binary does not match source and toolchain')
+        if (!bytes.equals(readFileSync(output))) throw Error('PostCBS binary does not match source and toolchain')
     } else {
         mkdirSync(dirname(output), { recursive: true })
         copyFileSync(artifact, output)

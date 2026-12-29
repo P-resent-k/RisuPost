@@ -32,9 +32,9 @@ Installed apps store your library on their built-in server. The browser edition 
 
 - **Prepare the next message faster in long chats.** RisuPost reuses token counts for unchanged messages and skips loading full images that fall outside the prompt when possible. Chained lorebook entries can also skip text they have already searched.
 - **Spend less time rendering and saving.** Streaming keeps earlier messages ready to display and reuses matches for misspelled image names. Reopening a chat skips checks on unused copies. Update your server to 1.7.0 as well to send just the edited messages when possible.
-- **RapidCBS 2.0 is now the default.** It speeds up templates that read the same lists and variables repeatedly, such as inventories and status panels. If an older character renders differently, open **Settings → More settings → Advanced Settings → Prompt & Generation → Switch to previous RapidCBS**. You can also select JavaScript on that page.
+- **PostCBS is now the default.** It speeds up templates that read the same lists and variables repeatedly, such as inventories and status panels. If an older character renders differently, open **Settings → More settings → Advanced Settings → Prompt & Generation → Switch to previous RapidCBS**. You can also select JavaScript on that page.
 - **PostMemory has been removed.** Existing chats retain their original data. This version no longer manages memory cards or includes them in prompts. Hypa V3 summaries remain available. Make a full backup before updating.
-- **Load fewer translations at startup.** Six languages now load on demand alongside built-in Korean and English. The browser edition saves all eight for offline use. [Benchmarks and limitations in Korean](docs/ko/performance-implementation-1.6.4.md)
+- **Load fewer translations at startup.** Six languages now load on demand alongside built-in Korean and English. The browser edition saves all eight for offline use. [Performance comparison in Korean](https://skylight0331.github.io/RisuPost/patch-notes/1.7.0/#performance) · [Test conditions in Korean](docs/ko/performance-implementation-1.6.4.md)
 
 ## What's new in 1.6.4
 
