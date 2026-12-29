@@ -1,0 +1,1 @@
+export{t as initKeepAwake}from"./keepAwake.svelte-BDO5tlm7.js";
