@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="canonical" href="https://skylight0331.github.io/RisuPost/patch-notes/1.7.1/themes/"><title>RisuPost · New UI 기본형과 전용형 · 40개 프리셋</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #f8f8f5; color: #20201e; word-break: keep-all;
+    font: 15px/1.55 "Pretendard", "Apple SD Gothic Neo", system-ui, sans-serif;
+  }
+  main { max-width: 1440px; margin: auto; padding: 40px 4%; display: grid; grid-template-columns: 188px minmax(0,1fr); gap: 44px; }
+  a { color: inherit; text-decoration: none; }
+  a:focus-visible { outline: 3px solid #b52648; outline-offset: 3px; }
+  aside { align-self: start; position: sticky; top: 28px; overflow-y: auto; max-height: calc(100vh - 56px); }
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 800; margin-bottom: 24px; }
+  .brand::before { content: ""; width: 17px; height: 17px; background: #bf2e51; border-radius: 5px; transform: rotate(-10deg); }
+  nav { display: grid; font-size: 14px; color: #444442; }
+  nav a { font-variant-numeric: tabular-nums; padding: 7px 2px; border-bottom: 1px solid #deded9; }
+  nav a:hover, section header a:hover { color: #a52141; text-decoration: underline; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(30px, 4vw, 54px); letter-spacing: -.045em; line-height: 1.22; margin-bottom: 14px; }
+  h1 span { color: #a52243; font-weight: 500; }
+  h2 { font-size: clamp(19px, 2vw, 25px); letter-spacing: -.032em; }
+  p { color: #555550; }
+  section { padding: 26px 0 38px; margin-top: 14px; border-top: 1px solid #ccccc5; }
+  section:first-of-type { margin-top: 32px; }
+  section header { display: flex; align-items: baseline; gap: 6px 10px; flex-wrap: wrap; }
+  section span { color: #ad2345; font: 600 16px/1.4 ui-monospace, monospace; }
+  section p { margin: 4px 0 18px; }
+  article { min-width: 0; }
+  section { scroll-margin-top: 72px; }
+  h3 { margin: 0; font-size: 16px; }
+  [data-variant] { margin-top: 20px; }
+  [data-variant] + [data-variant] { margin-top: 32px; }
+  [data-variant="standard"] h3 { color: #0d6262; }
+  [data-variant="themed"] h3 { color: #982040; }
+  .drawer { width: min(100%, 320px); }
+  .pair { align-items: start; }
+  fieldset {
+    display: flex; width: fit-content; max-width: 100%; align-items: center; flex-wrap: wrap;
+    position: sticky; z-index: 1; top: 6px; gap: 4px; margin: 20px 0; padding: 4px;
+    background: #eeede8; border: 1px solid #d8d7d3; border-radius: 12px;
+  }
+  fieldset legend, fieldset input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  fieldset label { cursor: pointer; font-size: 14px; font-weight: 600; border-radius: 8px; padding: 8px 16px; }
+  fieldset label:has(:checked) { background: #282724; color: white; }
+  fieldset label:has(:focus-visible) { outline: 2px solid #a82243; }
+  article:has([value="standard"]:checked) [data-variant="themed"],
+  article:has([value="themed"]:checked) [data-variant="standard"] { display: none; }
+  details summary { color: #8c1834; font-weight: 600; cursor: pointer; margin: 16px 0 12px; }
+  section header a { margin-left: auto; font: 14px/1.5 ui-monospace, monospace; color: #8c1834; overflow-wrap: anywhere; }
+  section .pair { display: grid; grid-template-columns: minmax(0, 1fr) 23%; align-items: start; gap: 2%; }
+  img { display: block; width: 100%; height: auto; border-radius: 8px; box-shadow: 0 0 0 1px #25201e22; }
+  @media (max-width: 930px) {
+    main { display: block; padding: 20px; }
+    aside { position: static; max-height: none; margin-bottom: 22px; }
+    .brand { margin-bottom: 10px; }
+    nav { display: flex; overflow-x: auto; gap: 18px; }
+    nav a { white-space: nowrap; }
+    section header a { margin-left: 0; }
+  }
+  @media (max-width: 600px) {
+    fieldset label { font-size: 13px; padding-inline: 11px; }
+    section .pair { grid-template-columns: 1fr; gap: 17px; }
+    section .pair a:last-child { width: min(74%, 330px); margin: auto; }
+    section header a { width: 100%; }
+  }
+
+  .mobile-nav,.return {display:none}
+  .relnav{margin:0 0 19px}
+  .brand{position:relative}
+  section .pair {row-gap:18px}
+  section header a {padding:7px 0}
+  @media(max-width:930px){
+    aside>nav {display:none}
+    .mobile-nav,.return {display:block}
+    .mobile-nav summary{padding:9px 0;margin:0;font-size:15px;line-height:1.7}
+    .mobile-nav nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:0 10px}
+    .mobile-nav a {display:flex;align-items:center;font-size:13px;min-height:44px;white-space:normal}
+    .return {text-align:right;margin-top:13px}
+    .return a{font-size:14px;color:#92203c;padding:12px 2px;display:inline-block;font-weight:650}
+    section {padding:23px 0 14px}
+    aside {margin-bottom:3px}
+  }
+  @media(prefers-color-scheme:dark){
+    html{color-scheme:dark}
+    body{background:#19191f;color:#fcf3ee}p,nav{color:#d5cfd9}
+    h1 span,h2 span,section span,section header a,details summary,.return a,body .relnav a:not(.bundle),nav a:hover,section header a:hover{color:#ffa8b3}
+    nav a,section{border-color:#423d48}
+    [data-variant="standard"] h3{color:#92d9cf}
+    [data-variant="themed"] h3{color:#ffa9b6}
+    fieldset{background:#26262d;border-color:#49424e}
+    fieldset label:has(:checked){background:#f9dada;color:#401523}
+    .relnav a.bundle{background:#a9234b;color:#fff}
+  }
+  .relnav { display:flex;gap:10px;flex-wrap:wrap;justify-content:space-between;align-items:center; }
+  .relnav a { color:#981c40; font-weight:700; padding:10px 0; }
+  .relnav .bundle { color:white; background:#a32243; border-radius:10px; padding:10px 14px; }
+  :focus-visible { outline:3px solid #bb3154; outline-offset:3px; }
+  :target { scroll-margin-top:76px; }
+  @media(max-width:410px){fieldset label{padding-inline:8px}fieldset{gap:2px}}
+</style>
+</head>
+<body>
+<main id="top">
+  <aside>
+    <a href="#top" class="brand">RisuPost</a>
+    <nav aria-label="테마 목록"><a href="#discord">01 디스코드</a>
+<a href="#gemini">02 Gemini</a>
+<a href="#gpt">03 GPT</a>
+<a href="#medieval">04 중세 판타지</a>
+<a href="#cyberpunk">05 사이버펑크</a>
+<a href="#everyday">06 현대 일상</a>
+<a href="#urban">07 현대 판타지</a>
+<a href="#future">08 미래</a>
+<a href="#dystopia">09 디스토피아</a>
+<a href="#wasteland">10 포스트 아포칼립스</a>
+<a href="#detective">11 추리</a>
+<a href="#orbit">12 우주 항해</a>
+<a href="#retro">13 레트로 PC</a>
+<a href="#comic">14 일본 만화</a>
+<a href="#wuxia">15 무협</a>
+<a href="#palace">16 조선 궁중극</a>
+<a href="#gothic">17 고딕 호러</a>
+<a href="#abyss">18 심해</a>
+<a href="#pixel">19 픽셀 RPG</a>
+<a href="#film">20 아날로그 필름</a></nav><details class="mobile-nav"><summary>테마 20종 바로 가기</summary><nav aria-label="테마 목록"><a href="#discord">01 디스코드</a>
+<a href="#gemini">02 Gemini</a>
+<a href="#gpt">03 GPT</a>
+<a href="#medieval">04 중세 판타지</a>
+<a href="#cyberpunk">05 사이버펑크</a>
+<a href="#everyday">06 현대 일상</a>
+<a href="#urban">07 현대 판타지</a>
+<a href="#future">08 미래</a>
+<a href="#dystopia">09 디스토피아</a>
+<a href="#wasteland">10 포스트 아포칼립스</a>
+<a href="#detective">11 추리</a>
+<a href="#orbit">12 우주 항해</a>
+<a href="#retro">13 레트로 PC</a>
+<a href="#comic">14 일본 만화</a>
+<a href="#wuxia">15 무협</a>
+<a href="#palace">16 조선 궁중극</a>
+<a href="#gothic">17 고딕 호러</a>
+<a href="#abyss">18 심해</a>
+<a href="#pixel">19 픽셀 RPG</a>
+<a href="#film">20 아날로그 필름</a></nav></details>
+  </aside>
+  <article>
+    <p class="relnav"><a href="../">← 1.7.1 패치노트</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost-New-UI-40.zip" class="bundle">40개 ZIP 받기 ↓</a></p>
+    <h1>New UI 테마 <span>20종</span></h1>
+    <p><strong>기본형과 전용형 · 프리셋 40개</strong></p>
+    <p>RisuPost 1.7.1 앱 창에 <strong>.risutheme 또는 테마 ZIP</strong>을 끌어다 놓으면 첫 번째 유효한 테마가 적용됩니다. 나머지도 목록에 저장됩니다.</p>
+    <p>설정 → 디스플레이에서 <strong>New RisuPost UI 사용</strong>을 켜세요. 현재 테마 프리셋에서 <strong>가져오기</strong>를 누르면 여러 파일을 한꺼번에 추가할 수 있습니다.
+       기본형은 기존 New UI 배치를 유지하고 전용형은 테마별 화면 구성을 사용합니다.</p>
+    <fieldset>
+            <legend>화면 구성</legend>
+            <label><input type="radio" name="view" value="both" checked>두 버전 비교</label>
+            <label><input type="radio" name="view" value="standard">기본형</label>
+            <label><input type="radio" name="view" value="themed">전용형</label>
+        </fieldset>
+    <section id="discord"><h2><span>01</span> 디스코드 · 라운지</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/01-discord-standard.risutheme" download>01-discord-standard.risutheme</a></header>
+                <p>짙은 회색 라운지와 촘촘하게 이어지는 시간 표시 메시지</p>
+                <div class="pair"><a href="preview/discord-standard.jpg"><img src="preview/discord-standard.jpg" alt="디스코드 · 라운지 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/discord-standard-phone.jpg"><img src="preview/discord-standard-phone.jpg" alt="디스코드 · 라운지 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/01-discord-themed.risutheme" download>01-discord-themed.risutheme</a></header>
+                <p>캐릭터 아이콘 열과 # 채널, 오른쪽 참여자 목록</p>
+                <div class="pair"><a href="preview/discord.jpg"><img src="preview/discord.jpg" alt="디스코드 · 라운지 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/discord-phone.jpg"><img src="preview/discord-phone.jpg" alt="디스코드 · 라운지 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>참여자 패널과 채널 목록 보기</summary>
+            <div class="pair"><a href="panels/discord-members.jpg"><img src="panels/discord-members.jpg" alt="PC 참여자 패널" width="1480" height="760" loading="lazy"></a><a href="panels/discord-channels.jpg"><img src="panels/discord-channels.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="gemini"><h2><span>02</span> Gemini · 오로라</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/02-gemini-standard.risutheme" download>02-gemini-standard.risutheme</a></header>
+                <p>푸른 말풍선과 넓게 펼친 답변, 은은한 그라데이션 입력창</p>
+                <div class="pair"><a href="preview/gemini-standard.jpg"><img src="preview/gemini-standard.jpg" alt="Gemini · 오로라 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/gemini-standard-phone.jpg"><img src="preview/gemini-standard-phone.jpg" alt="Gemini · 오로라 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/02-gemini-themed.risutheme" download>02-gemini-themed.risutheme</a></header>
+                <p>최근 채팅과 하단 설정, 입력창 안의 도구와 모델 선택</p>
+                <div class="pair"><a href="preview/gemini.jpg"><img src="preview/gemini.jpg" alt="Gemini · 오로라 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/gemini-phone.jpg"><img src="preview/gemini-phone.jpg" alt="Gemini · 오로라 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>홈과 휴대폰 메뉴 보기</summary>
+            <div class="pair"><a href="panels/gemini-home.jpg"><img src="panels/gemini-home.jpg" alt="PC 홈" width="1100" height="720" loading="lazy"></a><a href="panels/gemini-nav.jpg"><img src="panels/gemini-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="gpt"><h2><span>03</span> GPT · 포커스</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/03-gpt-standard.risutheme" download>03-gpt-standard.risutheme</a></header>
+                <p>오른쪽 질문과 여백이 넓은 본문, 흑백 입력창</p>
+                <div class="pair"><a href="preview/gpt-standard.jpg"><img src="preview/gpt-standard.jpg" alt="GPT · 포커스 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/gpt-standard-phone.jpg"><img src="preview/gpt-standard-phone.jpg" alt="GPT · 포커스 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/03-gpt-themed.risutheme" download>03-gpt-themed.risutheme</a></header>
+                <p>채팅 검색과 기록, 상단 모델 메뉴, 한 줄로 시작하는 입력창</p>
+                <div class="pair"><a href="preview/gpt.jpg"><img src="preview/gpt.jpg" alt="GPT · 포커스 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/gpt-phone.jpg"><img src="preview/gpt-phone.jpg" alt="GPT · 포커스 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>홈과 휴대폰 메뉴 보기</summary>
+            <div class="pair"><a href="panels/gpt-home.jpg"><img src="panels/gpt-home.jpg" alt="PC 홈" width="1100" height="720" loading="lazy"></a><a href="panels/gpt-nav.jpg"><img src="panels/gpt-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="medieval"><h2><span>04</span> 중세 판타지 · 왕의 서약</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/04-medieval-standard.risutheme" download>04-medieval-standard.risutheme</a></header>
+                <p>성채 선화와 금박 양피지, 방패 문장과 밀랍 인장</p>
+                <div class="pair"><a href="preview/medieval-standard.jpg"><img src="preview/medieval-standard.jpg" alt="중세 판타지 · 왕의 서약 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/medieval-standard-phone.jpg"><img src="preview/medieval-standard-phone.jpg" alt="중세 판타지 · 왕의 서약 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/04-medieval-themed.risutheme" download>04-medieval-themed.risutheme</a></header>
+                <p>방패 문장 아래 로마 숫자 목차와 이전·다음 장 이동</p>
+                <div class="pair"><a href="preview/medieval.jpg"><img src="preview/medieval.jpg" alt="중세 판타지 · 왕의 서약 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/medieval-phone.jpg"><img src="preview/medieval-phone.jpg" alt="중세 판타지 · 왕의 서약 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/medieval-nav.jpg"><img src="panels/medieval-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="cyberpunk"><h2><span>05</span> 사이버펑크 · 네온 골목</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/05-cyberpunk-standard.risutheme" download>05-cyberpunk-standard.risutheme</a></header>
+                <p>도쿄 골목의 네온 간판과 여우 홀로그램, 청록·자홍 통신창</p>
+                <div class="pair"><a href="preview/cyberpunk-standard.jpg"><img src="preview/cyberpunk-standard.jpg" alt="사이버펑크 · 네온 골목 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/cyberpunk-standard-phone.jpg"><img src="preview/cyberpunk-standard-phone.jpg" alt="사이버펑크 · 네온 골목 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/05-cyberpunk-themed.risutheme" download>05-cyberpunk-themed.risutheme</a></header>
+                <p>캐릭터 아이콘 열 옆의 청록·자홍 교신 목록과 채널 번호</p>
+                <div class="pair"><a href="preview/cyberpunk.jpg"><img src="preview/cyberpunk.jpg" alt="사이버펑크 · 네온 골목 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/cyberpunk-phone.jpg"><img src="preview/cyberpunk-phone.jpg" alt="사이버펑크 · 네온 골목 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/cyberpunk-nav.jpg"><img src="panels/cyberpunk-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="everyday"><h2><span>06</span> 현대 일상 · 오후 네 시</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/06-everyday-standard.risutheme" download>06-everyday-standard.risutheme</a></header>
+                <p>구름이 떠 있는 하늘 아래 주고받는 메신저 말풍선</p>
+                <div class="pair"><a href="preview/everyday-standard.jpg"><img src="preview/everyday-standard.jpg" alt="현대 일상 · 오후 네 시 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/everyday-standard-phone.jpg"><img src="preview/everyday-standard-phone.jpg" alt="현대 일상 · 오후 네 시 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/06-everyday-themed.risutheme" download>06-everyday-themed.risutheme</a></header>
+                <p>친구 바로가기와 마지막 메시지, 시각이 보이는 연락처 목록</p>
+                <div class="pair"><a href="preview/everyday.jpg"><img src="preview/everyday.jpg" alt="현대 일상 · 오후 네 시 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/everyday-phone.jpg"><img src="preview/everyday-phone.jpg" alt="현대 일상 · 오후 네 시 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/everyday-nav.jpg"><img src="panels/everyday-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="urban"><h2><span>07</span> 현대 판타지 · 이면의 서울</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/07-urban-standard.risutheme" download>07-urban-standard.risutheme</a></header>
+                <p>도시 위에 열린 빛의 문과 초상을 감싸는 마법진</p>
+                <div class="pair"><a href="preview/urban-standard.jpg"><img src="preview/urban-standard.jpg" alt="현대 판타지 · 이면의 서울 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/urban-standard-phone.jpg"><img src="preview/urban-standard-phone.jpg" alt="현대 판타지 · 이면의 서울 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/07-urban-themed.risutheme" download>07-urban-themed.risutheme</a></header>
+                <p>마법진으로 감싼 캐릭터와 계약 기록, 동료 바로가기</p>
+                <div class="pair"><a href="preview/urban.jpg"><img src="preview/urban.jpg" alt="현대 판타지 · 이면의 서울 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/urban-phone.jpg"><img src="preview/urban-phone.jpg" alt="현대 판타지 · 이면의 서울 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/urban-nav.jpg"><img src="panels/urban-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="future"><h2><span>08</span> 미래 · 해상도시</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/08-future-standard.risutheme" download>08-future-standard.risutheme</a></header>
+                <p>해상 철로와 열차 승차권을 닮은 대화창, 유선형 입력창</p>
+                <div class="pair"><a href="preview/future-standard.jpg"><img src="preview/future-standard.jpg" alt="미래 · 해상도시 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/future-standard-phone.jpg"><img src="preview/future-standard-phone.jpg" alt="미래 · 해상도시 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/08-future-themed.risutheme" download>08-future-themed.risutheme</a></header>
+                <p>정거장처럼 이어진 대화 목록과 노선 이동 버튼</p>
+                <div class="pair"><a href="preview/future.jpg"><img src="preview/future.jpg" alt="미래 · 해상도시 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/future-phone.jpg"><img src="preview/future-phone.jpg" alt="미래 · 해상도시 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/future-nav.jpg"><img src="panels/future-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="dystopia"><h2><span>09</span> 디스토피아 · 제7기록국</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/09-dystopia-standard.risutheme" download>09-dystopia-standard.risutheme</a></header>
+                <p>붉은 검열선과 일련번호가 찍힌 흑백 기록지</p>
+                <div class="pair"><a href="preview/dystopia-standard.jpg"><img src="preview/dystopia-standard.jpg" alt="디스토피아 · 제7기록국 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/dystopia-standard-phone.jpg"><img src="preview/dystopia-standard-phone.jpg" alt="디스토피아 · 제7기록국 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/09-dystopia-themed.risutheme" download>09-dystopia-themed.risutheme</a></header>
+                <p>일련번호가 붙은 문서 대장과 대화 탭</p>
+                <div class="pair"><a href="preview/dystopia.jpg"><img src="preview/dystopia.jpg" alt="디스토피아 · 제7기록국 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/dystopia-phone.jpg"><img src="preview/dystopia-phone.jpg" alt="디스토피아 · 제7기록국 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/dystopia-nav.jpg"><img src="panels/dystopia-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="wasteland"><h2><span>10</span> 포스트 아포칼립스 · 다시, 봄</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/10-wasteland-standard.risutheme" download>10-wasteland-standard.risutheme</a></header>
+                <p>풀과 덩굴이 자란 폐허, 버려진 버스와 새잎을 끼운 생존 일지</p>
+                <div class="pair"><a href="preview/wasteland-standard.jpg"><img src="preview/wasteland-standard.jpg" alt="포스트 아포칼립스 · 다시, 봄 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/wasteland-standard-phone.jpg"><img src="preview/wasteland-standard-phone.jpg" alt="포스트 아포칼립스 · 다시, 봄 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/10-wasteland-themed.risutheme" download>10-wasteland-themed.risutheme</a></header>
+                <p>사진을 붙인 생존자 명단과 마지막 교신 기록</p>
+                <div class="pair"><a href="preview/wasteland.jpg"><img src="preview/wasteland.jpg" alt="포스트 아포칼립스 · 다시, 봄 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/wasteland-phone.jpg"><img src="preview/wasteland-phone.jpg" alt="포스트 아포칼립스 · 다시, 봄 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/wasteland-nav.jpg"><img src="panels/wasteland-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="detective"><h2><span>11</span> 추리 · 미제 사건철</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/11-detective-standard.risutheme" download>11-detective-standard.risutheme</a></header>
+                <p>서류철 탭과 핀으로 고정한 증언, 줄노트 위의 메모</p>
+                <div class="pair"><a href="preview/detective-standard.jpg"><img src="preview/detective-standard.jpg" alt="추리 · 미제 사건철 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/detective-standard-phone.jpg"><img src="preview/detective-standard-phone.jpg" alt="추리 · 미제 사건철 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/11-detective-themed.risutheme" download>11-detective-themed.risutheme</a></header>
+                <p>색인 탭으로 넘기는 사건철과 대화별 메시지 수</p>
+                <div class="pair"><a href="preview/detective.jpg"><img src="preview/detective.jpg" alt="추리 · 미제 사건철 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/detective-phone.jpg"><img src="preview/detective-phone.jpg" alt="추리 · 미제 사건철 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/detective-nav.jpg"><img src="panels/detective-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="orbit"><h2><span>12</span> 우주 항해 · 궤도의 새벽</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/12-orbit-standard.risutheme" download>12-orbit-standard.risutheme</a></header>
+                <p>일출을 맞는 행성 가장자리와 우주선의 교신 기록</p>
+                <div class="pair"><a href="preview/orbit-standard.jpg"><img src="preview/orbit-standard.jpg" alt="우주 항해 · 궤도의 새벽 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/orbit-standard-phone.jpg"><img src="preview/orbit-standard-phone.jpg" alt="우주 항해 · 궤도의 새벽 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/12-orbit-themed.risutheme" download>12-orbit-themed.risutheme</a></header>
+                <p>승무원 아이콘 열과 궤도 초상, 번호별 항해 일지</p>
+                <div class="pair"><a href="preview/orbit.jpg"><img src="preview/orbit.jpg" alt="우주 항해 · 궤도의 새벽 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/orbit-phone.jpg"><img src="preview/orbit-phone.jpg" alt="우주 항해 · 궤도의 새벽 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/orbit-nav.jpg"><img src="panels/orbit-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="retro"><h2><span>13</span> 레트로 PC · 모뎀 시절</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/13-retro-standard.risutheme" download>13-retro-standard.risutheme</a></header>
+                <p>입체 버튼과 파란 제목 표시줄이 달린 고전 데스크톱</p>
+                <div class="pair"><a href="preview/retro-standard.jpg"><img src="preview/retro-standard.jpg" alt="레트로 PC · 모뎀 시절 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/retro-standard-phone.jpg"><img src="preview/retro-standard-phone.jpg" alt="레트로 PC · 모뎀 시절 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/13-retro-themed.risutheme" download>13-retro-themed.risutheme</a></header>
+                <p>캐릭터 폴더를 펼쳐 대화 파일을 여는 탐색기와 창 탭</p>
+                <div class="pair"><a href="preview/retro.jpg"><img src="preview/retro.jpg" alt="레트로 PC · 모뎀 시절 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/retro-phone.jpg"><img src="preview/retro-phone.jpg" alt="레트로 PC · 모뎀 시절 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/retro-nav.jpg"><img src="panels/retro-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="comic"><h2><span>14</span> 일본 만화 · 흑백 연재</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/14-comic-standard.risutheme" download>14-comic-standard.risutheme</a></header>
+                <p>흑백 초상과 집중선, 사각 지문 칸과 대사 말풍선</p>
+                <div class="pair"><a href="preview/comic-standard.jpg"><img src="preview/comic-standard.jpg" alt="일본 만화 · 흑백 연재 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/comic-standard-phone.jpg"><img src="preview/comic-standard-phone.jpg" alt="일본 만화 · 흑백 연재 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/14-comic-themed.risutheme" download>14-comic-themed.risutheme</a></header>
+                <p>흑백 표지를 두 열로 배치한 연재 목록과 회차 이동</p>
+                <div class="pair"><a href="preview/comic.jpg"><img src="preview/comic.jpg" alt="일본 만화 · 흑백 연재 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/comic-phone.jpg"><img src="preview/comic-phone.jpg" alt="일본 만화 · 흑백 연재 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/comic-nav.jpg"><img src="panels/comic-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="wuxia"><h2><span>15</span> 무협 · 강호서간</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/15-wuxia-standard.risutheme" download>15-wuxia-standard.risutheme</a></header>
+                <p>수묵 산수와 붉은 낙관, 세로로 새긴 이름표</p>
+                <div class="pair"><a href="preview/wuxia-standard.jpg"><img src="preview/wuxia-standard.jpg" alt="무협 · 강호서간 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/wuxia-standard-phone.jpg"><img src="preview/wuxia-standard-phone.jpg" alt="무협 · 강호서간 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/15-wuxia-themed.risutheme" download>15-wuxia-themed.risutheme</a></header>
+                <p>세로 낙관을 누르면 열리는 인물 목록과 강호 서신함</p>
+                <div class="pair"><a href="preview/wuxia.jpg"><img src="preview/wuxia.jpg" alt="무협 · 강호서간 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/wuxia-phone.jpg"><img src="preview/wuxia-phone.jpg" alt="무협 · 강호서간 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/wuxia-nav.jpg"><img src="panels/wuxia-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="palace"><h2><span>16</span> 조선 궁중극 · 화중서</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/16-palace-standard.risutheme" download>16-palace-standard.risutheme</a></header>
+                <p>매화 가지와 전통 매듭, 비단 띠로 여민 궁중 서찰</p>
+                <div class="pair"><a href="preview/palace-standard.jpg"><img src="preview/palace-standard.jpg" alt="조선 궁중극 · 화중서 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/palace-standard-phone.jpg"><img src="preview/palace-standard-phone.jpg" alt="조선 궁중극 · 화중서 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/16-palace-themed.risutheme" download>16-palace-themed.risutheme</a></header>
+                <p>전통 매듭으로 묶은 초상과 비단 책갈피가 달린 서찰함</p>
+                <div class="pair"><a href="preview/palace.jpg"><img src="preview/palace.jpg" alt="조선 궁중극 · 화중서 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/palace-phone.jpg"><img src="preview/palace-phone.jpg" alt="조선 궁중극 · 화중서 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/palace-nav.jpg"><img src="panels/palace-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="gothic"><h2><span>17</span> 고딕 호러 · 장미 예배당</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/17-gothic-standard.risutheme" download>17-gothic-standard.risutheme</a></header>
+                <p>장미창과 뾰족한 아치, 진홍색 선으로 구분한 고백</p>
+                <div class="pair"><a href="preview/gothic-standard.jpg"><img src="preview/gothic-standard.jpg" alt="고딕 호러 · 장미 예배당 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/gothic-standard-phone.jpg"><img src="preview/gothic-standard-phone.jpg" alt="고딕 호러 · 장미 예배당 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/17-gothic-themed.risutheme" download>17-gothic-themed.risutheme</a></header>
+                <p>아치형 초상과 장미창 아래에서 넘겨 보는 고해록</p>
+                <div class="pair"><a href="preview/gothic.jpg"><img src="preview/gothic.jpg" alt="고딕 호러 · 장미 예배당 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/gothic-phone.jpg"><img src="preview/gothic-phone.jpg" alt="고딕 호러 · 장미 예배당 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/gothic-nav.jpg"><img src="panels/gothic-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="abyss"><h2><span>18</span> 심해 · 해파리 정원</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/18-abyss-standard.risutheme" download>18-abyss-standard.risutheme</a></header>
+                <p>해파리와 둥근 관측창을 닮은 초상, 물빛 대화창</p>
+                <div class="pair"><a href="preview/abyss-standard.jpg"><img src="preview/abyss-standard.jpg" alt="심해 · 해파리 정원 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/abyss-standard-phone.jpg"><img src="preview/abyss-standard-phone.jpg" alt="심해 · 해파리 정원 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/18-abyss-themed.risutheme" download>18-abyss-themed.risutheme</a></header>
+                <p>둥근 관측창 모양의 바로가기와 시간순 교신 정보</p>
+                <div class="pair"><a href="preview/abyss.jpg"><img src="preview/abyss.jpg" alt="심해 · 해파리 정원 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/abyss-phone.jpg"><img src="preview/abyss-phone.jpg" alt="심해 · 해파리 정원 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/abyss-nav.jpg"><img src="panels/abyss-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="pixel"><h2><span>19</span> 픽셀 RPG · 별빛 여관</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/19-pixel-standard.risutheme" download>19-pixel-standard.risutheme</a></header>
+                <p>도트로 그린 여관과 두툼한 테두리의 대화 상자</p>
+                <div class="pair"><a href="preview/pixel-standard.jpg"><img src="preview/pixel-standard.jpg" alt="픽셀 RPG · 별빛 여관 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/pixel-standard-phone.jpg"><img src="preview/pixel-standard-phone.jpg" alt="픽셀 RPG · 별빛 여관 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/19-pixel-themed.risutheme" download>19-pixel-themed.risutheme</a></header>
+                <p>두 줄로 펼친 파티 초상과 커서로 표시한 저장 슬롯</p>
+                <div class="pair"><a href="preview/pixel.jpg"><img src="preview/pixel.jpg" alt="픽셀 RPG · 별빛 여관 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/pixel-phone.jpg"><img src="preview/pixel-phone.jpg" alt="픽셀 RPG · 별빛 여관 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/pixel-nav.jpg"><img src="panels/pixel-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+<section id="film"><h2><span>20</span> 아날로그 필름 · 여름의 잔상</h2><div data-variant="standard">
+                <header><h3>기본형</h3><a href="presets/standard/20-film-standard.risutheme" download>20-film-standard.risutheme</a></header>
+                <p>필름 가장자리와 인화지에 담은 초상, 주황색 시각 표시</p>
+                <div class="pair"><a href="preview/film-standard.jpg"><img src="preview/film-standard.jpg" alt="아날로그 필름 · 여름의 잔상 · 기본형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/film-standard-phone.jpg"><img src="preview/film-standard-phone.jpg" alt="아날로그 필름 · 여름의 잔상 · 기본형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                
+            </div>
+<div data-variant="themed">
+                <header><h3>전용형</h3><a href="presets/themed/20-film-themed.risutheme" download>20-film-themed.risutheme</a></header>
+                <p>가로 사진을 모은 필름띠와 프레임 이동 버튼</p>
+                <div class="pair"><a href="preview/film.jpg"><img src="preview/film.jpg" alt="아날로그 필름 · 여름의 잔상 · 전용형 PC" width="1100" height="720" loading="lazy"></a><a href="preview/film-phone.jpg"><img src="preview/film-phone.jpg" alt="아날로그 필름 · 여름의 잔상 · 전용형 휴대폰" width="390" height="844" loading="lazy"></a></div>
+                <details><summary>휴대폰 메뉴 보기</summary>
+            <div class="drawer"><a href="panels/film-nav.jpg"><img src="panels/film-nav.jpg" alt="휴대폰 메뉴" width="390" height="844" loading="lazy"></a></div></details>
+            </div><p class="return"><a href="#top">테마 목록으로 ↑</a></p></section>
+  </article>
+</main>
+</body>
+</html>

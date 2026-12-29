@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RisuPost 1.7.1 패치노트 · 채팅 삽화와 만화, 테마 40개, 모바일 앱 잠금</title>
+<meta name="description" content="마음에 드는 답변으로 삽화와 만화를 그리는 방법, New UI 기본형과 전용형 40개의 실제 화면, 모바일 앱 잠금과 기기별 설치 파일을 확인하세요.">
+<meta name="theme-color" content="#171b32">
+<meta property="og:title" content="리스포스트 1.7.1 · 대화 한 장면을 만화로">
+<meta property="og:description" content="채팅에서 그리는 1~6컷 만화, 20가지 테마의 기본형과 전용형, Android와 iOS 화면 잠금">
+<meta property="og:image" content="https://skylight0331.github.io/RisuPost/patch-notes/1.7.1/screens/pc.jpg">
+<meta property="og:url" content="https://skylight0331.github.io/RisuPost/patch-notes/1.7.1/">
+<link rel="canonical" href="https://skylight0331.github.io/RisuPost/patch-notes/1.7.1/">
+<style>
+:root{--paper:#fcf9f5;--card:#fff;--ink:#242231;--muted:#645e6a;--accent:#a31f42;--rose:#f7e9e8;--rule:#ded8d6;--btn:#a9234b;--tab:#eeeae8;--line:#e2bdc5;--sea:#215270;--night:#171b32;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--paper:#19191f;--ink:#fcf3ed;--muted:#c0b8c1;--accent:#ffabb8;--rose:#31212b;--rule:#3e3943;--card:#26262e;--tab:#302f38;--line:#824256;--sea:#9bd4f4;color-scheme:dark}}
+*{box-sizing:border-box}
+html{scroll-padding-top:1rem}
+body{background:var(--paper);color:var(--ink);font:16px/1.77 -apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif;letter-spacing:-.023em;word-break:keep-all;overflow-wrap:anywhere;margin:0}
+a{color:var(--accent);font-weight:680;text-underline-offset:.22em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:2px}
+a:focus-visible,summary:focus-visible,input:focus-visible+label{outline:3px solid #de8243;outline-offset:4px}
+p,figure,h1,h2,h3,h4,dl,dd,ol{margin:0}
+p+p{margin-top:.75em}
+h2,h3,h4{line-height:1.38;letter-spacing:-.045em;text-wrap:balance}
+h2{font-size:clamp(27px,3.3vw,37px);margin:7px 0 15px}
+h3{font-size:22px;margin:0 0 12px}
+h4{font-size:17px}
+img{width:100%;height:auto;display:block}
+main,footer,.bar,.headline,.chapters{width:min(1040px,89%);margin:0 auto}
+.cover{background:linear-gradient(180deg,#14172c 0%,#212644 calc(100% - 165px));color:#fff4ee}
+.bar,.foot,.chapters,.actions,.flag{display:flex;align-items:center;flex-wrap:wrap}
+.bar{justify-content:space-between;gap:10px;padding:19px 0 16px;border-bottom:1px solid #fff2e627}
+.wordmark{font-size:21px;text-decoration:none;color:#fff9e9;font-weight:850;line-height:1.4;letter-spacing:-.045em}
+.bar .date{color:#d4d2e6;font-size:14px;letter-spacing:.01em}
+.flag{gap:14px}
+.flag .label{font-size:13px;letter-spacing:.08em;color:#ffd69e;font-weight:630}
+.headline{display:grid;grid-template-columns:1.15fr 1fr;align-items:center;gap:6%;padding-top:46px}
+.eyebrow{font-weight:750;color:#ffa79e;font-size:18px;letter-spacing:.04em}
+h1{font-size:clamp(39px,5.4vw,64px);letter-spacing:-.059em;line-height:1.21;margin:8px 0 24px;text-wrap:balance}
+h1 em{font-style:normal;color:#ffce99}
+.headline p{color:#e5e2ef;font-size:clamp(16px,1.8vw,19px);line-height:1.78;text-wrap:pretty}
+.actions{gap:11px;margin:21px 0 0}
+.btn{font-size:15px;display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:10px 18px;border-radius:11px;text-decoration:none;line-height:1.55;font-weight:750;background:var(--btn);color:#fff9f4}
+.btn:hover{filter:brightness(1.12)}
+.btn.lite{background:var(--tab);color:var(--ink)}
+.cover .btn{background:#ffcbc1;color:#4a1430}
+.cover .btn.lite{background:transparent;color:#fff4ee;box-shadow:inset 0 0 0 1px #ffffff55}
+.seascape{margin:10px auto 0}
+.chapters{justify-content:center;gap:2px 36px;padding:14px 0;border-bottom:1px solid var(--rule)}
+.chapters a{color:var(--muted);padding:7px 0;text-decoration:none;font-size:15px}
+.chapters a:hover,.chapters a:focus-visible{color:var(--accent);text-decoration:underline}
+.chapters b{color:var(--accent);margin-right:9px;font-size:13px;font-variant-numeric:tabular-nums}
+section{padding:clamp(38px,6vw,72px) 0;border-bottom:1px solid var(--rule)}
+.overline{color:var(--accent);font-size:14px;line-height:1.45;font-weight:760;letter-spacing:.045em}
+.lead{font-size:17px;color:var(--muted);max-width:48em;margin-bottom:24px}
+.switches{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.switches input{position:absolute;clip-path:inset(50%);width:1px;height:1px;margin:0}
+.switches label{cursor:pointer;display:inline-block;max-width:100%;padding:10px 16px;line-height:1.6;color:var(--muted);background:var(--tab);border-radius:22px;font-size:15px;font-weight:700}
+.switches input:checked+label{color:#fff;background:var(--btn)}
+.switches label:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+.view{display:none;flex:0 0 100%;min-width:0;margin-top:14px;align-items:center;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:5%}
+#pc:checked~.vpc,#phone:checked~.vphone,#config:checked~.vconfig,#standard:checked~.vstandard,#themed:checked~.vthemed{display:grid}
+.shot{display:block;border-radius:14px;overflow:hidden;background:#242126;box-shadow:0 4px 20px #14081215;cursor:zoom-in}
+.shot img{max-height:452px;object-fit:contain}
+.vconfig .shot,.vphone .shot{background:var(--tab);box-shadow:none;padding:13px}
+.vphone img,.vconfig img{border-radius:8px;width:auto;max-width:100%;margin:auto;height:auto}
+.istep{font-size:14px;font-weight:700;color:var(--accent);margin-bottom:7px}
+figcaption p+p{font-size:15px;color:var(--muted);margin-top:15px}
+.tips{margin:34px 0 0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4%}
+.tips div{border-top:2px solid var(--ink);padding:16px 0 2px}
+.tips h3{font-size:19px;margin-bottom:8px}
+.tips p{color:var(--muted);font-size:15px}
+.notice{color:var(--ink);border-radius:3px 13px 13px 3px;border-left:4px solid var(--accent);padding:18px 22px;background:var(--rose);font-size:15px;margin-top:26px}
+.notice strong{color:var(--accent)}
+.notice p+p{margin-top:8px}
+.disclosure{border-bottom:1px solid var(--rule);padding:12px 0}
+summary{cursor:pointer;font-weight:700;color:var(--accent);padding:7px 0}
+.disclosure p{max-width:52em;padding:4px 0 12px}
+.tags{display:grid;grid-template-columns:max-content 1fr;gap:9px 20px;padding-top:10px;margin-bottom:14px}
+dt{font-weight:700}
+dd{color:var(--muted)}
+.theme-links{margin-top:24px;display:flex;gap:9px 23px;flex-wrap:wrap;align-items:center}
+.theme-links a:not(.btn){padding:9px 0}
+.twin{display:grid;grid-template-columns:1fr 1fr;gap:7%;border-bottom:1px solid var(--rule)}
+.twin section{border:0}
+.twin h2{font-size:clamp(25px,2.9vw,32px)}
+.twin p:not(.overline){color:var(--muted)}
+.twin p strong,.notice b{color:var(--ink)}
+.platform{display:grid;grid-template-columns:25% minmax(0,1fr);gap:15px;align-items:baseline;padding:18px 0;border-bottom:1px solid var(--rule)}
+.platform h3{margin:0;font-size:18px}
+.platform p{margin:4px 0 0;font-size:15px;color:var(--muted)}
+.files{display:flex;gap:3px 18px;flex-wrap:wrap;align-items:center}
+.files a{padding:6px 0}
+#downloads{border:0;padding-bottom:32px}
+#downloads .notice{margin:15px 0 7px}
+.foot{justify-content:space-between;gap:16px;border-top:1px solid var(--rule);padding:24px 0 48px;font-size:14px;color:var(--muted)}
+.foot a{color:var(--sea);margin-right:14px}
+@media(max-width:820px){
+  .headline{grid-template-columns:1fr;gap:0;padding-top:32px}.headline p{max-width:33em}.headline h1{margin-bottom:16px}
+  .view{grid-template-columns:1fr;gap:18px}.tips,.twin{grid-template-columns:1fr;gap:0}
+  .tips{margin-top:22px}.tips div{border-top:1px solid var(--rule);padding:13px 0}
+  .twin section:first-child{border-bottom:1px solid var(--rule)}
+  .chapters{gap:4px 18px}.chapters a{font-size:14px}
+  .platform{grid-template-columns:minmax(0,1fr);gap:4px}
+  .shot img{max-height:none}.vphone img,.vconfig img{max-height:438px}
+  .hero-text{max-width:34em}
+}
+@media(max-width:500px){
+  body{font-size:15px;line-height:1.75}
+  main,footer,.bar,.headline,.chapters{width:90%}
+  .flag{gap:9px}.flag .label,.bar .date{font-size:12px}.wordmark{font-size:18px}.bar{padding:14px 0}
+  .actions{gap:8px;margin-top:17px}.btn{font-size:14px;padding:10px 12px}
+  .switches label{font-size:14px;padding:10px 13px}.switches{gap:5px}
+  .tags{gap:9px 13px}.notice{padding:14px 15px}.lead{font-size:16px}.chapters{display:grid;grid-template-columns:1fr 1fr;gap:1px 14px}.chapters a{padding:9px 2px}.chapters b{margin-right:5px}.seascape{margin-top:0}
+}
+@media(max-width:356px){.switches label{font-size:13px;padding:10px 9px}.flag .label{display:none}h1{font-size:34px}.btn{padding:10px}.theme-links{gap:7px 16px}}
+</style>
+</head>
+<body>
+<header class="cover" id="top">
+  <div class="bar">
+    <div class="flag"><span class="wordmark"><span style="display:inline-block;vertical-align:middle;font-size:0;line-height:0;"><span style="display:inline-block;width:6px;height:6px;margin-right:5px;border-radius:5px;background:linear-gradient(#fed19a,#fed19a);font-size:0;line-height:0;vertical-align:middle;">&nbsp;</span><span style="display:inline-block;width:6px;height:6px;margin-right:5px;border-radius:5px;background:linear-gradient(#fed19a,#fed19a);font-size:0;line-height:0;vertical-align:middle;">&nbsp;</span><span style="display:inline-block;width:24px;height:6px;margin-right:5px;border-radius:5px;background:linear-gradient(#fed19a,#fed19a);font-size:0;line-height:0;vertical-align:middle;">&nbsp;</span></span> RisuPost</span><span class="label">패치노트</span></div>
+    <time class="date" datetime="2026-12-30">2026. 12. 30</time>
+  </div>
+  <div class="headline">
+    <div><div class="eyebrow">RisuPost 1.7.1</div><h1>대화 한 장면을<br><em>만화로 남기세요</em></h1></div>
+    <div class="hero-text">
+      <p>마음에 드는 답변을 골라 삽화나 1~6컷 만화로 그려 보세요. New UI 테마 40개와 모바일 앱 잠금도 함께 담았습니다.</p>
+      <div class="actions"><a href="#downloads" class="btn">설치 파일 받기 ↓</a><a href="https://skylight0331.github.io/RisuPost/app/" class="btn lite">브라우저에서 열기 ↗</a></div>
+    </div>
+  </div>
+  <div aria-hidden="true" class="seascape"><div style="font-size:0;line-height:0;background:radial-gradient(ellipse 34% 30% at 93% 110%,#171d38 0 96%,rgba(0,0,0,0) 97%),radial-gradient(ellipse 21% 15% at 64% 101%,#1c203a 0 98%,rgba(0,0,0,0) 99%),radial-gradient(ellipse 29% 16% at 0 105%,#353a63 0 98%,rgba(0,0,0,0) 99%),radial-gradient(ellipse 36% 12% at 86% 99%,#42456a 0 98%,rgba(0,0,0,0) 99%),radial-gradient(circle at 5% 24%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 14% 47%,#ffe3b4 0 1.5px,rgba(0,0,0,0) 2.2px),radial-gradient(circle at 32% 18%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 39% 52%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 54% 22%,#ffe3b4 0 1.6px,rgba(0,0,0,0) 2.3px),radial-gradient(circle at 60% 40%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 69% 14%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 86% 25%,#ffe3b4 0 1.5px,rgba(0,0,0,0) 2.2px),radial-gradient(circle at 93% 57%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 77% 44%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 24% 60%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 83% 60%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 49% 35%,#ffe3b4 0 1px,rgba(0,0,0,0) 1.7px),radial-gradient(circle at 23% 36%,#fff5ca 0 17px,#ffdda2 18px,rgba(255,185,95,.25) 19px,rgba(255,196,122,.08) 31px,rgba(255,164,113,0) 55px),linear-gradient(#212644 0%,#494977 38%,#ba7788 80%,#ffb088 100%);"><div style="margin-left:62%;padding-top:9px;"><div style="font-size:0;line-height:0;width:42px;"><div style="font-size:0;line-height:0;width:2px;height:9px;margin:0 auto;background:#211e3c;">&nbsp;</div><div style="font-size:0;line-height:0;width:5px;height:4px;margin:0 auto;background:#ffc381;border-radius:4px;">&nbsp;</div><div style="font-size:0;line-height:0;width:35px;height:11px;margin:0 auto;background:linear-gradient(90deg,#ff826a 0 49%,#c03450 49%);border-radius:100% 100% 0 0;">&nbsp;</div><div style="font-size:0;line-height:0;width:30px;height:11px;margin:0 auto;background:linear-gradient(90deg,#342338 0 8%,#ffac51 8% 12%,#fff4a6 24% 44%,#9b5533 44% 49%,#fff6bd 49% 76%,#ffb24f 88% 92%,#342338 92%);box-shadow:0 0 15px 6px rgba(255,191,93,0.72),0 0 46px 10px rgba(255,215,125,0.45);">&nbsp;</div><div style="font-size:0;line-height:0;width:39px;height:4px;margin:0 auto;background:#251f3e;border-radius:1px;">&nbsp;</div><div style="font-size:0;line-height:0;width:26px;height:18px;margin:0 auto;background:linear-gradient(90deg,#fff3ca 0 40%,#ffe4bd 40% 67%,#be9ab2 67%);">&nbsp;</div><div style="font-size:0;line-height:0;width:30px;height:11px;margin:0 auto;background:linear-gradient(90deg,#ff826a 0 40%,#e84b57 40% 67%,#ae3655 67%);">&nbsp;</div><div style="font-size:0;line-height:0;width:33px;height:13px;margin:0 auto;background:linear-gradient(90deg,#fff3ca 0 40%,#ffe4bd 40% 67%,#be9ab2 67%);">&nbsp;</div><div style="font-size:0;line-height:0;width:37px;height:9px;margin:0 auto;background:linear-gradient(90deg,#ff826a 0 40%,#e84b57 40% 67%,#ae3655 67%);">&nbsp;</div><div style="font-size:0;line-height:0;width:40px;height:14px;margin:0 auto;background:linear-gradient(90deg,#fff3ca 0 34%,#53374d 34% 50%,#ffe4bd 50% 67%,#b793ab 67%);">&nbsp;</div></div></div><div style="font-size:0;line-height:0;height:5px;background:radial-gradient(ellipse 27% 12px at 69% 120%,#191e38 0 98%,rgba(0,0,0,0) 99%);">&nbsp;</div></div><div style="font-size:0;line-height:0;height:30px;background:linear-gradient(180deg,rgba(24,36,77,0.05),#1b203c),repeating-linear-gradient(177deg,rgba(20,35,60,0.7) 0 3px,rgba(239,181,184,0.12) 3px 4px,rgba(20,38,75,0.1) 4px 8px),radial-gradient(ellipse 16% 180% at 23% 0%,#ffd499,#be7b80 25%,rgba(117,91,136,0.1) 75%),linear-gradient(105deg,#2b5479,#596493 67%,#232b4a);">&nbsp;</div></div>
+  <div aria-hidden="true"><div style="font-size:0;line-height:0;height:6px;background:repeating-linear-gradient(117deg,#bb3454 0 12px,#ffecd4 12px 15px,#314369 15px 27px,#ffecd4 27px 30px);">&nbsp;</div></div>
+</header>
+<nav aria-label="변경점 바로 가기" class="chapters">
+  <a href="#art"><b>01</b>삽화와 만화</a><a href="#themes"><b>02</b>New UI 테마</a><a href="#imports"><b>03</b>가져오기</a><a href="#lock"><b>04</b>앱 잠금</a>
+</nav>
+<main>
+  <section id="art">
+    <p class="overline">01　채팅 삽화</p>
+    <h2>메시지 옆에 그림 아이콘이 생겼어요</h2>
+    <p class="lead">먼저 <strong>설정 → 삽화 → 이미지 제공자</strong>에서 서비스를 연결하세요. 기본 설정에서 삽화 또는 만화를 고른 뒤, 그릴 장면은 채팅에서 선택합니다.</p>
+    <div class="switches" role="group" aria-label="삽화 기능 실제 화면">
+      <input id="pc" name="screen" type="radio" checked><label for="pc">PC 채팅</label>
+      <input id="phone" name="screen" type="radio"><label for="phone">모바일 채팅</label>
+      <input id="config" name="screen" type="radio"><label for="config">삽화 설정</label>
+      <figure class="view vpc">
+        <a class="shot" href="screens/pc.jpg"><img src="screens/pc.jpg" alt="서하와 나눈 대화에서 메시지를 우클릭하면 복사, 편집 아래에 삽화 생성이 보입니다." width="1200" height="820"></a>
+        <figcaption><div class="istep">PC에서 그리기</div><h3>내가 쓴 대사도 그릴 수 있어요</h3>
+          <p>내 메시지나 답변의 <strong>그림 아이콘</strong>을 누르세요. 메시지를 우클릭하면 출력 방식에 따라 <strong>삽화 생성</strong> 또는 <strong>만화 생성</strong>이 보입니다.</p>
+          <p>완성한 그림은 해당 메시지 아래에 붙고 삽화 보관함에도 남습니다. 그림을 눌러 실제 메뉴를 크게 확인해 보세요.</p>
+        </figcaption>
+      </figure>
+      <figure class="view vphone">
+        <a class="shot" href="screens/phone.jpg"><img src="screens/phone.jpg" alt="모바일의 길게 누르기 메뉴에서 편집 다음 줄에 있는 만화 생성" width="390" height="844"></a>
+        <figcaption><div class="istep">휴대폰에서 그리기</div><h3>이름이나 빈 곳을 길게 누르세요</h3>
+          <p>메시지의 이름이나 빈 공간을 누르고 있으면 메뉴가 열립니다. 여기서 <strong>만화 생성</strong>을 누르거나 메시지 아래 그림 아이콘을 사용하세요.</p>
+          <p>중간에 생성을 멈춘 경우 같은 메시지의 메뉴에서 <strong>이어서 그리기</strong>를 고르면 완성한 컷을 그대로 사용합니다.</p>
+        </figcaption>
+      </figure>
+      <figure class="view vconfig">
+        <a class="shot" href="screens/settings.jpg"><img src="screens/settings.jpg" alt="답변 후 자동 삽화, 만화 컷 수, 컷 연출, 그림체 프리셋과 네 종류의 태그를 한눈에 보는 삽화 설정" width="650" height="1117"></a>
+        <figcaption><div class="istep">설정 → 삽화 → 기본 설정</div><h3>세 컷만 그리고 싶다면</h3>
+          <p><strong>만화 → 컷 수 → 범위 지정</strong>에서 최소와 최대를 모두 3으로 정하세요. 2~4컷처럼 폭을 두거나 <strong>자동</strong>으로 맡길 수도 있습니다.</p>
+          <p>답변마다 그림을 만들고 싶다면 설정 상단의 <strong>답변 후 자동 삽화</strong>를 켜세요. 지금 선택한 채팅과 제공자에 적용됩니다.</p>
+        </figcaption>
+      </figure>
+    </div>
+    <div class="tips">
+      <div><h3>1~6컷 사이에서 자유롭게</h3><p>컷 수를 자동으로 정하거나 2~4컷처럼 범위를 두세요. 최소와 최대가 같으면 컷 수가 고정됩니다. 연출, 배치, 읽는 방향과 각 컷의 방향도 따로 정할 수 있어요.</p></div>
+      <div><h3>중간에 멈췄다면</h3><p>해당 메시지에서 <strong>이어서 그리기</strong>를 고르세요. 그동안 완성한 컷은 유지됩니다. 새로 시작할 때는 보관함에서 미완성 작업만 지울 수 있습니다.</p></div>
+      <div><h3>대사만 고치고 싶다면</h3><p><strong>채팅 메뉴 → 삽화 보관함</strong>에서 말풍선, 대사와 컷 배치를 손보세요. 이미 그린 컷을 사용해 새 이미지 요청 없이 편집할 수 있습니다.</p></div>
+    </div>
+    <details class="disclosure"><summary>그림체 프리셋에 이름 붙이고 태그 나누기</summary>
+      <p>그림체 태그 옆에서 <strong>저장·관리</strong>를 눌러 여러 그림체를 등록하세요. 프리셋 이름을 누르면 나머지 태그를 그대로 두고 그림체만 바꿀 수 있습니다.</p>
+      <dl class="tags"><dt>그림체 태그</dt><dd>수채화, 부드러운 붓질</dd><dt>서브 태그</dt><dd>해 질 녘, 잔잔한 바다</dd><dt>보조 태그</dt><dd>섬세한 묘사, 따뜻한 그림자</dd><dt>네거티브 태그</dt><dd>흐릿함, 워터마크</dd></dl>
+      <p>그림체·서브·보조 태그와 장면 묘사는 전송 직전에 한 줄로 합칩니다. 네거티브는 지원하는 서비스에 별도로 보냅니다.</p>
+    </details>
+    <details class="disclosure"><summary>로어북에서 인물 찾고 참조 이미지 지정하기</summary>
+      <p><strong>설정 → 삽화 → 등장인물 → 로어북에서 인물 찾기</strong>에서 인물을 추가한 뒤 <strong>태그 자동 생성</strong>을 누르세요. 인물별 프롬프트와 외형, 의상, 참조 이미지를 저장할 수 있습니다.</p>
+      <p>지금 대화에서만 입는 의상이라면 <strong>이 채팅만</strong>, 같은 캐릭터의 모든 대화에 쓰려면 <strong>이 캐릭터만</strong>, 여러 캐릭터에 공통으로 쓰려면 <strong>전체 캐릭터</strong>를 고르세요. NovelAI V5 Full과 Curated도 지원합니다.</p>
+    </details>
+    <aside class="notice">
+      <p><strong>자동 삽화를 켜기 전에</strong>　설정 상단의 <b>답변 후 자동 삽화</b>는 채팅과 이미지 제공자별로 켭니다. 선택한 대화, 인물 정보와 참조 이미지가 설정한 서비스로 전송될 수 있습니다. 보조 모델 호출과 컷별 이미지 생성, 참조 이미지 사용에 비용이 들 수 있습니다.</p>
+      <p><b>NovelAI</b>에서는 묘사까지만 자동으로 준비합니다. 채팅에서 <b>첫 컷 그리기 → 다음 컷 그리기</b>로 한 장씩 직접 요청하세요. <a href="https://github.com/skylight0331/RisuPost/blob/v1.7.1/docs/ko/post-tools.md">삽화 사용법 ↗</a></p>
+    </aside>
+  </section>
+  <section id="themes">
+    <p class="overline">02　New UI 테마</p>
+    <h2>한 가지 테마에 두 가지 화면</h2>
+    <p class="lead">20가지 테마에 기본형과 전용형이 각각 들어 있습니다. 아래에서 같은 대화를 두 가지 디스코드 화면으로 비교해 보세요.</p>
+    <div role="group" aria-label="디스코드 테마 비교" class="switches">
+      <input type="radio" name="design" id="standard"><label for="standard">New UI 기본형</label>
+      <input type="radio" name="design" id="themed" checked><label for="themed">테마 전용형</label>
+      <figure class="view vstandard">
+        <a href="themes/preview/discord-standard.jpg" class="shot"><img width="1100" height="720" src="themes/preview/discord-standard.jpg" alt="디스코드 테마 기본형의 New UI 왼쪽 캐릭터 목록과 대화 화면"></a>
+        <figcaption><div class="istep">기본형 · 디스코드</div><h3>쓰던 자리에 그대로</h3>
+          <p>캐릭터 목록, 상단바, 오른쪽 패널과 입력 도구의 위치가 익숙한 New UI 그대로예요. 글꼴, 색과 대화 모양에 테마를 입힙니다.</p><p>기본형과 전용형은 각각 따로 저장하고 수정할 수 있습니다.</p>
+        </figcaption>
+      </figure>
+      <figure class="view vthemed">
+        <a href="themes/preview/discord.jpg" class="shot"><img width="1100" height="720" src="themes/preview/discord.jpg" alt="디스코드 테마 전용형의 캐릭터 아이콘 열, 채널 목록과 대화 화면"></a>
+        <figcaption><div class="istep">전용형 · 디스코드</div><h3>사이드바와 메뉴까지</h3>
+          <p>왼쪽에서 캐릭터 아이콘과 <strong>#채널</strong>을 고르고 오른쪽에서 참여자를 봅니다. Gemini와 GPT에는 각자 다른 홈과 입력 도구가 있습니다.</p><p>중세 판타지의 목차, 사이버펑크의 네온 교신 목록, 폐허에 풀이 돋은 포스트 아포칼립스도 비교해 보세요.</p>
+        </figcaption>
+      </figure>
+    </div>
+    <div class="notice"><strong>앱에 40개가 모두 들어 있습니다.</strong>　설정 → 디스플레이에서 <b>New RisuPost UI 사용</b>을 켠 뒤 <b>현재 테마 프리셋 → New UI 테마</b>를 여세요. 별도로 보관하고 싶을 때 아래 파일을 받으세요.</div>
+    <div class="theme-links"><a href="https://skylight0331.github.io/RisuPost/patch-notes/1.7.1/themes/" class="btn">PC·모바일 화면 40개 비교 →</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost-New-UI-Standard-20.zip">기본형 20개 ZIP</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost-New-UI-Themed-20.zip">전용형 20개 ZIP</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost-New-UI-40.zip">통합 40개 ZIP</a></div>
+  </section>
+  <div class="twin">
+    <section id="imports">
+      <p class="overline">03　파일 가져오기</p><h2>끌어서 적용하거나 한 번에 추가하기</h2>
+      <p><strong>바로 적용</strong>　.risutheme, 내보낸 테마 JSON이나 테마 ZIP을 앱 창에 끌어 놓으세요. 첫 번째 유효한 테마가 적용되고 나머지도 목록에 저장됩니다.</p>
+      <p><strong>목록에만 추가</strong>　현재 테마 프리셋 → 가져오기에서 파일을 여러 개 고르세요. 캐릭터, 대화, 로어북, 페르소나, 그림체 프리셋도 한꺼번에 가져올 수 있습니다.</p>
+    </section>
+    <section id="lock">
+      <p class="overline">04　모바일 앱 잠금</p><h2>휴대폰을 잠깐 건네기 전에</h2>
+      <p><strong>설정 → 앱 → 앱 화면 잠금 → 잠금 켜기</strong>에서 기기 인증을 마치세요. Android와 iOS 앱을 열거나 돌아올 때 기기 암호나 생체 인증으로 잠금을 풉니다.</p>
+      <p><strong>지금 잠그기</strong>로 바로 화면을 가릴 수도 있어요. 잠금을 켜면 최근 앱 화면과 답변 알림에서 대화 내용을 숨깁니다. 해당 기기에만 적용되므로 백업과 원격 접속은 별도로 관리하세요.</p>
+    </section>
+  </div>
+  <section id="downloads">
+    <p class="overline">RisuPost 1.7.1</p><h2>설치 및 업데이트</h2>
+    <aside class="notice"><strong>업데이트하기 전에 전체 백업을 만드세요.</strong>　1.6.x에서 바로 올린다면 필요한 PostMemory 카드도 먼저 내보내세요. 1.7.0부터 카드 관리 기능이 빠졌습니다.</aside>
+    <div class="platform"><h3>Windows</h3><div><div class="files"><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_windows_x64-setup.exe">64비트 설치 파일</a></div><p>0.7.0 이상은 설정 → 앱 → 지금 확인에서 업데이트하세요.</p></div></div>
+    <div class="platform"><h3>Android</h3><div><div class="files"><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_android_arm64.apk">휴대폰·태블릿 ARM64</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_android_x86_64-emulator.apk">에뮬레이터 x86_64</a></div><p>Android 7.0 이상과 최신 System WebView가 필요합니다. 0.7.0 이상은 기존 앱을 삭제하지 말고 설정 → 앱 → 지금 확인에서 업데이트하세요.</p></div></div>
+    <div class="platform"><h3>macOS</h3><div><div class="files"><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_macos_universal.dmg">Apple Silicon·Intel 공용 DMG</a></div><p>macOS 15 이상에서 사용합니다. Apple 공증을 받지 않은 설치 파일입니다.</p></div></div>
+    <div class="platform"><h3>iOS·iPadOS</h3><div><div class="files"><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost-1.7.1-ios-unsigned-experimental.ipa">실험판 IPA</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/altstore-source.json">AltStore 소스</a></div><p>iOS·iPadOS 18 이상용 실험판입니다. 설치하려면 개인 서명이 필요합니다. 업데이트할 때도 같은 도구와 계정으로 다시 서명하세요.</p></div></div>
+    <div class="platform"><h3>Linux</h3><div class="files"><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_linux_amd64.deb">DEB amd64</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_linux_x86_64.AppImage">AppImage x86_64</a></div></div>
+    <div class="platform"><h3>개인 웹 서버</h3><div><div class="files"><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_web_windows_x64.zip">Windows x64</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_web_linux_x64.tar.gz">Linux x64</a><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/RisuPost_1.7.1_web_linux_arm64.tar.gz">Linux ARM64</a></div><p>서버를 종료하고 같은 패키지에 든 실행 파일과 <code>dist.zip</code>을 함께 교체하세요. <code>dist.zip</code>은 압축을 풀지 않습니다.</p></div></div>
+    <div class="platform"><h3>브라우저 단독판</h3><div><p><strong>이 기기 저장 및 백업</strong>에서 .risuweb 백업을 먼저 받은 뒤 <strong>저장 후 업데이트</strong>를 누르세요.</p></div></div>
+    <div class="actions"><a class="btn" href="https://skylight0331.github.io/RisuPost/app/">브라우저 단독판 열기 ↗</a><a class="btn lite" href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.1">GitHub 릴리즈 ↗</a></div>
+  </section>
+</main>
+<footer class="foot"><div><a href="https://github.com/skylight0331/RisuPost/releases/download/v1.7.1/SHA256SUMS.txt">파일 검증값</a><a href="https://github.com/skylight0331/RisuPost/compare/v1.7.0...v1.7.1">전체 변경 내역</a></div><a href="#top">맨 위로 ↑</a></footer>
+</body>
+</html>
