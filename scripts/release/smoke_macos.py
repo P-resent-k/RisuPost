@@ -44,7 +44,8 @@ def verify_app(app, version):
     require(info['LSMinimumSystemVersion'] == '15.0', 'wrong minimum macOS version')
     require(info.get('NSLocalNetworkUsageDescription'), 'missing local sync permission message')
     types = {ext for doc in info['CFBundleDocumentTypes'] for ext in doc['CFBundleTypeExtensions']}
-    require(types == {'charx', 'risum', 'risup'}, 'unexpected Finder document types')
+    require(types == {'charx', 'risum', 'risup', 'risutheme'},
+            f'unexpected Finder document types: {sorted(types)}')
     require((contents / 'Resources' / info['CFBundleIconFile']).is_file(), 'missing Mac app icon')
     binary = contents / 'MacOS' / info['CFBundleExecutable']
     archs = subprocess.check_output(['lipo', '-archs', binary], text=True).split()
