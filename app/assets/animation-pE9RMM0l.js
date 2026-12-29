@@ -1,0 +1,1 @@
+import{i as e}from"./databaseAccess.svelte-o0Xaane5.js";function t(){let t=e();document.documentElement.style.setProperty(`--risu-animation-speed`,t.animationSpeed+`s`)}export{t};
