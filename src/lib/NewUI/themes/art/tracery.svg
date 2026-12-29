@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -60 120 120" stroke-linejoin="round" fill="none">
+  <defs>
+    <g id="petal">
+      <path d="M0-6Q-24-26 0-50 24-26 0-6Z" fill="#7b1839" stroke="#d79b89" stroke-width="1.4"/>
+      <path d="M0-12Q-12-24 0-40 12-24 0-12Z" fill="#d94f6e" stroke="#240e24"/>
+      <path d="M0-23 3-31 0-38-3-31Z" fill="#fcadac"/>
+      <circle cx="16.4" cy="-39.5" r="5.5" fill="#c95d68" stroke="#f3cbb5"/>
+    </g>
+  </defs>
+  <circle r="57" fill="#190e1c" stroke="#d3a69c" stroke-width="1.8"/>
+  <circle r="53" stroke="#b87585" stroke-width="2"/>
+  <use href="#petal"/><use href="#petal" transform="rotate(45)"/>
+  <use href="#petal" transform="rotate(90)"/><use href="#petal" transform="rotate(135)"/>
+  <use href="#petal" transform="rotate(180)"/><use href="#petal" transform="rotate(225)"/>
+  <use href="#petal" transform="rotate(270)"/><use href="#petal" transform="rotate(315)"/>
+  <circle r="11" fill="#9d123f" stroke="#e7c8a5" stroke-width="2"/><path d="M0-7 6 0 0 7-6 0Z" fill="#ffcfaf"/>
+</svg>

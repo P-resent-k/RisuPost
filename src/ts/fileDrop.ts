@@ -10,7 +10,8 @@ import { RISU_APP_INTERNAL_DRAG_TYPE, RISU_SIDEBAR_DRAG_TYPE } from './dragTypes
 
 /** Character cards: .charx, card PNG, card JSON, and JPEG with a charx appended. */
 export const CHARACTER_EXTENSIONS = ['charx', 'png', 'json', 'jpg', 'jpeg'] as const
-export const PRESET_EXTENSIONS = ['risup'] as const
+export const PRESET_EXTENSIONS = ['risup', 'risupreset', 'preset'] as const
+export const THEME_EXTENSIONS = ['risutheme'] as const
 export const MODULE_EXTENSIONS = ['risum'] as const
 /** Plugins: the same set Settings > Plugins' file picker takes (importPlugin). */
 export const PLUGIN_EXTENSIONS = ['js', 'ts'] as const
@@ -21,6 +22,7 @@ export function fileExtension(name: string): string {
 }
 
 export interface DroppedFiles<T> {
+    themes: T[]
     presets: T[]
     modules: T[]
     characters: T[]
@@ -33,11 +35,12 @@ export interface DroppedFiles<T> {
  * `plugins: false` (the lite build, which has no plugin screen) leaves .js/.ts
  * files out like any other unknown file.
  */
-export function classifyDroppedFiles<T extends { name: string }>(files: readonly T[], opts: { plugins?: boolean } = {}): DroppedFiles<T> {
-    const out: DroppedFiles<T> = { presets: [], modules: [], characters: [], plugins: [], unsupported: [] }
+export function classifyDroppedFiles<T extends { name: string }>(files: readonly T[], opts: { plugins?: boolean, themes?: ReadonlySet<T> } = {}): DroppedFiles<T> {
+    const out: DroppedFiles<T> = { themes: [], presets: [], modules: [], characters: [], plugins: [], unsupported: [] }
     for (const file of files) {
         const ext = fileExtension(file.name)
-        if ((PRESET_EXTENSIONS as readonly string[]).includes(ext)) out.presets.push(file)
+        if ((THEME_EXTENSIONS as readonly string[]).includes(ext) || opts.themes?.has(file)) out.themes.push(file)
+        else if ((PRESET_EXTENSIONS as readonly string[]).includes(ext)) out.presets.push(file)
         else if ((MODULE_EXTENSIONS as readonly string[]).includes(ext)) out.modules.push(file)
         else if ((CHARACTER_EXTENSIONS as readonly string[]).includes(ext)) out.characters.push(file)
         else if (opts.plugins && (PLUGIN_EXTENSIONS as readonly string[]).includes(ext)) out.plugins.push(file)

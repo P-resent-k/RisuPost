@@ -24,6 +24,7 @@ type AndroidBridge = {
     releaseIncoming?(id: string): void
     setBusy?(busy: boolean): void
     setKeepScreenOn?(on: boolean): void
+    appLock?(action: AppLockAction): void
 }
 
 export type AppInfo = {
@@ -177,6 +178,26 @@ export async function notifyGenerationDone(title: string, body: string): Promise
     } catch {
         return false
     }
+}
+
+export type AppLockAction = 'status' | 'enable' | 'disable' | 'lock'
+export type AppLockStatus = { enabled: boolean, available: boolean, pending: boolean, error: string }
+
+/** A status event only describes the settings UI. The native shell owns
+ * the lock screen, authenticates both changes, and never accepts an unlock
+ * or a verification result from the web view. */
+export function requestAppLock(action: AppLockAction) {
+    try {
+        if (!['status','enable','disable','lock'].includes(action)) return false
+        if (appShellKind() === 'ios') {
+            iosBridge().postMessage({type:'appLock',action})
+            return true
+        }
+        const android = androidBridge()
+        if (!android?.appLock) return false
+        android.appLock(action)
+        return true
+    } catch { return false }
 }
 
 export function androidNotificationPermission(): string | null {

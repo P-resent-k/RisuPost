@@ -476,7 +476,10 @@
             </div>
         {/if}
         {#if answer?.illustration || answer?.open === 'illustration'}
-            <button onclick={() => pick('illustration', answer.illustration)}><ImageIcon size={16} />{t('삽화 편집기로', 'Open illustration editor')}</button>
+            {#if answer.illustration}
+                <button onclick={() => copy(answer.illustration)}><CopyIcon size={16} />{t('삽화 묘사 복사', 'Copy image prompt')}</button>
+            {/if}
+            <button onclick={() => pick('illustration')}><ImageIcon size={16} />{t('삽화 보관함', 'Illustration gallery')}</button>
         {/if}
         {#if plan}
             <section class="changes" bind:this={review}>

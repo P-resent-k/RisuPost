@@ -37,7 +37,7 @@
     import { getChatBranches } from "src/ts/gui/branches";
     import { getShownCharacter, type TogglePreset, applyToggleValues, snapshotCurrentToggleValues } from "src/ts/storage/database.svelte";
     import { alertInput, alertConfirm, alertError, alertNormalWait, notifySuccess, RISU_TOS_ACCEPT_RESULT } from "src/ts/alert";
-    import { selectSingleFile } from "src/ts/util";
+    import { pickImports } from "src/ts/importFiles";
     import { translateStackTrace } from "../../ts/sourcemap";
     import { getDetailedOSLabel, getFallbackOSLabel, getRisuEnvironmentLabel } from "src/ts/platform";
 
@@ -1153,16 +1153,10 @@
                     variant="outline"
                     className="w-full sm:flex-1 sm:w-auto"
                     onclick={async () => {
-                        let f: {name: string, data: Uint8Array} | undefined
-                        try {
-                            f = await selectSingleFile(['json'])
-                        } catch { return }
-                        if (!f) return
-                        try {
+                        await pickImports(['json'], async (f, single) => {
                             const data = JSON.parse(Buffer.from(f.data).toString('utf-8'))
                             if (typeof data.name !== 'string' || !data.values || typeof data.values !== 'object' || Array.isArray(data.values)) {
-                                alertError(language.togglePresetImportError)
-                                return
+                                throw Error(language.togglePresetImportError)
                             }
                             const sanitizedValues: Record<string, string> = {}
                             for (const [k, v] of Object.entries(data.values)) {
@@ -1177,10 +1171,9 @@
                                 promptPresetName: typeof data.promptPresetName === 'string' ? data.promptPresetName : undefined
                             })
                             DBState.db.togglePresets = [...DBState.db.togglePresets]
-                            notifySuccess((language.togglePresetImported as any)(data.name))
-                        } catch {
-                            alertError(language.togglePresetImportError)
-                        }
+                            if (single) notifySuccess((language.togglePresetImported as any)(data.name))
+                            return true
+                        })
                     }}
                 >
                     <UploadIcon size={16} />

@@ -112,11 +112,8 @@ export async function exportUserPersona(personaIndex?: number) {
 }
 
 export async function importUserPersona() {
-    try {
-        const v = await selectSingleFile(['png'])
-        if (!v) {
-            return
-        }
+    const { pickImports } = await import('./importFiles')
+    await pickImports(['png'], async (v, single) => {
         const readGenerator = PngChunk.readGenerator(v.data)
         let decoded: string | undefined;
 
@@ -127,10 +124,7 @@ export async function importUserPersona() {
             }
         }
 
-        if (!decoded) {
-            alertError(language.errors.noData)
-            return
-        }
+        if (!decoded) throw Error(language.errors.noData)
         const data: PersonaCard = JSON.parse(Buffer.from(decoded, 'base64').toString('utf-8'))
         if (data.name && data.personaPrompt) {
             let db = getDatabase()
@@ -141,12 +135,9 @@ export async function importUserPersona() {
                 note: data.note,
                 id: v4()
             })
-            notifySuccess(language.successImport)
-        } else {
-            alertError(language.errors.noData)
+            if (single) notifySuccess(language.successImport)
+            return true
         }
-    } catch (error) {
-        alertError(error)
-        return
-    }
+        throw Error(language.errors.noData)
+    })
 }

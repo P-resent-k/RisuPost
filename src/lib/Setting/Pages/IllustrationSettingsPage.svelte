@@ -1,200 +1,203 @@
 <script lang="ts">
-    import { ExternalLinkIcon, PaletteIcon, SlidersHorizontalIcon } from '@lucide/svelte'
+    import { untrack } from 'svelte'
+    import { BotIcon, CheckIcon, ImageIcon, Settings2Icon, SlidersHorizontalIcon, UsersRoundIcon } from '@lucide/svelte'
+    import ArtOutput from 'src/lib/PostTools/ArtOutput.svelte'
     import SettingPage from 'src/lib/UI/GUI/SettingPage.svelte'
-    import SettingTabs from 'src/lib/UI/GUI/SettingTabs.svelte'
-    import ShButton from 'src/lib/UI/GUI/ShButton.svelte'
-    import SelectInput from 'src/lib/UI/GUI/SelectInput.svelte'
-    import OptionInput from 'src/lib/UI/GUI/OptionInput.svelte'
-    import NumberInput from 'src/lib/UI/GUI/NumberInput.svelte'
+    import ArtProvider from 'src/lib/PostTools/ArtProvider.svelte'
+    import ArtCast from 'src/lib/PostTools/ArtCast.svelte'
     import ArtDirection from 'src/lib/PostTools/ArtDirection.svelte'
+    import 'src/lib/PostTools/illustration.css'
     import { DBState, OtherBotsSubmenuIndex, selectedCharID } from 'src/ts/stores.svelte'
     import { getShownChat } from 'src/ts/storage/database.svelte'
-    import { requestImmediateSave } from 'src/ts/globalApi.svelte'
-    import { artSupport, normalizeLook, providers, type IllustrationLook } from 'src/ts/postTools/illustrations'
+    import { trackCharacterForSave, trackChatForSave } from 'src/ts/storage/saveLoop.svelte'
+    import { artSupport, gallery, normalizeLook, providers, type IllustrationLook } from 'src/ts/postTools/illustrations'
+    import { panelLabel } from 'src/ts/postTools/panelOptions'
+    import { supportsPortraits } from 'src/ts/postTools/artCast'
     import { artPresets, type ArtPreset } from 'src/ts/postTools/artStudio'
-    import { openPostPanel } from 'src/ts/postTools/panel'
+    import { artOptions, isAuto, setAuto, settingLook, scopedCards, splitCards, type ScopedCard } from 'src/ts/postTools/artOptions'
+    import type { Chat } from 'src/ts/storage/databaseTypes'
     import { openSettings, SettingsRoute } from 'src/ts/routing'
-    import { notifySuccess } from 'src/ts/alert'
-    import { language } from 'src/lang'
-
     const lang = $derived(DBState.db.language)
     const ko = $derived(lang === 'ko')
     const tx = (k: string, en: string, ja: string, zh: string) =>
         lang === 'ko' ? k : lang === 'ja' ? ja : (lang === 'cn' || lang === 'zh-Hant') ? zh : en
 
-    let tab = $state(0)
-
+    const t = (a: string, b: string) => ko ? a : b
     const char = $derived($selectedCharID >= 0 ? DBState.db.characters[$selectedCharID] : undefined)
     const chat = $derived(char ? getShownChat() : undefined)
-    const support = $derived(artSupport(DBState.db.sdProvider || ''))
-
+    const ready = $derived(chat && !chat._placeholder)
+    const provider = $derived(DBState.db.sdProvider || '')
+    const name = $derived(Object.hasOwn(providers, provider) ? providers[provider] : tx('미설정','Not configured','未設定','未配置'))
+    const support = $derived(artSupport(provider))
+    const separate = $derived(supportsPortraits(provider,DBState.db.NAIImgModel))
+    const configured = $derived(Object.hasOwn(providers,provider))
+    const tabs = $derived([
+        { title:tx('기본 설정','General','基本設定','基本设置'), icon:SlidersHorizontalIcon },
+        { title:tx('등장인물','Cast','登場人物','人物'), icon:UsersRoundIcon },
+        { title:tx('이미지 제공자','Provider','画像サービス','图像提供商'), icon:Settings2Icon },
+    ])
+    let tab = $state(0)
     let look = $state<IllustrationLook>(normalizeLook())
+    let options = $state(artOptions())
     let presets = $state<ArtPreset[]>([])
+    let owner = $state.raw<Chat>()
+    const auto = $derived(ready && isAuto(DBState.db,char,chat))
+    const count = $derived(options.output === 'comic' ? panelLabel(options.panels) : String(options.variants))
+    const usingModel = $derived(options.assist || auto)
 
+    // Only update the scopes actually edited. Browsing this page must not
+    // write default settings or copy shared cast into a chat or its export.
+    function snapshot() {
+        const cards = splitCards(look.characters as ScopedCard[])
+        return {
+            chat: { look:normalizeLook({ ...look,characters:cards.chat }), options:artOptions(options), presets:artPresets(presets) },
+            character: cards.character,
+            global: cards.global,
+        }
+    }
+    let previous: ReturnType<typeof snapshot>
     $effect(() => {
-        if (chat?.postArt) {
-            look = normalizeLook(chat.postArt.look)
-            presets = artPresets(chat.postArt.presets)
-        } else {
-            look = normalizeLook()
-            presets = []
-        }
+        const shown = ready ? chat : undefined
+        const active = char
+        untrack(() => {
+            owner = shown
+            if (!shown) return
+            look = settingLook(shown.postArt?.look)
+            look.characters = scopedCards(DBState.db,active,shown)
+            presets = artPresets(shown.postArt?.presets)
+            options = artOptions(shown.postArt?.options)
+            previous = snapshot()
+        })
     })
-
-    function saveChatLook() {
-        if (!chat) return
-        chat.postArt = {
-            ...(chat.postArt ?? { items: [] }),
-            look: normalizeLook(look),
-            presets,
-        }
-        void requestImmediateSave()
-        notifySuccess(tx('채팅 기본 삽화 설정을 저장했습니다.', 'Saved chat default illustration look.', 'チャットのデフォルト挿絵設定を保存しました。', '已保存聊天默认插画风格设置。'))
-    }
-
-    function setPresets(next: ArtPreset[]) {
-        presets = next
-        if (!chat) return
-        chat.postArt = {
-            ...(chat.postArt ?? { items: [] }),
-            presets: next,
-        }
-        void requestImmediateSave()
-    }
-
+    $effect(() => {
+        if (!owner || owner !== chat || !ready) return
+        const next = snapshot()
+        untrack(() => {
+            if (JSON.stringify(previous.chat) !== JSON.stringify(next.chat)) {
+                chat.postArt = { ...chat.postArt,items:gallery(chat), ...next.chat }
+                trackChatForSave(char.chaId,chat.id)
+            }
+            if (JSON.stringify(previous.character) !== JSON.stringify(next.character)) {
+                char.illustrationCast = next.character
+                trackCharacterForSave(char.chaId)
+            }
+            if (JSON.stringify(previous.global) !== JSON.stringify(next.global)) DBState.db.illustrationCast = next.global
+            previous = next
+        })
+    })
     function openProviderDetails() {
         OtherBotsSubmenuIndex.set(3)
         openSettings(SettingsRoute.OtherBots)
     }
 </script>
 
-<SettingPage title={tx('삽화', 'Illustration', '挿絵', '插画')}>
-    <SettingTabs
-        tabs={[
-            { label: tx('화풍 · 연출', 'Style & Direction', '画風・演出', '画风与构图'), value: 0 },
-            { label: tx('이미지 프로바이더', 'Image Provider', '画像プロバイダー', '图像提供商'), value: 1 },
-        ]}
-        bind:selected={tab}
-    />
-
-    {#if tab === 0}
-        <div class="flex flex-col gap-4 mt-4">
-            <div class="rounded-xl border border-darkborderc bg-darkbg/60 p-4 flex flex-wrap items-center justify-between gap-3">
-                <div class="flex items-start gap-2.5">
-                    <PaletteIcon size={20} class="text-primary shrink-0 mt-0.5" />
-                    <div>
-                        <h3 class="text-sm font-bold text-textcolor">{tx('내장 삽화 스튜디오', 'Built-in Illustration Studio', '内蔵挿絵スタジオ', '内置插画工作室')}</h3>
-                        <p class="text-xs text-textcolor2 mt-0.5">
-                            {tx('현재 이미지 프로바이더:', 'Current image provider:', '現在の画像プロバイダー:', '当前图像提供商:')}
-                            <strong class="text-textcolor">{providers[DBState.db.sdProvider] || tx('미설정', 'Not configured', '未設定', '未配置')}</strong>
-                        </p>
-                    </div>
-                </div>
-                <div class="flex items-center gap-2">
-                    {#if char}
-                        <ShButton size="sm" variant="primary" onclick={() => openPostPanel('illustration')}>
-                            <ExternalLinkIcon size={14} />
-                            {tx('삽화 스튜디오 열기', 'Open Illustration Studio', '挿絵スタジオを開く', '打开插画工作室')}
-                        </ShButton>
-                    {/if}
-                    <ShButton size="sm" variant="outline" onclick={openProviderDetails}>
-                        <SlidersHorizontalIcon size={14} />
-                        {tx('프로바이더 상세 설정', 'Provider Details', 'プロバイダー詳細', '提供商详细设置')}
-                    </ShButton>
-                </div>
+<SettingPage title={tx('삽화','Illustration','挿絵','插画')}>
+    <section class="art-settings art-ui" data-theme={DBState.db.colorScheme?.type}>
+        {#if ready}
+            <div class="context line spread">
+                <span class="line"><ImageIcon size={16}/>{[char.name,chat.name].filter(Boolean).join(' · ')}</span>
+                <span class="sub line"><CheckIcon size={14}/>{t('변경 시 자동 저장','Changes save automatically')}</span>
             </div>
-
-            {#if char && chat}
-                <div class="rounded-xl border border-darkborderc bg-darkbg/40 p-4 rp-art-embed">
-                    <ArtDirection
-                        {ko}
-                        bind:look
-                        {char}
-                        {presets}
-                        support={{ negative: support.negative, sampling: support.sampling }}
-                        save={saveChatLook}
-                        {setPresets}
-                    />
+            <div class="auto line" class:enabled={auto}>
+                <span class="mark"><BotIcon size={22}/></span>
+                <div class="flexible">
+                    <h3>{tx('답변 후 자동 삽화','Illustrate new replies','返信後に自動生成','回复后自动绘图')}</h3>
+                    {#if provider === 'novelai'}
+                        <p class="sub">{ko ? '새 답변마다 보조 모델을 한 번 호출해 ' + count + '장 분량을 준비합니다. NovelAI는 채팅에서 누를 때마다 한 장씩 그립니다. 비용이 발생할 수 있습니다.' :
+                            'One auxiliary request prepares ' + count + (count === '1' ? ' image.' : ' images.') + ' Click in chat to generate each NovelAI image. Charges may apply.'}</p>
+                    {:else}
+                        <p class="sub">{ko ? '새 답변마다 보조 모델을 한 번 호출하고 그림을 ' + count + '장 생성합니다. 비용이 발생할 수 있습니다.' :
+                            'Each new reply uses one auxiliary request and ' + count + (count === '1' ? ' image request.' : ' image requests.') + ' Charges may apply.'}</p>
+                    {/if}
+                </div>
+                <button type="button" class="switch" role="switch" aria-label={t('답변 후 자동 삽화','Illustrate new replies')} aria-checked={!!auto}
+                    disabled={!auto && (!configured || !char.chaId || !chat.id || DBState.db.hideAllImages)}
+                    onclick={() => setAuto(DBState.db,char,chat,!auto)}><span></span></button>
+            </div>
+            {#if !configured || DBState.db.hideAllImages}
+                <div class="hint line spread">
+                    <span class="sub">{DBState.db.hideAllImages ? t('이미지 숨기기가 켜져 있습니다.','Images are hidden.') :
+                        t('그림을 만들려면 이미지 제공자를 먼저 설정하세요.', 'Choose an image provider to start drawing.')}</span>
+                    {#if !configured}<button class="link" onclick={() => tab = 2}>{t('제공자 설정','Set up provider')}</button>{/if}
+                </div>
+            {/if}
+            <div class="switcher choice">
+                {#each tabs as item,i}
+                    <button aria-pressed={tab === i} onclick={() => tab = i}><item.icon size={15}/>{item.title}</button>
+                {/each}
+            </div>
+        {:else}
+            <p class="sub no-chat">{t('채팅을 열면 해당 대화의 삽화와 인물 설정을 변경할 수 있습니다.', 'Open a chat to configure its illustration and cast settings.')}</p>
+        {/if}
+        <div class="body">
+            {#if !ready || tab === 2}
+                <ArtProvider {openProviderDetails}/>
+            {:else if tab === 1}
+                <div class="vflow">
+                    <label class="toggle"><input type="checkbox" bind:checked={options.match}/>{t('장면에서 이름과 별칭을 찾아 등장인물 자동 선택','Select cast by names and aliases in the scene')}</label>
+                    <ArtCast {ko} {char} {chat} {separate} bind:look/>
                 </div>
             {:else}
-                <div class="rounded-xl border border-darkborderc bg-darkbg/40 p-4 text-sm text-textcolor2">
-                    {tx('캐릭터 채팅을 선택하면 해당 채팅의 기본 화풍, 구도, 조명, 인물 외모, 네거티브 프롬프트, 화풍 프리셋을 여기서 바로 편집할 수 있습니다.', 'Select a character chat to edit its default illustration style, camera, lighting, cast appearance, negative prompt, and look presets directly here.', 'キャラクターチャットを選択すると、デフォルトの画風・構図・照明・登場人物・ネガティブプロンプト・プリセットをここで直接編集できます。', '选择任意角色聊天后，即可在此直接编辑默认画风、构图、光线、角色外观、负面提示词与画风预设。')}
+                <div class="general">
+                    <div class="vflow">
+                        <ArtOutput {ko} bind:options bind:look shape={support.shape}/>
+                        <div class="model compact-flow">
+                            <label class="toggle"><input type="checkbox" bind:checked={options.assist}/>{t('수동 생성에도 보조 모델 사용','Use the auxiliary model for manual requests')}</label>
+                            {#if usingModel}
+                                <label>{t('보조 모델에 보낼 메시지','Message context')}
+                                    <select bind:value={options.context}>
+                                        {#each [1,2,3,4] as n}
+                                            <option value={n}>{n === 1 ? t('선택한 메시지만','Selected message only') : t('선택한 메시지까지 최근 ','Last ') + n + t('개',' messages through selection')}</option>
+                                        {/each}
+                                    </select>
+                                </label>
+                            {/if}
+                            <p class="sub">{options.assist ?
+                                t('메시지 아래 그림 아이콘을 누르면 보조 모델이 묘사를 쓰고 이미지를 요청합니다.', 'Press the picture icon below a message to compose a prompt and draw it.') :
+                                t('직접 누르면 메시지의 삽화 태그 또는 원문을 사용합니다. 자동 삽화에는 보조 모델을 사용합니다.', 'Manual requests use embedded image tags or message text. Automatic requests still use the auxiliary model.')}</p>
+                        </div>
+                        <button class="provider-link" onclick={() => tab = 2}><Settings2Icon size={15}/>{name}</button>
+                    </div>
+                    <ArtDirection {ko} {char} {support} bind:look bind:options bind:presets/>
                 </div>
             {/if}
         </div>
-    {:else}
-        <div class="flex flex-col gap-4 mt-4 rounded-xl border border-darkborderc bg-darkbg/50 p-4">
-            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                    <div class="text-sm font-semibold text-textcolor">{language.imageGeneration} {language.provider}</div>
-                    <div class="text-xs text-textcolor2">{tx('내장 삽화 기능과 이미지 생성에 사용할 프로바이더를 선택합니다.', 'Select the provider used by built-in illustrations and image generation.', '内蔵挿絵機能および画像生成に使用するプロバイダーを選択します。', '选择内置插画与图像生成所使用的提供商。')}</div>
-                </div>
-                <SelectInput className="w-52" size="sm" bind:value={DBState.db.sdProvider}>
-                    <OptionInput value="">None</OptionInput>
-                    <OptionInput value="webui">Stable Diffusion WebUI</OptionInput>
-                    <OptionInput value="novelai">Novel AI</OptionInput>
-                    <OptionInput value="dalle">DALL·E</OptionInput>
-                    <OptionInput value="stability">Stability API</OptionInput>
-                    <OptionInput value="fal">Fal.ai</OptionInput>
-                    <OptionInput value="comfyui">ComfyUI</OptionInput>
-                    <OptionInput value="Imagen">Imagen</OptionInput>
-                    <OptionInput value="openai-compat">OpenAI Compatible</OptionInput>
-                    <OptionInput value="wavespeed">WaveSpeedAI</OptionInput>
-                </SelectInput>
-            </div>
-
-            {#if DBState.db.sdProvider}
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-darkborderc/60">
-                    <label class="flex flex-col gap-1 text-xs text-textcolor2">
-                        <span>Width</span>
-                        <NumberInput className="w-full" size="sm" padding min={64} max={2048} bind:value={DBState.db.sdConfig.width} />
-                    </label>
-                    <label class="flex flex-col gap-1 text-xs text-textcolor2">
-                        <span>Height</span>
-                        <NumberInput className="w-full" size="sm" padding min={64} max={2048} bind:value={DBState.db.sdConfig.height} />
-                    </label>
-                    <label class="flex flex-col gap-1 text-xs text-textcolor2">
-                        <span>Steps</span>
-                        <NumberInput className="w-full" size="sm" padding min={1} max={100} bind:value={DBState.db.sdSteps} />
-                    </label>
-                    <label class="flex flex-col gap-1 text-xs text-textcolor2">
-                        <span>CFG Scale</span>
-                        <NumberInput className="w-full" size="sm" padding min={0} max={20} bind:value={DBState.db.sdCFG} />
-                    </label>
-                </div>
-            {/if}
-
-            <div class="pt-2 border-t border-darkborderc/60 flex items-center justify-between gap-2">
-                <span class="text-xs text-textcolor2">{tx('API 키, 모델, 엔드포인트 등 프로바이더별 세부 항목은 상세 설정에서 변경할 수 있습니다.', 'Configure API keys, models, and endpoints in provider details.', 'APIキーやモデル、エンドポイントはプロバイダー詳細から設定できます。', 'API 密钥、模型与端点等请在提供商详细设置中配置。')}</span>
-                <ShButton size="sm" variant="primary" onclick={openProviderDetails}>
-                    {tx('상세 설정 열기', 'Open Full Provider Settings', '詳細設定を開く', '打开详细设置')}
-                </ShButton>
-            </div>
-        </div>
-    {/if}
+    </section>
 </SettingPage>
 
 <style>
-    .rp-art-embed {
-        --ink: var(--risu-theme-textcolor);
-        --soft: var(--risu-theme-textcolor2);
-        --surface: var(--risu-theme-bgcolor);
-        --inset: var(--risu-theme-darkbg);
-        --edge: color-mix(in srgb, var(--risu-theme-textcolor) 16%, transparent);
-        --line: color-mix(in srgb, var(--risu-theme-textcolor) 22%, transparent);
-        --accent: var(--risu-theme-primary);
-        --accent-ink: color-mix(in srgb, var(--risu-theme-primary) 75%, var(--risu-theme-textcolor));
-        --tint: color-mix(in srgb, var(--risu-theme-primary) 16%, var(--risu-theme-bgcolor));
+    .art-settings { container-type:inline-size; margin-bottom:16px }
+    .line.context { padding:0 1px 15px; color:var(--soft); gap:6px; font-size:13px }
+    .context > span:first-child { font-weight:550; color:var(--ink); min-width:0; flex:1 1 auto }
+    .context :global(svg) { color:var(--accent-ink) }
+    .auto { background:color-mix(in srgb,var(--accent) 7%,var(--surface)); border:1px solid color-mix(in srgb,var(--accent) 26%,var(--edge)); padding:17px 19px; border-radius:15px; gap:14px }
+    .auto.enabled { background:var(--tint); border-color:color-mix(in srgb,var(--accent) 65%, transparent) }
+    .mark { color:var(--accent-ink); background:var(--tint); width:42px; height:42px; border-radius:13px; display:grid; place-items:center }
+    .auto .sub { margin-top:3px }
+    .switch { display:block; flex:none; width:44px; height:26px; min-height:26px; padding:3px; border-radius:16px; background:color-mix(in srgb,var(--soft) 55%,var(--surface)); border:0 }
+    .switch span { display:block; border-radius:50%; background:#fff; width:20px; height:20px; box-shadow:0 1px 4px var(--art-shadow); transition:transform .16s }
+    .switch[aria-checked=true], .switch[aria-checked=true]:enabled:hover { background:var(--accent) }
+    .switch[aria-checked=true] span { transform:translateX(18px) }
+    .switch[aria-checked=false]:enabled:hover { background:var(--soft) }
+    .hint { margin-top:9px }
+    .switcher { margin:20px 0 }
+    .switcher.choice button { font-size:13px; padding:9px }
+    .body { padding:2px 1px 20px }
+    .general { display:grid; grid-template-columns:minmax(230px, .82fr) minmax(0,1.18fr); gap:24px }
+    .general > .vflow { border-right:1px solid var(--edge); padding-right:24px; align-self:start }
+    .model { border-top:1px solid var(--edge); padding-top:15px }
+    .provider-link { color:var(--accent-ink) }
+    .art-settings .no-chat { margin:0 0 18px }
+    @container(max-width:548px) {
+        .general { grid-template-columns:minmax(0,1fr); gap:16px }
+        .general > .vflow { border:none; padding:0 0 16px; border-bottom:1px solid var(--edge) }
+        .switcher { margin:16px 0 }
+        .switcher.choice button { padding:8px 3px; font-size:12px }
+        .switcher button :global(svg) { display:none }
     }
-    .rp-art-embed :global(.rp-stack) { display: flex; flex-direction: column; gap: 12px; }
-    .rp-art-embed :global(.rp-row) { display: flex; align-items: center; gap: 8px; }
-    .rp-art-embed :global(.rp-spread) { justify-content: space-between; }
-    .rp-art-embed :global(.rp-grow) { flex: 1; min-width: 0; }
-    .rp-art-embed :global(.rp-muted) { font-size: 12px; color: var(--soft); }
-    .rp-art-embed :global(.rp-link) { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--edge); background: var(--surface); color: var(--ink); font-size: 12px; cursor: pointer; }
-    .rp-art-embed :global(.rp-icon) { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--edge); background: var(--surface); color: var(--soft); cursor: pointer; }
-    .rp-art-embed :global(.rp-picked) { border-color: var(--accent) !important; background: var(--tint) !important; }
-    .rp-art-embed :global(input),
-    .rp-art-embed :global(select),
-    .rp-art-embed :global(textarea) { border-radius: 8px; border: 1px solid var(--edge); background: var(--surface); color: var(--ink); padding: 6px 10px; font-size: 13px; }
+    @container(max-width:440px) {
+        .auto { padding:14px; gap:10px }
+        .auto .mark { display:none }
+        .auto h3 { font-size:15px }
+    }
 </style>

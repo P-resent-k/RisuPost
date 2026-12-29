@@ -1,3 +1,6 @@
+import { castCards, namedPortrait, type CastMember } from './artCast'
+export { maxCast, type CastMember } from './artCast'
+
 export const shots = [
     ['auto', '자동', 'Auto', ''],
     ['face', '얼굴', 'Close-up', 'close-up portrait, expressive eyes'],
@@ -20,7 +23,6 @@ export const compositions = [
     ['diptych', '두 컷', 'Diptych', 'comic diptych, two distinct sequential panels, consistent subjects, no text'],
     ['comic', '네 컷', 'Four panels', '2 by 2 comic grid, four sequential panels, consistent characters, thin gutters, no text'],
 ] as const
-export type CastMember = { name: string; description: string; enabled: boolean }
 export type Direction = {
     shot?: string; light?: string; composition?: string
     format?: 'tags' | 'prose'
@@ -30,7 +32,6 @@ export type Direction = {
     steps?: number; guidance?: number
 }
 
-export const maxCast = 6
 export function boundedNumber(value: unknown, min: number, max: number, integer = false) {
     return typeof value === 'number' && Number.isFinite(value) && (!integer || Number.isInteger(value))
         && value >= min && value <= max ? value : undefined
@@ -42,9 +43,7 @@ export function direction(value?: Direction): Direction {
         shot: key(shots, value?.shot), light: key(lighting, value?.light),
         composition: key(compositions, value?.composition),
         format: value?.format === 'tags' ? 'tags' : 'prose',
-        characters: Array.isArray(value?.characters) ? value.characters.slice(0, maxCast).map(c => ({
-            name: field(c?.name, 60), description: field(c?.description, 480), enabled: c?.enabled === true,
-        })) : [],
+        characters: castCards(value?.characters),
         rules: field(value?.rules, 1600),
         steps: boundedNumber(value?.steps, 1, 50, true),
         guidance: boundedNumber(value?.guidance, 0, 30),
@@ -53,8 +52,7 @@ export function direction(value?: Direction): Direction {
 
 export function directionPrompt(look: Direction): string[] {
     const d = direction(look)
-    const parts = d.characters.filter(c => c.enabled && c.description.trim()).map(c =>
-        [c.name.trim(), c.description.trim()].filter(Boolean).join(': '))
+    const parts = d.characters.map(namedPortrait)
     return [...parts, shots.find(s => s[0] === d.shot)?.[3], lighting.find(l => l[0] === d.light)?.[3],
         compositions.find(c => c[0] === d.composition)?.[3]].filter(Boolean)
 }

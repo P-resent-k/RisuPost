@@ -215,10 +215,25 @@ export async function sendChat(chatProcessIndex = -1,arg:SendChatArg = {}):Promi
     }, OFFSCREEN_SAVE_INTERVAL_MS) : null
     // Stop finds this send's lane by its generation (generationPin).
     tagLaneGeneration(ref, at, generationId)
+    // Consider only a new, completed visible reply. Recursive continuations
+    // share the parent send, which schedules a single illustration.
+    const artRoom = !followUp && chatProcessIndex === -1 && !arg.preview && !arg.previewPrompt && DBState.db.illustrationAuto?.length
+        ? chars[at.charIndex]?.chats?.[at.chatIndex] : undefined
+    const previous = artRoom?.message?.at(-1)
+    const oldText = previous?.data
     try{
-        return await runPinned(ref, at, toggles, (hold) => sendChatPinned(chatProcessIndex, arg, {
+        const completed = await runPinned(ref, at, toggles, (hold) => sendChatPinned(chatProcessIndex, arg, {
             genKey, generationId, abortSignal, hold, realChatId: ref.chatId,
         }), arg.laneHold, abortSignal)
+        if (completed && artRoom && !abortSignal.aborted) {
+            const reply = artRoom.message.at(-1)
+            if (reply?.role === 'char' && (reply !== previous || reply.data !== oldText) && !reply.disabled && !reply.isComment) {
+                const { chatId, data } = reply
+                void import('../postTools/illustrationRun').then(m => m.afterReply(artRoom, chatId, data))
+                    .catch(() => console.warn('[illustration] Could not start automatic illustration'))
+            }
+        }
+        return completed
     }
     catch(error){
         // Stopped while it waited for its turn, or Stop force-released it

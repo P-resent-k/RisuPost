@@ -320,14 +320,13 @@ export async function exportChat(page:number){
 }
 
 export async function importChat(){
-    const dat =await selectSingleFile(['json','jsonl','txt','html'])
-    if(!dat){
-        return
-    }
-    try {
-        const selectedID = get(selectedCharID)
-        let db = getDatabase()
-
+    const { pickImports } = await import('./importFiles')
+    const db = getDatabase()
+    const owner = db.characters[get(selectedCharID)]
+    if (!owner) return
+    await pickImports(['json','jsonl','txt','html'], async (dat, single) => {
+        const selectedID = db.characters.indexOf(owner)
+        if (selectedID < 0 || selectedID !== get(selectedCharID)) throw Error(language.errors.noData)
         if(dat.name.endsWith('jsonl')){
             const lines = Buffer.from(dat.data).toString('utf-8').split('\n')
             let newChat:Chat = {
@@ -342,9 +341,9 @@ export async function importChat(){
 
             let isFirst = true
             for(const line of lines){
-                
+                if (!line.trim()) continue
                 const presedLine = JSON.parse(line)
-                if(presedLine.name && presedLine.is_user, presedLine.mes){
+                if (presedLine?.mes) {
                     if(!isFirst){
                         newChat.message.push({
                             role: presedLine.is_user ? "user" : 'char',
@@ -357,26 +356,23 @@ export async function importChat(){
             }
 
             if(newChat.message.length === 0){
-                alertError(language.errors.noData)
-                return
+                throw new Error(language.errors.noData)
             }
 
-            if(db.characters[selectedID].chatFolders
+            if((db.characters[selectedID].chatFolders ?? [])
                 .filter(folder => folder.id === newChat.folderId).length === 0) {
                 newChat.folderId = null
             }
 
             db.characters[selectedID].chats.unshift(newChat)
             changeChatTo(0)
-            notifySuccess(language.successImport)
+            if (single) notifySuccess(language.successImport)
         }
         else if(dat.name.endsWith('json')){
             const json = JSON.parse(Buffer.from(dat.data).toString('utf-8'))
             if((json.type === 'risuAllChats' || json.type === 'risuChat') && json.ver === 2){
                 const folders = json.folders || []
                 const chats = Array.isArray(json.data) ? json.data : [json.data]
-                const selectedID = get(selectedCharID)
-                let db = getDatabase()
                 let folderIdMap = {}
                 folders.forEach(folder => {
                     if(db.characters[selectedID].chatFolders?.some(f => f.id === folder.id)){
@@ -398,8 +394,8 @@ export async function importChat(){
                     chat.id = v4()
                 })
                 db.characters[selectedID].chats.unshift(...chats.map(c => normalizeChat(c)))
-                notifySuccess(language.successImport)
-                return
+                if (single) notifySuccess(language.successImport)
+                return true
             }
             if(json.type === 'risuAllChats' && json.ver === 1){
                 const chats = json.data
@@ -415,11 +411,10 @@ export async function importChat(){
                         v.fmIndex ??= -1
                         return normalizeChat(v)
                     })))
-                    notifySuccess(language.successImport)
-                    return
+                    if (single) notifySuccess(language.successImport)
+                    return true
                 } else {
-                    alertError(language.errors.noData)
-                    return
+                    throw new Error(language.errors.noData)
                 }
             }
             if(json.type === 'risuChat' && json.ver === 1){
@@ -428,36 +423,42 @@ export async function importChat(){
                     das.fmIndex ??= -1
                     das.id = v4()
                     db.characters[selectedID].chats.unshift(normalizeChat(das))
-                    notifySuccess(language.successImport)
-                    return
+                    if (single) notifySuccess(language.successImport)
+                    return true
                 }
                 else{
-                    alertError(language.errors.noData)
-                    return   
+                    throw new Error(language.errors.noData)
                 }
             }
             else{
-                alertError(language.errors.noData)
-                return
+                throw new Error(language.errors.noData)
             }
         }
         else if(dat.name.endsWith('html')){
             const doc = new DOMParser().parseFromString(Buffer.from(dat.data).toString('utf-8'), 'text/html')
             const chat = doc.querySelector('.idat').textContent
             const json = JSON.parse(chat)
-            if(json.message && json.note && json.name && json.localLore){
+            if(Array.isArray(json.message) && typeof json.note === 'string' && json.name && Array.isArray(json.localLore)){
                 // Fresh id: the exported one still belongs to the original chat.
                 json.id = uuidv4()
                 db.characters[selectedID].chats.unshift(normalizeChat(json))
-                notifySuccess(language.successImport)
+                if (single) notifySuccess(language.successImport)
             }
             else{
-                alertError(language.errors.noData)
+                throw new Error(language.errors.noData)
             }
         }
-    } catch (error) {
-        alertError(error)
-    }
+        else if (dat.name.endsWith('.txt')) {
+            const data = new TextDecoder().decode(dat.data).trim()
+            if (!data) throw Error(language.errors.noData)
+            owner.chats.unshift({
+                name: dat.name.slice(0, -4), note: '', localLore: [], id: v4(), fmIndex: -1,
+                ...newChatModelDefaults(), message: [{ role: 'char', data, chatId: v4() }],
+            })
+            if (single) notifySuccess(language.successImport)
+        } else throw Error(language.unsupportedFileType)
+        return true
+    })
 }
 
 export async function exportAllChats() {

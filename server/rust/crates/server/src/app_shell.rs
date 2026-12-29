@@ -279,7 +279,7 @@ impl ShellBridge {
     }
 
     /// Files opened with the app (the in-process form of POST /api/app/open-files).
-    /// Returns how many were accepted (.charx/.risum/.risup, ≤ 2 GiB, at most 50).
+    /// Returns how many were accepted (.charx/.risum/.risup/.risutheme, ≤ 2 GiB, at most 50).
     pub fn open_files(&self, paths: &[String]) -> usize {
         let now = crate::auth::now_ms();
         self.open_files.lock_or_recover().retain(|_, e| e.expires >= now);
@@ -294,6 +294,7 @@ impl ShellBridge {
                 Some("charx") => "character",
                 Some("risum") => "module",
                 Some("risup") => "preset",
+                Some("risutheme") => "theme",
                 _ => continue,
             };
             let Ok(md) = std::fs::metadata(p) else { continue };
@@ -325,6 +326,7 @@ impl ShellBridge {
             Some("charx") | Some("png") => "character",
             Some("risum") => "module",
             Some("risup") => "preset",
+            Some("risutheme") => "theme",
             _ => return false,
         };
         let Ok(md) = std::fs::metadata(path) else { return false };
@@ -1556,18 +1558,26 @@ mod tests {
         let b = bridge(&root.join("named-open"));
         assert!(b.open_named_file(&copy, "Alice.PNG"));
         assert!(b.open_named_file(&copy, "pack.risum"));
+        assert!(b.open_named_file(&copy, "midnight.RisuTheme"));
         assert!(!b.open_named_file(&copy, "notes.txt"));
         assert!(!b.open_named_file(&copy, "../evil.charx"));
         assert!(!b.open_named_file(Path::new("relative.charx"), "relative.charx"));
         assert!(!b.open_named_file(&root.join("missing"), "missing.charx"));
         let events = b.page_events.wait(Duration::from_millis(50)).await;
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(events[0]["name"], "Alice.PNG");
         assert_eq!(events[0]["kind"], "character");
         assert_eq!(events[1]["kind"], "module");
+        assert_eq!(events[2]["kind"], "theme");
         assert_eq!(events[0]["size"], 4);
         // The path-based form keeps its own rule: no PNGs.
         assert_eq!(b.open_files(&[root.join("x.png").to_string_lossy().into_owned()]), 0);
+        let theme = root.join("morning.RISUTHEME");
+        std::fs::write(&theme, b"theme").unwrap();
+        assert_eq!(b.open_files(&[theme.to_string_lossy().into_owned()]), 1);
+        let events = b.page_events.wait(Duration::from_millis(50)).await;
+        assert_eq!(events[0]["kind"], "theme");
+        assert_eq!(events[0]["name"], "morning.RISUTHEME");
         let _ = std::fs::remove_dir_all(root);
     }
 

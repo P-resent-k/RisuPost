@@ -5,7 +5,7 @@
     import { exportingChat } from 'src/ts/stores.svelte'
     import { ImageIcon } from '@lucide/svelte'
 
-    let { item, ko, compact = false }: { item: Illustration, ko: boolean, compact?: boolean } = $props()
+    let { item, ko, compact = false }: { item: Pick<Illustration, 'ref' | 'scene' | 'width' | 'height'>, ko: boolean, compact?: boolean } = $props()
     let box = $state<HTMLElement>()
     let url = $state('')
     let failed = $state(false)

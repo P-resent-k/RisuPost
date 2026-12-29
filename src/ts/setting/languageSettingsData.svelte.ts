@@ -15,7 +15,7 @@ import {
     language,
 } from 'src/lang';
 import { languageEnglish } from 'src/lang/en';
-import { selectFileByDom } from '../util';
+import { pickImports } from '../importFiles';
 import {
     alertConfirm,
     alertError,
@@ -384,27 +384,19 @@ export const languageSettingsItems: SettingItem[] = [
         options: {
             buttonLabelKey: 'settingActionImport',
             onClick: async () => {
-                try {
-                    const files = await selectFileByDom(['json']);
-                    if (!files || files.length === 0) return;
-                    if (!files[0].name.endsWith('.json')) {
-                        alertError('Invalid file type. Please select a .json file.');
-                        return;
-                    }
-                    const text = await files[0].text();
-                    const data = JSON.parse(text);
+                let approved: boolean | undefined
+                await pickImports(['json'], async (file, single) => {
+                    const data = JSON.parse(new TextDecoder().decode(file.data));
                     if (typeof data !== 'object' || data === null || Array.isArray(data)) {
-                        alertError('Invalid JSON format');
-                        return;
+                        throw Error('Invalid JSON format');
                     }
                     for (const [key, value] of Object.entries(data)) {
                         if (typeof key !== 'string' || typeof value !== 'string') {
-                            alertError('Invalid JSON format');
-                            return;
+                            throw Error('Invalid JSON format');
                         }
                     }
-                    const confirmed = await alertConfirm(language.importTranslationCacheConfirm);
-                    if (!confirmed) return;
+                    approved ??= await alertConfirm(language.importTranslationCacheConfirm);
+                    if (!approved) return 'skipped';
                     alertWait(language.loading);
                     const { count, failed } = await importLLMCacheFromJSON(
                         data as Record<string, string>,
@@ -415,14 +407,11 @@ export const languageSettingsItems: SettingItem[] = [
                                 .replace('{0}', String(count))
                                 .replace('{1}', String(failed)),
                         );
-                    } else {
-                        alertNormal(
-                            language.importTranslationCacheSuccess.replace('{0}', String(count)),
-                        );
+                        return false
                     }
-                } catch (e: any) {
-                    alertError(e?.message ?? String(e));
-                }
+                    if (single) alertNormal(language.importTranslationCacheSuccess.replace('{0}', String(count)))
+                    return true
+                })
             },
         },
     },

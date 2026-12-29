@@ -738,6 +738,17 @@ test('references include alternate swipes and script variables without doubling 
     expect(scanLocalInlayReferences()).toMatchObject({ totalMessages: 1, refCounts: { a: 1, b: 1, c: 1 } })
 })
 
+test('protects character references, individual comic panels and unfinished images during cleanup', () => {
+    getDatabaseMock.mockReturnValue({
+        illustrationReferences: [{ ref:'{{inlay::portrait}}', enabled:false }],
+        characters: [{ chats:[{ postArt:{
+            items: [{ ref:'{{inlay::page}}', comic:{ frames:[{ref:'{{inlay::panel}}'}] } }],
+            pending: { frames:[{ref:'{{inlay::first}}'},{}] },
+        } }] }],
+    })
+    expect(scanLocalInlayReferences()).toMatchObject({ totalMessages:0, refCounts:{portrait:1,page:1,panel:1,first:1} })
+})
+
 test('plugin read exposes only creation time from the owner metadata', async () => {
     await setInlayAsset('x', { data: 'sig', type: 'signature', ext: 'txt', name: 'x' })
     inlayMetaMap.set('x', { createdAt: 123, charId: 'private' })

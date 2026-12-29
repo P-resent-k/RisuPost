@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">웹에서 바로 시작</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">내려받기</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.0">1.7.0 변경점</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.1">1.7.1 변경점</a> ·
   <a href="docs/ko/post-tools.md">사용법</a> ·
   <a href="docs/ko/risuregion.md">RisuRegion</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">문제 신고</a><br />
@@ -28,6 +28,12 @@
 설치판은 앱 안의 서버에, 브라우저 단독판은 이 기기의 브라우저에 대화를 저장합니다. 답변과 그림은 직접 고른 모델이 만듭니다. 외부 서비스에 보낸 내용은 해당 서비스가 처리하며 요금이 발생할 수 있습니다.
 
 [설치](#설치와-첫-대화) · [기기 연결](#폰과-pc에서-이어-쓰기) · [긴 대화](#긴-대화와-무거운-봇) · [백업](#업데이트와-백업) · [빌드](#소스에서-빌드)
+
+## 1.7.1에서 달라진 점
+
+- **[New UI 테마 40개](themes/new-ui/README.md)**를 기본형 20개와 전용형 20개로 나눴습니다. 테마 파일이나 묶음 ZIP을 놓으면 첫 테마가 적용되고 나머지는 목록에 저장됩니다. 가져오기 버튼으로는 여러 파일을 함께 추가할 수 있습니다.
+- **[메시지에서 삽화와 만화 만들기](docs/ko/post-tools.md#삽화-한-장-만들기)**에서 자동 생성, 로어북 인물 태그, 그림체 프리셋과 네 칸의 프롬프트를 설정하세요. NovelAI V5 Full·Curated는 인물별 프롬프트와 참조 이미지를 지원합니다.
+- **[모바일 앱 잠금](docs/ko/post-tools.md#모바일-앱-잠금)**을 켜면 Android와 iPhone·iPad에서 앱을 다시 열 때 기기 암호나 생체 인증을 요청합니다.
 
 ## 1.7.0에서 달라진 점
 
@@ -59,7 +65,7 @@
 - **자리를 옮겨도 같은 대화.** [휴대폰 서버](docs/ko/phone-server.md)를 켜면 PC 앱이나 브라우저에서 폰에 있는 채팅을 엽니다. 활성 기기는 초록색으로 표시되고, 다른 화면은 편집 전에 알려 줍니다.
 - **읽던 곳에서 바로 답장.** 위로 스크롤해도 입력창이 아래에 남습니다. 모바일 앱은 백그라운드에서 수신량과 진행 단계를 알리고, 답변이 완성되면 소리로 알려 줍니다. 시스템 알림 권한과 앱 실행 상태에 따라 달라집니다.
 - **설정을 헤매는 시간 줄이기.** 홈·채팅·설정의 [AI 도우미](docs/ko/post-tools.md)에서 사용법을 무료로 검색하거나 모델이 제안한 변경을 확인하고 적용하세요. 왼쪽 홈과 페르소나 사이에서 **프롬프트**를 바로 열 수 있습니다.
-- **같은 인물, 다양한 장면.** [삽화](docs/ko/post-tools.md#같은-인물로-여러-시안-만들기)에 인물과 의상을 저장하고 구도·조명·참조 그림을 바꿔 보세요. 한 장면의 시안을 네 장까지 비교하거나 여섯 장면을 순서대로 그릴 수 있습니다.
+- **같은 인물, 다양한 장면.** [삽화](docs/ko/post-tools.md#같은-인물로-여러-시안-만들기)에 인물과 의상을 저장하고 구도·조명·참조 그림을 바꿔 보세요. 시안을 네 장까지 비교하거나 1~6컷 만화로 만들고 말풍선을 고칠 수 있습니다. 컷 수는 직접 범위를 정하거나 자동으로 맡기세요.
 - **Mac과 Linux에서도.** Mac은 DMG, Linux는 Debian 패키지와 AppImage로 설치하세요. [개인용 웹 서버](docs/ko/web.md)는 Windows와 Linux에서 실행할 수 있습니다. iPhone은 서명 없이 Safari에서도 열 수 있습니다.
 
 <details>
@@ -67,12 +73,12 @@
 
 <p align="center">
   <img src="assets/readme/assistant-ko.png" width="46%" alt="AI 도우미에서 처음 보여 줄 메시지를 40개에서 20개로 바꾸는 수정안" />
-  <img src="assets/readme/storyboard-ko.png" width="46%" alt="삽화 목록에 담은 등대 앞과 찻잔 두 장면" />
-  <br /><sub>1.0 화면입니다. 이미지를 누르면 확대됩니다. 예시 대화와 Echo 모델을 사용했습니다.</sub>
+  <img src="assets/readme/illustrations-ko.jpg" width="46%" alt="삽화 설정의 자동 삽화와 그림체 프리셋, 프롬프트 입력란" />
+  <br /><sub>AI 도우미 1.0과 삽화 설정 1.7.1의 예시 화면입니다. 이미지를 누르면 확대됩니다.</sub>
 </p>
 
 - **[AI 도우미](docs/ko/post-tools.md)**는 설정과 [CBS 문법](docs/ko/bot-writing.md)을 기기 안에서 찾습니다. 모델에 보낼 자료는 직접 고르고, 변경안은 항목별로 검토하고 창을 닫기 전까지 되돌릴 수 있습니다.
-- **[삽화](docs/ko/post-tools.md#삽화-한-장-만들기)**는 직접 장면을 적거나 대화에서 묘사를 뽑은 뒤 생성합니다. 그림을 본문 아래에 붙여도 대사 원문은 유지됩니다.
+- **[삽화](docs/ko/post-tools.md#삽화-한-장-만들기)**는 채팅 메시지의 그림 아이콘으로 생성합니다. 결과를 본문 아래에 붙여도 대사 원문은 유지됩니다.
 
 </details>
 
@@ -104,7 +110,7 @@ Mac 앱은 임시 서명(ad hoc)으로 빌드하며 Apple의 개발자 ID 서명
 3. **캐릭터를 엽니다.** 직접 만들거나 카드 PNG·`.charx`를 창에 끌어 놓습니다. `.risum` 모듈과 `.risup` 프리셋도 가져올 수 있습니다. Windows에서는 연결된 파일을 두 번 눌러도 됩니다.
 4. **첫 메시지를 보냅니다.** 답변 생성 중 홈이나 다른 채팅으로 이동해도 진행 카드에서 상태와 단어 수를 확인하고 멈출 수 있습니다. 카드를 끌어 옮기거나 접어 두세요.
 
-새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.7.0_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
+새 기기는 **New UI**로 시작합니다. 이전에 선택한 화면은 기기별로 유지됩니다. Linux에서는 내려받은 폴더에서 `sudo apt install ./RisuPost_1.7.1_linux_amd64.deb`로 설치하거나, AppImage 파일 속성에서 실행을 허용한 뒤 여세요.
 
 <details>
 <summary>PC와 폰에서 홈·채팅 화면 보기</summary>
@@ -119,6 +125,8 @@ Mac 앱은 임시 서명(ad hoc)으로 빌드하며 Apple의 개발자 ID 서명
 </p>
 
 예시 대화로 찍은 New UI 화면입니다. 기존 화면은 **설정 → 디스플레이 → New RisuPost UI 사용**을 끄면 볼 수 있습니다.
+
+**설정 → 디스플레이 → 현재 테마 프리셋 → New UI 테마**에서 [테마 20종과 프리셋 40개](themes/new-ui/README.md)를 비교할 수 있습니다. **New UI 기본형**은 기존 화면 배치를 유지하고 **테마 전용형**은 테마별 사이드바와 대화 도구를 사용합니다. 두 버전은 각각 저장됩니다.
 
 </details>
 

@@ -89,13 +89,21 @@ Stable hooks for themes, custom CSS and plugins (0.5.0). Find elements by these,
 | Where | Hook |
 | --- | --- |
 | Chat message (both UIs) | `.risu-chat[data-chat-index]` with `data-chat-id` (message id), `data-role="user"` or `"char"` (the first message has index -1). Plain `.risu-chat` also matches the Classic chat list, so select on the attribute |
+| Standard message | `.rp-turn-frame` wraps `.rp-turn`, with `.rp-turn-head` (portrait and speaker), `.rp-turn-body` (rendered message or editor) and `.rp-turn-foot` (generation details in `.rp-turn-info`, actions in `.rp-turn-tools`). The existing elements and utility classes are preserved. |
 | Classic sidebar rail | character cell `data-rail-cha-id` (and `data-drag-folder` inside folders); folder cell `data-rail-folder-id` |
 | New UI character list | character row `data-cha-id`; folder row `data-folder-id` (a character may appear in two folders) |
 | New UI chat list (chat panel) | row `data-chat-id` (chat id; may repeat after a copy), `data-chat-index` |
 | New UI plugin buttons | container `[data-nu-plugin-buttons]`, each button `data-plugin-button-id` |
 | Popup menu (both UIs, 0.7.5) | panel `[data-rp-menu]` (submenu `[data-rp-menu="sub"]`), items `[data-menu-item="<id>"]`; the element whose menu is open gets `data-context-open="true"` |
 | New UI navigator | fold button `[data-nu-nav-toggle]`; the rail `[data-nu-rail]` (`.nu-nav-rail` on the nav) |
+| Channel navigation | `.nu-nav-channels` contains `[data-nu-rail]` and `.nu-channels [data-channel-index]`. The active button uses `aria-current="true"`. The Chats tab exposes `.nu-members`. |
+| Theme gallery | `[data-theme-variant]` selects `standard` or `themed`. `[data-theme-id]` and `[data-theme-preview]` identify the same design in either version. |
+| Themed layouts | `.nu-root[data-navigation]` identifies the active layout. `.nu-workspace[data-panel]` and `.nu-work-bar[data-bar]` describe the sidebar and header. `[data-nu-conversation]` carries the original chat index even after a search or pin. |
 | New UI character list | "+" button `[data-nu-add-menu]`; while reordering is possible rows carry `data-dnd` (`char` / `folder`) and `data-dnd-index` |
+
+The 20 optional [New UI themes](../../../themes/new-ui/README.md) each have a standard and a themed version. All 40 presets use the native message renderer. The gallery and the file builder share `themes/catalog.ts` and `themes/preset.ts`. Browsing and switching previews do not change settings. Applying a variant saves its layout and CSS independently. The standard version includes `themes/standard.css` to retain the usual character column, header and home grid. Scope artwork to `.nu-root` and respect AMOLED and sepia reading profiles. Keep backgrounds simple with solid colors, soft gradients or sparse illustrations at the edges.
+
+The layout key `newUiNavigation` is validated against `src/ts/gui/newUiLayouts.ts`. Unknown and missing keys use `standard`. The original Discord key `channels` pairs the rail with a channel list. Other layouts use `layouts/WorkspaceNav.svelte` and `layouts/WorkspaceBar.svelte`, with a drawer on phones. These components call the same character and conversation actions as standard New UI. The Gemini and GPT composer controls use the existing attachment, quick reply and model actions. Changing themes never selects a model. A message timestamp is exposed as `[data-rp-time]` and the channel introduction as `[data-rp-channel]`.
 
 Colors:
 

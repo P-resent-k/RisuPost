@@ -80,6 +80,23 @@ describe('message menu', () => {
         expect(ids(messageMenuEntries(base, actions))).toEqual(['copy', 'edit', '-', 'branch', '-', 'toggle-disabled', 'cut-above', '-', 'delete'])
     })
 
+    test('the direct illustration command uses the selected message action and cannot start a second run', () => {
+        const draw = vi.fn()
+        const illustration = { label: '삽화 생성', comic: false, busy: false, run: draw }
+        const list = messageMenuEntries(base, { ...actions, illustration })
+        expect(ids(list).slice(0,3)).toEqual(['copy','edit','illustration'])
+        const item = byId(list, 'illustration')!
+        expect(item).toMatchObject({ label: '삽화 생성', disabled: false })
+        item.onSelect()
+        expect(draw).toHaveBeenCalledTimes(1)
+        const busy = { ...illustration, label: '다음 컷 그리기', comic: true, busy: true }
+        expect(byId(messageMenuEntries(base, { ...actions, illustration:busy }), 'illustration'))
+            .toMatchObject({ label: '다음 컷 그리기', disabled: true })
+        for (const change of [{stored:false},{blank:true},{streaming:true},{comment:true},{disabled:true},{editing:true}]) {
+            expect(byId(messageMenuEntries({ ...base,...change }, { ...actions,illustration }), 'illustration')).toBeUndefined()
+        }
+    })
+
     test('the last reply with swipes, translation, TTS and bookmarks', () => {
         const list = messageMenuEntries({ ...base, canTranslate: true, canReroll: true, canSwipe: true, hasSwipes: true, canTts: true, bookmarks: true }, actions)
         expect(ids(list)).toEqual(['copy', 'edit', 'translate', 'tts', '-', 'reroll', 'prev-swipe', 'next-swipe', 'branch', 'bookmark', '-', 'toggle-disabled', 'cut-above', '-', 'delete-swipe', 'delete'])

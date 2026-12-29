@@ -346,7 +346,7 @@ pub extern "C" fn risupost_ios_release_if_hidden() -> bool {
 }
 
 /// A file opened with the app: `path` = the shell's copy, `name` = its real name
-/// (.charx/.png/.risum/.risup). True when the page will be offered it.
+/// (.charx/.png/.risum/.risup/.risutheme). True when the page will be offered it.
 #[no_mangle]
 pub unsafe extern "C" fn risupost_ios_open_file(path: *const c_char, name: *const c_char) -> bool {
     let (path, name) = (arg(path), arg(name));

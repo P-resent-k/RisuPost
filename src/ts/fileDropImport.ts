@@ -1,13 +1,13 @@
 /**
  * Imports files dropped on the app window, through the same importers the
- * file pickers use: presets, then modules, then characters, then plugins (one
+ * file pickers use: themes, presets, then modules, then characters, then plugins (one
  * batch each, see batchImport.ts for progress and the multi-file summary).
  */
 import { get } from 'svelte/store'
 import { toast } from 'svelte-sonner'
 import { language } from 'src/lang'
 import { accountImportBlocking, alertStore, DBState, loadedStore } from './stores.svelte'
-import { alertConfirm, notifyError, notifySuccess, notifyWarning } from './alert'
+import { alertConfirm, notifySuccess, notifyWarning } from './alert'
 import { classifyDroppedFiles, dropBlockReason, readPluginHeader, type DropBlockReason } from './fileDrop'
 import { isLite } from './lite'
 import { lowerCaseExtension } from './cardImportRules'
@@ -37,28 +37,35 @@ export async function importDroppedFiles(files: readonly File[]): Promise<void> 
         toast.warning(blockedMessage(blocked))
         return
     }
-    // The lite build has no plugin screen: .js/.ts are not taken there either.
-    const { presets, modules, characters, plugins, unsupported } = classifyDroppedFiles(files, { plugins: !get(isLite) })
-    if (unsupported.length > 0) {
-        notifyWarning(language.fileDrop.unsupported(unsupported.length), {
-            description: unsupported.slice(0, 10).map((f) => f.name).join(', ') + (unsupported.length > 10 ? ` … +${unsupported.length - 10}` : ''),
-        })
-    }
-    if (presets.length + modules.length + characters.length + plugins.length === 0) return
-
     importing = true
     try {
-        if (presets.length > 0) {
+        const themeDocuments = new Set<File>()
+        if (files.some(f => /\.(json|zip)$/i.test(f.name))) {
+            const { isDroppedTheme } = await import('./storage/themeFiles')
+            for (const file of files) if (await isDroppedTheme(file)) themeDocuments.add(file)
+        }
+        const { themes, presets, modules, characters, plugins, unsupported } = classifyDroppedFiles(files, {
+            plugins: !get(isLite), themes: themeDocuments,
+        })
+        if (unsupported.length > 0) {
+            notifyWarning(language.fileDrop.unsupported(unsupported.length), {
+                description: unsupported.slice(0, 10).map(f => f.name).join(', ') + (unsupported.length > 10 ? ` … +${unsupported.length - 10}` : ''),
+            })
+        }
+        if (themes.length) {
+            const { importThemeFiles } = await import('./storage/presets')
+            await importThemeFiles(themes, true)
+        }
+        if (presets.length) {
             const { importPreset } = await import('./storage/database.svelte')
-            for (const file of presets) {
-                try {
-                    // importPreset compares extensions exactly; classifyDroppedFiles ignores case
-                    await importPreset({ name: lowerCaseExtension(file.name), data: new Uint8Array(await file.arrayBuffer()) })
-                    notifySuccess(language.successImport)
-                } catch (error) {
-                    notifyError(language.fileDrop.failedOne(file.name), { description: error instanceof Error ? error.message : String(error) })
-                }
-            }
+            const { runBatchImport } = await import('./batchImport')
+            const result = await runBatchImport(presets, async file => {
+                const before = DBState.db.botPresets.length
+                await importPreset({ name: lowerCaseExtension(file.name), data: new Uint8Array(await file.arrayBuffer()) })
+                return DBState.db.botPresets.length > before
+            })
+            if (presets.length === 1 && result.ok) notifySuccess(language.successImport)
+            reportSingleFailure(presets.length, result.failed)
         }
         if (modules.length > 0) {
             const { importModuleFiles } = await import('./process/modules')

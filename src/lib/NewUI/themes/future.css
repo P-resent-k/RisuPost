@@ -1,0 +1,127 @@
+:where(html:not(.rp-reading-amoled, .rp-reading-sepia)) .nu-root {
+  --transit: url("./art/transit.svg");
+  --skyrail: url("./art/skyrail.svg") center / contain no-repeat;
+  --nu-font: "Segoe UI", var(--rp-sans);
+  --nu-r-sm: 11px;
+  --nu-r-md: 16px;
+  --nu-r-lg: 26px;
+  --nu-topbar: 58px;
+  --nu-accent-soft: #d2edff;
+  --nu-accent-text: #075891;
+  --rp-gap: 7px;
+  --rp-face: 39px;
+  --rp-chip: 21px;
+  --rp-gutter: clamp(14px,2.5vw,40px);
+  --air: #eff9ff;
+
+  .nu-nav, .nu-inspector { background: linear-gradient(163deg,#fff,#f4fbff 43%,#e3f1f9); border-color: #c6dce8; }
+  .nu-nav .nu-nav-head, .nu-tabs { background: #fff; border-bottom: 1px solid #c9dfeb; }
+  .nu-brand { color: #075891; font-weight: 720; font-size: 18px; letter-spacing: -.045em; }
+  .nu-brand img { display: none; }
+  .nu-brand::before { content: ""; width: 32px; height: 29px; background: var(--skyrail); }
+  .nu-nav-foot { background: #fff; border-color: #ccdfeb; }
+  .nu-nav > .nu-list { padding: 9px 13px; }
+  .nu-nav:not(.nu-nav-channels) > .nu-list { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 4px; }
+  .nu-nav > .nu-list > .nu-row { background: #eaf5fc; min-height: max(37px, var(--nu-row)); gap: 10px; }
+  .nu-nav > .nu-list > .nu-row:hover { background: #d7eefa; }
+  .nu-nav > .nu-list > .nu-row svg { color: #096d9f; }
+  .nu-nav .nu-charlist { border-top: 1px solid #daebf3; }
+  .nu-nav .nu-field, .nu-inspector .nu-field { background: #fff; border: 1px solid #bbd6e6; border-radius: 22px; }
+  .nu-nav .nu-seg { background: #e1edf5; }
+  .nu-nav .nu-seg button { border-radius: 22px; }
+  .nu-nav .nu-seg button[aria-pressed="true"] { background: white; box-shadow: 0 2px 5px #0944671c; }
+  .nu-nav .nu-charlist .nu-row { gap: 11px; min-height: max(46px, var(--nu-row)); padding-inline: 11px; border-radius: 25px 11px 11px 25px; }
+  .nu-row[aria-current="true"] { color: #054774; box-shadow: inset 0 0 0 1px #95cbed; background: #d9efff; }
+  .nu-row[aria-current="true"]::before { left: auto; right: 0; width: 4px; background: #0072be; }
+  .nu-charlist .nu-row[aria-current="true"] .nu-avatar { box-shadow: 0 0 0 2px white,0 0 0 4px #369cce; }
+  .nu-avatar { border-radius: 50%; }
+  .nu-chat-topbar { background: #fff; border: 0; box-shadow: 0 2px 7px #24415c1a; z-index: 1; }
+  .nu-chat-topbar .nu-avatar { margin-right: 4px; box-shadow: 0 0 0 2px #fff,0 0 0 4px #c0e5f7; }
+  .nu-chat-topbar [data-testid="dev-active-stack-bar"] > button { border: 0; background: #e7f3fa; color: #145479; }
+  .nu-tabs .nu-tab[aria-selected="true"] { background: #d4efff; color: #064878; box-shadow: none; border-radius: 50%; }
+  .nu-tabs .nu-tab[aria-selected="true"] svg { stroke-width: 2.2; }
+  .nu-page .nu-h1 { font-weight: 550; color: #063d68; }
+  .nu-continue {
+    padding: 26px; min-height: 134px; border-radius: 34px 34px 34px 6px;
+    background: linear-gradient(120deg,#fff,#daedf9);
+    box-shadow: 0 12px 36px -20px #316e97b5;
+  }
+  .nu-recent-grid .nu-row { background: #fff; border: 1px solid #cde0eb; border-radius: 26px; }
+  .nu-recent-grid .nu-row:hover { border-color: #1681c1; }
+
+  /* Label and time sit in the short end of a transit ticket. */
+  .rp-thread {
+    background: var(--transit) center bottom 46px / clamp(715px,100%,1140px) auto no-repeat, linear-gradient(#f0f9ff,#d8ecf7);
+  }
+  .rp-turn {
+    display: grid; grid-template-columns: 115px minmax(0,1fr); grid-template-areas: "passenger text" "passenger tools";
+    background: #fff; border: 1px solid white; border-radius: 28px 13px 13px 28px;
+    box-shadow: 0 6px 21px -10px #24618966; padding: 5px;
+  }
+  .rp-turn-head {
+    grid-area: passenger; flex-direction: column; justify-content: center; gap: 8px;
+    margin: 0; padding: 14px 8px; border-radius: 23px 8px 8px 23px;
+    color: #fff; background: linear-gradient(135deg,#096caf,#004480);
+  }
+  .rp-turn-head > div { box-shadow: 0 0 0 2px #f5fcff; }
+  .rp-turn-head > span { text-align: center; max-width: 100%; font-size: 14px; }
+  .rp-turn-head > span[data-rp-time]::after {
+    content: attr(data-rp-time); display: block; margin-top: 3px; font: 11px var(--rp-mono);
+    font-variant-numeric: tabular-nums; letter-spacing: .05em; opacity: .9;
+  }
+  .rp-turn-body { grid-area: text; padding: 13px 21px 0; }
+  .rp-turn-body .chattext > p { margin-block: .48em; }
+  .rp-turn-body .chattext > p:only-child { margin: 0; }
+  .rp-turn-foot { grid-area: tools; align-self: end; margin-top: 3px; padding: 3px 14px; }
+  .rp-turn-tools > div { color: #476174; }
+  .rp-turn-tools button { border-radius: 50%; }
+  [data-role="user"] .rp-turn { grid-template-areas: "text passenger" "tools passenger"; grid-template-columns: minmax(0,1fr) 115px; border-radius: 13px 28px 28px 13px; background: #f1fbff; }
+  [data-role="user"] .rp-turn-head { background: #cbeafa; color: #084967; border-radius: 8px 23px 23px 8px; }
+  .rp-turn:not(:has(.rp-turn-head > *)) { display: flex; border-radius: 12px; }
+  .rp-thread [data-composer] { background: #e4f3fa; padding: 6px var(--rp-gutter) 14px; }
+  .rp-thread [data-composer] .no-scrollbar > :is(button,div) { background: #f5fcff; color: #204362; border: 1px solid #a0cce3; }
+  .nu-chat-host .plugin-compat-items-stretch {
+    background: white; border-radius: 30px; padding: 8px 9px; border: 1px solid #aed2e6;
+    box-shadow: 0 4px 12px #1c659c1c;
+  }
+  .nu-chat-host .plugin-compat-items-stretch .button-icon-send { background: #006eb0; border-radius: 50%; color: #fff; }
+  .nu-chat-host .plugin-compat-items-stretch > button:first-child { background: #e1f3fd; color: #00588d; border-radius: 50%; }
+  @media (max-width: 719px) {
+    & { --rp-gap: 6px; --rp-face: 28px; --rp-gutter: 9px; }
+    .rp-thread { background-position: 89% bottom 44px, center; }
+    .rp-turn, [data-role="user"] .rp-turn { grid-template-areas: "passenger text" "passenger tools"; grid-template-columns: 65px minmax(0,1fr); border-radius: 19px; }
+    .rp-turn-head, [data-role="user"] .rp-turn-head { border-radius: 14px 5px 5px 14px; padding: 12px 5px; justify-content: flex-start; }
+    .rp-turn-head > span { font-size: 12px; }
+    .rp-turn-head > span[data-rp-time]::after { font-size: 10px; }
+    .rp-turn-body { padding: 9px 10px 0; }
+    .rp-turn-foot { padding: 2px 3px; }
+    .rp-turn-tools > div > div { gap: 1px; }
+    .rp-thread [data-composer] { padding: 5px 8px 9px; }
+    .nu-chat-host .plugin-compat-items-stretch { padding: 4px 6px; }
+  }
+
+  &[data-navigation="future"] {
+    .nu-workspace .nu-go-home { color: #075985; }
+    .nu-workspace .nu-go-home svg { display: none; }
+    .nu-workspace .nu-go-home::before { content: ""; flex: none; width: 33px; height: 26px; background: var(--skyrail); }
+    .nu-story .nu-identity { border-radius: 18px; background: #095885; color: white; padding-inline: 15px; }
+    .nu-identity .nu-avatar { outline: 2px solid #a1e3ff; outline-offset: 2px; }
+    .nu-identity-title small { color: #ddf5ff; }
+    .nu-story .nu-entries { gap: 0; }
+    .nu-story .nu-entry { border-radius: 24px; }
+    .nu-entry .nu-entry-open { min-height: 52px; padding-left: 8px; gap: 14px; }
+    .nu-entry .nu-entry-open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 22px; width: 4px; background: #76b5d2; }
+    .nu-entry:first-child .nu-entry-open::before { top: 50%; }
+    .nu-entry:last-child .nu-entry-open::before { bottom: 50%; }
+    .nu-entry .nu-entry-no {
+      z-index: 1; width: 32px; text-align: center; border: 2px solid #3584ab; border-radius: 50%;
+      color: #005280; background: white; font: 600 12px/28px var(--nu-font);
+    }
+    .nu-story .nu-entry.is-current { background: #d5efff; color: #073e62; font-weight: 650; }
+    .nu-entry.is-current .nu-entry-no { border-color: #fdad54; background: #014c74; color: white; }
+    .nu-work-bar .nu-page-nav { gap: 6px; }
+    .nu-page-nav .nu-page-no { font-weight: 700; color: #fff; background: #095885; border-radius: 20px; padding: 5px 11px; }
+    .nu-page-nav [data-nu-step], .nu-work-bar .nu-layout-model { background: #e6f3fb; color: #034e7d; border-radius: 25px; }
+    .nu-page-nav [data-nu-step]:enabled:hover { background: #095885; color: white; }
+  }
+}

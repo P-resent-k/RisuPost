@@ -1,0 +1,175 @@
+:where(html:not(.rp-reading-amoled, .rp-reading-sepia)) .nu-root {
+  --alley: url("./art/alley.svg");
+  --cyan: #54f4fc;
+  --pink: #ff65c8;
+  --nu-font: "Bahnschrift", "Pretendard", var(--rp-sans);
+  --nu-accent-text: #7df7ff;
+  --nu-accent-soft: #134058;
+  --nu-r-sm: 4px;
+  --nu-r-md: 5px;
+  --nu-r-lg: 7px;
+  --nu-topbar: 54px;
+  --nu-nav-w: 254px;
+  --rp-chip: 3px;
+  --rp-gap: 9px;
+  --rp-gutter: clamp(16px, 2.1vw, 34px);
+  --rp-face: 30px;
+  --rp-portrait: 5px;
+
+  /* The navigator reflects the signs on the near side of the alley. */
+  .nu-nav, .nu-inspector {
+    border-color: #50acbd4d;
+    background: #0a1021;
+  }
+  .nu-nav .nu-nav-head, .nu-nav-foot, .nu-tabs, .nu-chat-topbar {
+    background: #0a1023; border-color: #25374f; position: relative;
+  }
+  .nu-nav-head::after, .nu-chat-topbar::after, .nu-tabs::after {
+    content: ""; position: absolute; inset: auto 0 -1px; height: 1px; pointer-events: none;
+    background: linear-gradient(90deg,#52ecff, #233358 44%, #703375 80%, #ff6dce);
+  }
+  .nu-brand { letter-spacing: .08em; font: italic 800 17px/1 var(--rp-mono); text-transform: uppercase; color: #ddfbff; }
+  .nu-brand img { display: none; }
+  .nu-brand::before {
+    content: ""; width: 31px; height: 31px; flex: none; background: url("./art/kitsune.svg") center / contain no-repeat;
+    filter: drop-shadow(0 0 5px #39d7ee70);
+  }
+  .nu-nav:not(.nu-nav-channels) > .nu-list {
+    display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 12px; gap: 4px;
+    border-bottom: 1px solid #2f364f;
+  }
+  .nu-nav > .nu-list .nu-row { padding: 6px 8px; font-size: 12px; background: #111a32d9; color: #d6e8ff; }
+  .nu-nav > .nu-list .nu-row:hover { background: #243652; }
+  .nu-nav > .nu-list .nu-row svg { color: #6be0ec; }
+  .nu-nav .nu-field, .nu-inspector .nu-field { background: #060c1d; border: 1px solid #384367; }
+  .nu-charlist .nu-seg { background: transparent; padding: 0; }
+  .nu-charlist .nu-seg button { padding-inline: 7px; }
+  .nu-charlist .nu-seg button[aria-pressed="true"] { color: var(--pink); background: transparent; box-shadow: inset 0 -2px var(--pink); }
+  .nu-nav .nu-charlist .nu-row { min-height: max(45px,var(--nu-row)); gap: 12px; padding-inline: 11px; }
+  .nu-nav .nu-row-trail, .nu-inspector .nu-row-meta { font: 11px var(--rp-mono); color: #b2bfd7; }
+  .nu-nav .nu-avatar { box-shadow: 0 0 0 2px #0c1322, 0 0 0 3px #364360; }
+  .nu-row[aria-current="true"] {
+    background: linear-gradient(90deg,#37e3f236,#1787a615), #0d192b; color: #aeffff;
+    box-shadow: inset 0 0 0 1px #42859a;
+  }
+  .nu-row[aria-current="true"]::before { background: var(--cyan); width: 3px; top: 9px; bottom: 9px; box-shadow: 0 0 7px #3be2ff; }
+  .nu-row[aria-current="true"] .nu-row-trail { color: #80f7fb; }
+  .nu-chat-topbar .nu-avatar { box-shadow: 0 0 0 2px #0b1117,0 0 0 3px #48c5d7; }
+  .nu-chat-topbar .nu-topbar-title { padding-inline-start: 5px; }
+  .nu-chat-topbar .nu-topbar-title strong { color: #b4fcff; }
+  .nu-chat-topbar [data-testid="dev-active-stack-bar"] > button { border: 1px solid #344165; background: #121932; font-family: var(--rp-mono); }
+  .nu-tabs .nu-tab[aria-selected="true"] { color: var(--cyan); box-shadow: inset 0 -2px var(--cyan); }
+  .nu-topbar [data-post-assistant] { background: #3b183b; color: #ff9fdb; }
+  .nu-h1::before { content: ""; display: inline-block; width: 5px; height: .79em; margin-right: 12px; background: var(--cyan); box-shadow: 0 0 10px #14f8ff66; }
+  .nu-continue { min-height: 130px; padding: 24px;
+    background: linear-gradient(110deg,#102b3b,#19132f); border: 1px solid #405573; box-shadow: inset 3px 0 #50d0df, inset -3px 0 #df55a9; }
+  .nu-recent-grid .nu-row { border-top: 1px solid #294360; }
+
+  .rp-thread {
+    background: linear-gradient(0deg,#0c0e21a8,#1011251f 26%,transparent 60%),
+      var(--alley) right bottom 52px / clamp(670px,100%,1020px) auto no-repeat, linear-gradient(#0a1022,#16152f);
+  }
+  .rp-turn-frame { padding-right: clamp(74px, 17%, 200px); }
+  .rp-turn {
+    --light: var(--cyan); --edge: #50e4f29c; --glass: #0c192f; --bloom: #0fc4de15;
+    padding: 13px 17px 8px 17px;
+    border-radius: 2px 13px 13px 2px;
+    background: linear-gradient(99deg,var(--bloom),transparent 45%), var(--glass);
+    border: 1px solid var(--edge);
+    box-shadow: inset 2px 0 var(--light), 0 3px 15px #0207208c, 0 0 14px var(--bloom);
+  }
+  .rp-turn::after {
+    content: ""; position: absolute; top: -1px; left: 17px; width: 45px; height: 2px;
+    background: var(--light); box-shadow: 0 0 8px var(--light); pointer-events: none;
+  }
+  .rp-turn-head { margin-bottom: 9px; gap: 10px; }
+  .rp-turn-head > div { box-shadow: 0 0 0 1px var(--glass),0 0 0 2px var(--edge); }
+  .rp-turn-head > span { font-size: 15px; letter-spacing: .02em; color: var(--light); }
+  .rp-turn-head > span[data-rp-time]::after {
+    content: attr(data-rp-time); margin-left: 10px; color: #afc8dc;
+    font: 11px var(--rp-mono); letter-spacing: .065em; vertical-align: 1px;
+  }
+  .rp-turn-head:has(> *)::after {
+    content: ""; width: 43px; height: 12px; flex: none; margin-inline-start: auto;
+    background: repeating-linear-gradient(to right,var(--light) 0 2px,transparent 2px 4px);
+    clip-path: polygon(0 40%,12% 36%,18% 10%,28% 36%,38% 0,47% 42%,59% 26%,74% 43%,82% 21%,100% 40%,100% 60%,82% 79%,74% 57%,59% 74%,47% 58%,38% 100%,28% 64%,18% 90%,12% 64%,0 60%);
+    opacity: .83; pointer-events: none;
+  }
+  [data-role="user"] .rp-turn-frame { padding-left: clamp(48px, 17%, 200px); padding-right: var(--rp-gutter); }
+  [data-role="user"] .rp-turn {
+    --light: #ff86d3; --edge: #fe5dc5ab; --bloom: #ef3dba16; --glass: #20132a;
+    background: linear-gradient(-99deg,var(--bloom),transparent 48%),var(--glass);
+    border-radius: 13px 2px 2px 13px;
+    box-shadow: inset -2px 0 var(--light), 0 3px 15px #0207208c, 0 0 14px var(--bloom);
+  }
+  [data-role="user"] .rp-turn::after { left: auto; right: 17px; }
+  [data-role="user"] .rp-turn-head { flex-direction: row-reverse; }
+  [data-role="user"] .rp-turn-head::after { margin-inline: 0 auto; transform: scaleX(-1); }
+  .rp-turn-body .chattext > p { margin-block: .45em; }
+  .rp-turn-foot { margin-top: 3px; gap: 6px; }
+  .rp-turn-tools > div { color: #afbed6; }
+  .rp-turn-tools > div > div { gap: 0; }
+  .rp-turn-tools button:not(:disabled):hover { color: var(--light); background: var(--bloom); }
+  .rp-turn-tools button svg { width: 15px; height: 15px; }
+  .rp-thread [data-composer] { background: linear-gradient(0deg,#080b1b 8%,#080b1ba6 72%,transparent); padding: 8px var(--rp-gutter) 13px; }
+  .rp-thread [data-composer] .no-scrollbar > :is(button,div) { background: #0a1129ef; border-color: #3d5572; }
+  .nu-chat-host .plugin-compat-items-stretch {
+    border: 1px solid transparent; padding: 6px 7px;
+    background: linear-gradient(#0b1127,#0b1127) padding-box,linear-gradient(98deg,#53e0f6,#35547d 55%,#f35ec0) border-box;
+    box-shadow: 0 0 15px #0c99db2a;
+  }
+  .nu-chat-host .plugin-compat-items-stretch:focus-within { outline: 0; box-shadow: 0 0 0 1px #76eaff, 0 0 14px #0b98d842; }
+  .nu-chat-host .plugin-compat-items-stretch .button-icon-send { width: 48px; background: #ff70c8; color: #210e2b; box-shadow: 0 0 11px #f736ae45; }
+  .nu-chat-host .plugin-compat-items-stretch .button-icon-send:hover { color: #090e20; background: var(--cyan); }
+  @media (max-width: 719px) {
+    & { --rp-gutter: 11px; --rp-gap: 8px; --rp-face: 27px; }
+    .rp-thread { background-size: auto, 510px auto, auto; }
+    /* A narrow viewport leaves little of the sign outside the message. */
+    [data-role="char"] .rp-turn-head:has(> *)::before {
+      content: ""; order: 1; width: 25px; height: 25px; flex: none;
+      background: url("./art/kitsune.svg") center / contain no-repeat;
+      filter: drop-shadow(0 0 5px #39d7ee55);
+    }
+    .rp-turn-frame { padding-right: 6%; }
+    [data-role="user"] .rp-turn-frame { padding-inline: 6% var(--rp-gutter); }
+    .rp-turn { padding: 11px 13px 6px; }
+    .rp-turn-head { margin-bottom: 7px; }
+    .rp-turn-head:has(> *)::after { width: 33px; }
+    .rp-thread [data-composer] { padding: 5px 8px 9px; }
+    .nu-chat-host .plugin-compat-items-stretch .button-icon-send { width: 35px; }
+  }
+
+  &[data-navigation="cyberpunk"] {
+    --nu-stations-width: 318px;
+    .nu-nav .nu-rail { background: #080c19; border-right-color: #1b273c; }
+    .nu-rail .nu-rail-char[aria-current] { box-shadow: inset 0 0 0 1px var(--cyan), 0 0 10px #0ef8ff38; }
+    .nu-workspace .nu-go-home { letter-spacing: .04em; color: #dcffff; }
+    .nu-go-home > svg { display: none; }
+    .nu-go-home::before { content: ""; width: 28px; height: 28px; flex: none; background: url("./art/kitsune.svg") center / contain no-repeat; }
+    .nu-story .nu-identity {
+      margin: 5px 0 17px; background: linear-gradient(105deg,#162d46,#181d34 68%,#291833); color: var(--cyan);
+      border: 1px solid #38627e; border-left: 3px solid var(--cyan); box-shadow: inset -2px 0 var(--pink); border-radius: 2px 12px;
+    }
+    .nu-identity-title small { color: #d8dff3; }
+    .nu-story .nu-index-heading { border-bottom: 1px solid #243356; padding-bottom: 4px; }
+    .nu-story [data-nu-new-chat] { color: var(--pink); }
+    .nu-story .nu-entries { gap: 6px; }
+    .nu-entry .nu-entry-open { min-height: 47px; gap: 7px; }
+    .nu-entry-open > svg:first-child { color: #8697ba; }
+    .nu-entry .nu-entry-no { color: #96a4c4; font: 12px var(--rp-mono); }
+    .nu-story .nu-entry { background: #0e162b; border-left: 2px solid #26344c; border-radius: 1px 8px; }
+    .nu-story .nu-entry:hover { background: #18233f; }
+    .nu-story .nu-entry.is-current {
+      background: linear-gradient(100deg,#0f354b,#11213b); color: #ddfeff; border-left-color: var(--cyan);
+      box-shadow: inset 0 0 0 1px #3ea9b9a1, 0 0 10px #17dbea14;
+    }
+    .nu-entry.is-current .nu-entry-no, .nu-entry.is-current .nu-entry-open > svg { color: var(--cyan); }
+    .nu-entry.is-current::after { content: ""; position: absolute; right: 11px; bottom: 0; width: 24px; height: 2px; background: var(--pink); box-shadow: 0 0 5px #f75dcaad; }
+    .nu-work-bar .nu-subject { color: var(--cyan); }
+    .nu-work-bar .nu-signal { border-left: 1px solid #344969; margin-left: 4px; }
+    .nu-signal .nu-signal-no { font: 600 13px var(--rp-mono); color: var(--pink); }
+    .nu-signal .nu-signal-no::before { content: "CH."; }
+    .nu-work-bar .nu-layout-model { border: 1px solid #314662; background: #111a30; border-radius: 2px 8px; }
+    .nu-work-bar .nu-layout-model svg { color: var(--cyan); }
+  }
+}

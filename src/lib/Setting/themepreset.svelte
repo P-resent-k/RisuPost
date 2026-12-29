@@ -3,15 +3,18 @@
     import { language } from "../../lang";
     import { changeToThemePreset, copyThemePreset, downloadThemePreset, importThemePreset, themePresetTemplate } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
-    import { CopyIcon, Share2Icon, PencilIcon, HardDriveUploadIcon, PlusIcon, TrashIcon, XIcon } from "@lucide/svelte";
+    import { CopyIcon, Share2Icon, PencilIcon, HardDriveUploadIcon, PlusIcon, TrashIcon, XIcon, PanelsTopLeftIcon } from "@lucide/svelte";
     import TextInput from "../UI/GUI/TextInput.svelte";
     import { updateColorScheme, updateTextThemeAndCSS } from "src/ts/gui/colorscheme";
     import { updateAnimationSpeed } from "src/ts/gui/animation";
     import { updateGuisize } from "src/ts/gui/guisize";
     import ShSortableList from "../UI/GUI/ShSortableList.svelte";
     import ShButton from "../UI/GUI/ShButton.svelte";
+    import ThemeGallery from "../NewUI/themes/ThemeGallery.svelte";
+    import { uiMode } from "../NewUI/uiMode.svelte";
 
     let editMode = $state(false)
+    let galleryOpen = $state(false)
 
     interface Props {
         close?: any;
@@ -45,6 +48,12 @@
     <div class="bg-darkbg p-4 break-any rounded-md flex flex-col max-w-3xl w-124 max-h-full overflow-y-auto">
         <div class="flex items-center justify-between text-textcolor mb-3">
             <h2 class="mt-0 mb-0 text-lg font-semibold">{language.themePresets}</h2>
+            {#if uiMode.current === 'new'}
+                <ShButton variant="outline" size="sm" className="ml-auto mr-1" data-theme-gallery aria-haspopup="dialog"
+                    onclick={() => galleryOpen = true}>
+                    <PanelsTopLeftIcon />{language.newUi.themeGallery}
+                </ShButton>
+            {/if}
             <ShButton variant="ghost" size="icon-sm" aria-label="Close" onclick={close}>
                 <XIcon />
             </ShButton>
@@ -64,9 +73,9 @@
                 {#if editMode}
                     <TextInput bind:value={DBState.db.themePresets[i].name} placeholder="string" padding={false}/>
                 {:else}
-                    <span>{preset.name}</span>
+                <span class="min-w-0 truncate text-left" title={preset.name}>{preset.name}</span>
                 {/if}
-                <div class="grow flex justify-end no-sort">
+                <div class="grow shrink-0 flex justify-end no-sort ml-2">
                     <div class="text-textcolor2 hover:text-primary cursor-pointer mr-2" role="button" tabindex="0" onclick={(e) => {
                         e.stopPropagation()
                         copyThemePreset(i)
@@ -138,6 +147,10 @@
         </div>
     </div>
 </div>
+
+{#if galleryOpen}
+    <ThemeGallery bind:open={galleryOpen} onapply={() => { applyThemeVisuals(); close() }} />
+{/if}
 
 <style>
     .break-any{

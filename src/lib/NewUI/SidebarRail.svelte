@@ -23,6 +23,13 @@
     import { nuState, readPref, setNavCollapsed, writePref } from './nav.svelte'
     import { realmMode } from './realmMode.svelte'
     import { navShortcutLabel } from './navRail'
+    import logoIcon from '../../../branding/logo/icon.svg'
+
+    let { embedded = false, onPick = () => {}, onCharacter = () => {} }: {
+        embedded?: boolean
+        onPick?: () => void
+        onCharacter?: () => void
+    } = $props()
 
     const t = language.newUi
     const shortcut = navShortcutLabel()
@@ -46,13 +53,16 @@
 
     function pick(e: CharEntry | ArchivedEntry) {
         settingsOpen.set(false)
-        if (e.type === 'char') changeChar(e.index)
+        if (e.type === 'char') {
+            changeChar(e.index)
+            onCharacter()
+        }
         else void promptActivateCharacter(e.chaId, {})
     }
 
     let addButton = $state<HTMLButtonElement | null>(null)
     const addEntries = () => addMenuEntries({
-        addCharacter: () => addCharacterFromMenu(),
+        addCharacter: () => addCharacterFromMenu(onPick),
         addFolder: async () => { const id = await newCharacterFolder(); if (id && collapsed.includes(id)) toggleFolder(id) },
     })
 
@@ -67,7 +77,7 @@
             archived: el.dataset.archived === 'true',
             folderId: el.dataset.inFolder || undefined,
             orderMoves: true,
-            edit: (i) => openCharacterEditor(i, changeChar),
+            edit: (i) => { openCharacterEditor(i, changeChar); onPick() },
         })
     }
 
@@ -96,24 +106,35 @@
     </button>
 {/snippet}
 
+{#snippet add()}
+    <button class="nu-rail-btn" bind:this={addButton} title={t.addCharacter} aria-label={t.addCharacter}
+        data-nu-add-menu aria-haspopup="menu" aria-expanded={isMenuOwnedBy(addButton)}
+        onclick={(ev) => toggleMenu(ev.currentTarget, addEntries(), { label: language.contextMenu.addMenu, source: ev.detail === 0 ? 'keyboard' : 'button' })}>
+        <PlusIcon size={18} />
+    </button>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="nu-rail" data-nu-rail onkeydown={onKeydown}>
+    {#if !embedded}
     <button class="nu-rail-btn" data-nu-nav-toggle aria-expanded="false"
         title={`${t.expandSidebar} (${shortcut})`} aria-label={t.expandSidebar}
         onclick={() => setNavCollapsed(false)}>
         <PanelLeftOpenIcon size={18} />
     </button>
+    {/if}
     <div class="nu-rail-group">
         <button class="nu-rail-btn" title={t.home} aria-label={t.home} aria-current={$selectedCharID < 0 && !$settingsOpen && !nuState.realmOpen ? 'true' : undefined}
-            onclick={() => { deselectCharacter(); settingsOpen.set(false); nuState.realmOpen = false }}>
-            <HomeIcon size={18} />
+            onclick={() => { deselectCharacter(); settingsOpen.set(false); nuState.realmOpen = false; nuState.mobileTab = 'home'; onPick() }}>
+            {#if embedded}<img class="nu-logo" src={logoIcon} alt="" />{:else}<HomeIcon size={18} />{/if}
         </button>
         {#if realmMode.enabled}
             <button class="nu-rail-btn" title={t.realm} aria-label={t.realm} aria-current={$selectedCharID < 0 && !$settingsOpen && nuState.realmOpen ? 'true' : undefined}
-                onclick={() => { deselectCharacter(); settingsOpen.set(false); nuState.realmOpen = true }}>
+                onclick={() => { deselectCharacter(); settingsOpen.set(false); nuState.realmOpen = true; nuState.mobileTab = 'realm'; onPick() }}>
                 <GlobeIcon size={18} />
             </button>
         {/if}
+        {#if !embedded}
         {#each shortcuts as item (item.route)}
             {@const Icon = item.icon}
             <button class="nu-rail-btn" title={item.label()} aria-label={item.label()} data-settings-shortcut={item.route}
@@ -123,13 +144,10 @@
             </button>
         {/each}
         <PluginButtons variant="menu" />
+        {/if}
     </div>
     <div class="nu-rail-sep" role="separator"></div>
-    <button class="nu-rail-btn" bind:this={addButton} title={t.addCharacter} aria-label={t.addCharacter}
-        data-nu-add-menu aria-haspopup="menu" aria-expanded={isMenuOwnedBy(addButton)}
-        onclick={(ev) => toggleMenu(ev.currentTarget, addEntries(), { label: language.contextMenu.addMenu, source: ev.detail === 0 ? 'keyboard' : 'button' })}>
-        <PlusIcon size={18} />
-    </button>
+    {#if !embedded}{@render add()}{/if}
     <div class="nu-rail-list" role="list" aria-label={t.characters}
         use:contextMenu={{ items: rowMenu, itemSelector: '[data-cha-id], [data-folder-id]', label: language.contextMenu.characterMenu }}>
         {#each tree as e, i (e.type === 'folder' ? 'f' + e.id : (e.type === 'char' ? 'c' + e.index : 'a' + e.chaId) + '#' + i)}
@@ -152,7 +170,9 @@
                 {@render charButton(e, undefined)}
             {/if}
         {/each}
+        {#if embedded}{@render add()}{/if}
     </div>
+    {#if !embedded}
     <div class="nu-rail-foot">
         <NotificationBell variant="newui" />
         <button class="nu-rail-btn" title={t.settings} aria-label={t.settings} aria-pressed={$settingsOpen}
@@ -160,4 +180,5 @@
             <SettingsIcon size={18} />
         </button>
     </div>
+    {/if}
 </div>

@@ -1,12 +1,15 @@
 // Bot (prompt) presets and theme presets: the theme preset template, the
 // id-based helper layer, save / switch / copy, and import / export.
 // Re-exported by database.svelte.ts.
-import { decryptBuffer, encryptBuffer, selectSingleFile } from '../util';
+import { decryptBuffer, encryptBuffer, selectFileByDom } from '../util';
+import { isThemeDocument, themeEntries } from './themeFiles';
+import type { ImportBytes } from '../importFiles';
 import { language } from '../../lang';
 import { downloadFile } from './fileIO';
 import { alertError, notifySuccess, notifyWarning } from '../alert';
 import { prebuiltPresets } from '../process/templates/templates';
 import { defaultColorScheme } from '../gui/colorscheme';
+import { normalizeNavigation } from '../gui/newUiLayouts';
 import { safeStructuredClone } from '../polyfill';
 import { v4 as uuidv4 } from 'uuid';
 import { encode as encodeMsgpack, decode as decodeMsgpack } from "msgpackr/index-no-eval";
@@ -413,6 +416,7 @@ export function saveCurrentThemePreset(){
         name: pres[db.themePresetsId]?.name ?? "Default",
         theme: normalizeTheme(db.theme),
         nodeOnlyStandardChatWidth: db.nodeOnlyStandardChatWidth,
+        newUiNavigation: normalizeNavigation(db.newUiNavigation),
         guiHTML: db.guiHTML,
         customCSS: db.customCSS,
         waifuWidth: db.waifuWidth,
@@ -481,6 +485,7 @@ export function changeToThemePreset(id = 0, savecurrent = true){
     db.themePresetsId = id
     db.theme = normalizeTheme(p.theme ?? db.theme)
     db.nodeOnlyStandardChatWidth = p.nodeOnlyStandardChatWidth ?? db.nodeOnlyStandardChatWidth
+    db.newUiNavigation = normalizeNavigation(p.newUiNavigation)
     db.guiHTML = p.guiHTML ?? db.guiHTML
     db.customCSS = p.customCSS ?? db.customCSS
     db.waifuWidth = p.waifuWidth ?? db.waifuWidth
@@ -560,39 +565,84 @@ export async function downloadThemePreset(id: number, type: 'json'|'risutheme' =
     notifySuccess(language.successExport)
 }
 
-export async function importThemePreset(f: {
-    name: string
-    data: Uint8Array
-} | null = null){
-    if(!f){
-        f = await selectSingleFile(["json", "risutheme"])
-    }
-    if(!f) return
-
-    let pre: any
-    if(f.name.endsWith('.risutheme')){
-        let data = await decodeRPack(f.data)
-        const decoded = await decodeMsgpack(fflate.decompressSync(data))
-        if(decoded.presetVersion === 1 && decoded.type === 'theme'){
-            pre = {
-                ...safeStructuredClone(themePresetTemplate),
-                ...decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset, 'risutheme')))
-            }
+async function readTheme(file: ImportBytes): Promise<themePreset> {
+    let raw: unknown
+    if (/\.risutheme$/i.test(file.name)) {
+        const decoded = decodeMsgpack(fflate.decompressSync(await decodeRPack(file.data)))
+        if (decoded?.presetVersion === 1 && decoded.type === 'theme') {
+            raw = decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset, 'risutheme')))
         }
     } else {
-        pre = {
-            ...safeStructuredClone(themePresetTemplate),
-            ...(JSON.parse(Buffer.from(f.data).toString('utf-8')))
+        raw = JSON.parse(new TextDecoder().decode(file.data))
+    }
+    if (!isThemeDocument(raw)) throw Error(language.errors.noData)
+    const preset = safeStructuredClone(themePresetTemplate)
+    // Accept the same fields the app exports. Don't write other database
+    // properties from arbitrary dropped JSON, or malformed values into the UI.
+    for (const [key, value] of Object.entries(raw)) {
+        if (!Object.hasOwn(preset, key)) continue
+        const initial = preset[key]
+        if (key === 'customQuotesData') {
+            if (Array.isArray(value) && value.length === 4 && value.every(v => typeof v === 'string')) preset.customQuotesData = [...value] as [string,string,string,string]
+        } else if (key === 'colorScheme' || key === 'customTextTheme') {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                for (const [name, color] of Object.entries(value)) {
+                    if (Object.hasOwn(initial, name) && typeof color === 'string') initial[name] = color
+                }
+            }
+        } else if (initial == null ? value == null || typeof value === 'string' : typeof value === typeof initial) {
+            if (typeof value !== 'number' || Number.isFinite(value)) preset[key] = value
         }
     }
+    preset.name = typeof raw.name === 'string' && raw.name.trim() ? raw.name : file.name.split('/').at(-1).replace(/\.[^.]+$/, '')
+    preset.theme = normalizeTheme(preset.theme)
+    preset.newUiNavigation = normalizeNavigation(raw.newUiNavigation)
+    return preset
+}
 
-    if(!pre) return
+/** Import every valid entry. Only a drop changes the active preset. */
+export async function importThemeFiles(files: readonly (File | ImportBytes)[], apply = false) {
+    const { runBatchImport } = await import('../batchImport')
+    type Entry = { name: string, read: () => Promise<ImportBytes> }
+    const entries: Entry[] = []
+    for (const file of files) {
+        const read = async () => 'data' in file ? file : { name: file.name, data: new Uint8Array(await file.arrayBuffer()) }
+        if (!/\.zip$/i.test(file.name)) { entries.push({ name: file.name, read }); continue }
+        try {
+            for (const f of themeEntries(await read())) entries.push({ name: f.name, read: async () => f })
+        } catch (err) {
+            entries.push({ name: file.name, read: async () => { throw err } })
+        }
+    }
+    let first: themePreset
+    const result = await runBatchImport(entries, async (file, signal) => {
+        const theme = await readTheme(await file.read())
+        signal.throwIfAborted()
+        const db = getDatabase()
+        db.themePresets.push(theme)
+        first ??= db.themePresets.at(-1)
+        return true
+    })
+    if (first && apply && !result.skipped) {
+        const index = getDatabase().themePresets.indexOf(first)
+        if (index !== -1) {
+            const { updateColorScheme, updateTextThemeAndCSS } = await import('../gui/colorscheme')
+            const { updateAnimationSpeed } = await import('../gui/animation')
+            const { updateGuisize } = await import('../gui/guisize')
+            changeToThemePreset(index)
+            updateColorScheme()
+            updateTextThemeAndCSS()
+            updateAnimationSpeed()
+            updateGuisize()
+        }
+    }
+    if (result.ok && entries.length === 1) notifySuccess(language.successImport)
+    return result
+}
 
-    let db = getDatabase()
-    pre.name = pre.name ?? "Imported Theme"
-    pre.theme = normalizeTheme(pre.theme)
-    db.themePresets.push(pre)
-    notifySuccess(language.successImport)
+export async function importThemePreset(f: ImportBytes | null = null) {
+    const files = f ? [f] : await selectFileByDom(['json', 'risutheme', 'zip'], 'multiple')
+    if (files?.length) return importThemeFiles(files)
 }
 
 export async function downloadPreset(id:number, type:'json'|'risupreset'|'return' = 'json'){
@@ -644,14 +694,14 @@ export async function downloadPreset(id:number, type:'json'|'risupreset'|'return
 }
 
 
-export async function importPreset(f:{
-    name:string
-    data:Uint8Array
-}|null = null){
-    if(!f){
-        f = await selectSingleFile(["json", "preset", "risupreset", "risup"])
-    }
-    if(!f){
+export async function importPreset(f: ImportBytes | null = null): Promise<void> {
+    if (!f) {
+        const { pickImports } = await import('../importFiles')
+        await pickImports(['json', 'preset', 'risupreset', 'risup'], async file => {
+            const before = getDatabase().botPresets.length
+            await importPreset(file)
+            return getDatabase().botPresets.length > before
+        })
         return
     }
     let pre:any
@@ -662,14 +712,14 @@ export async function importPreset(f:{
                 data = await decodeRPack(data)
             }
             const decoded = await decodeMsgpack(fflate.decompressSync(data))
-            console.log(decoded)
             if((decoded?.presetVersion === 0 || decoded?.presetVersion === 2) && decoded?.type === 'preset'){
                 pre = {...presetTemplate,...decodeMsgpack(Buffer.from(await decryptBuffer(decoded.preset ?? decoded.pres, 'risupreset')))}
             }
         }
         else{
-            pre = {...presetTemplate,...(JSON.parse(Buffer.from(f.data).toString('utf-8')))}
-            console.log(pre)
+            const raw = JSON.parse(new TextDecoder().decode(f.data))
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw) || isThemeDocument(raw) || raw.spec || raw.first_mes) throw new Error(language.errors.noData)
+            pre = {...presetTemplate,...raw}
         }
     } catch (error) {
         console.error('Failed to import preset:', error)

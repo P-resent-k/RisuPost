@@ -1,5 +1,6 @@
 <script lang="ts">
     import { PlusIcon, ArrowLeftIcon, DownloadIcon, UploadIcon } from "@lucide/svelte";
+    import { pickImports } from "src/ts/importFiles"
     import { language } from "src/lang";
     import Button from "src/lib/UI/GUI/Button.svelte";
     import CheckInput from "src/lib/UI/GUI/CheckInput.svelte";
@@ -497,43 +498,17 @@
         lastSelectedTriggerIndex = -1
     }
 
-    const importTriggers = () => {
-        const input = document.createElement('input')
-        input.type = 'file'
-        input.accept = '.json'
-        input.onchange = async (event) => {
-            const file = (event.target as HTMLInputElement)?.files?.[0]
-            if (!file) return
-            
-            try {
-                const text = await file.text()
-                const importedTriggers = JSON.parse(text)
-                
-                if (!Array.isArray(importedTriggers)) {
-                    return
-                }
-                
-                for (const trigger of importedTriggers) {
-                    if (!trigger.hasOwnProperty('comment') || 
-                        !trigger.hasOwnProperty('type') ||
-                        !trigger.hasOwnProperty('conditions') ||
-                        !trigger.hasOwnProperty('effect') ||
-                        !Array.isArray(trigger.conditions) ||
-                        !Array.isArray(trigger.effect)) {
-                        return
-                    }
-                }
-                
-                for (const trigger of importedTriggers) {
-                    value.push(trigger)
-                }
-                
-            } catch (error) {
-                console.error('Import error:', error)
+    const importTriggers = async () => {
+        await pickImports(['json'], async ({data}) => {
+            const incoming = JSON.parse(new TextDecoder().decode(data))
+            if (!Array.isArray(incoming) || !incoming.every(trigger => trigger && typeof trigger === 'object' &&
+                Object.hasOwn(trigger, 'comment') && Object.hasOwn(trigger, 'type') &&
+                Array.isArray(trigger.conditions) && Array.isArray(trigger.effect))) {
+                throw Error(language.errors.noData)
             }
-        }
-        
-        input.click()
+            for (const trigger of incoming) value.push(trigger)
+            return true
+        })
     }
 
     const selectTriggerRange = (startIndex: number, endIndex: number) => {

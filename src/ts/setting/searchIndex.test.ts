@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { searchSettings } from './searchIndex'
 import { SettingsRoute } from '../routing'
 
@@ -14,6 +14,22 @@ import { SettingsRoute } from '../routing'
 const db: any = new Proxy({}, { get: (_t, key) => (key === 'then' ? undefined : '') })
 const modelInfo: any = new Proxy({}, { get: () => '' })
 const ctx = { db, modelInfo, subModelInfo: modelInfo } as any
+
+describe('illustration and mobile app settings', () => {
+    test.each(['컷 수','캐릭터 참조','그림체 프리셋','NovelAI V5','shot sequence'])('opens Illustration for %s', query => {
+        expect(searchSettings(query,ctx).some(hit => hit.route === SettingsRoute.Illustration)).toBe(true)
+    })
+
+    test('only suggests app lock on mobile shells', () => {
+        const lock = (query:string) => searchSettings(query,ctx).some(hit => hit.route === SettingsRoute.AppShell)
+        expect(lock('앱 잠금')).toBe(false)
+        try {
+            vi.stubGlobal('RisuPostApp',{ setBusy:vi.fn() })
+            expect(lock('지문')).toBe(true)
+            expect(lock('app lock')).toBe(true)
+        } finally { vi.unstubAllGlobals() }
+    })
+})
 
 /** Sub-tab indices of every Model Preset hit. Locale-independent, unlike the
  * label — the test runtime has no locale set, so labels come back in English. */

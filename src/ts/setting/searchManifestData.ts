@@ -19,6 +19,7 @@
 
 import { language } from 'src/lang';
 import { DBState } from '../stores.svelte';
+import { mobileShell } from '../native/mobileWork';
 import { standaloneWeb } from '../web/standalone';
 import { SettingsRoute, SystemTab, type SettingsRouteValue } from '../routing';
 
@@ -28,6 +29,7 @@ export interface ManualSearchEntry {
     label: () => string;
     /** Optional secondary line shown under the label */
     help?: () => string;
+    visible?: () => boolean;
     keywords: string[];
     route: SettingsRouteValue;
     subTab?: number;
@@ -113,7 +115,7 @@ export const searchManifestEntries: ManualSearchEntry[] = [
     {
         id: 'manual.page.display',
         label: () => language.display,
-        keywords: ['display', 'theme', 'appearance', '디스플레이', '화면', '테마'],
+        keywords: ['display', 'theme', 'appearance', 'New UI', 'layout', 'sidebar', '디스플레이', '화면', '테마', '화면 구성', '사이드바', '기본형', '전용형'],
         route: SettingsRoute.Display,
     },
     {
@@ -151,6 +153,27 @@ export const searchManifestEntries: ManualSearchEntry[] = [
         label: () => language.promptPresetMenu,
         keywords: ['prompt preset', '프롬프트 프리셋'],
         route: SettingsRoute.PromptPreset,
+    },
+    {
+        id: 'manual.page.illustration',
+        label: () => DBState.db.language === 'ko' ? '삽화' : DBState.db.language === 'ja' ? '挿絵' :
+            DBState.db.language === 'cn' || DBState.db.language === 'zh-Hant' ? '插画' : 'Illustration',
+        help: () => DBState.db.language === 'ko' ? '답변 후 자동 삽화, 만화, 그림체 프리셋, 등장인물과 이미지 제공자' :
+            'Illustrate new replies, comics, style presets, cast and image provider',
+        keywords: [
+            '삽화', '그림체 태그', '그림체 프리셋', '서브 태그', '보조 태그', '네거티브 태그', '만화', '말풍선', '컷 수', '컷 연출',
+            '로어북 인물', '캐릭터 프롬프트', '캐릭터 참조', '캐릭터 레퍼런스', '캐릭터 래퍼런스', '자동 삽화',
+            'illustration', 'art style tags', 'style preset', 'comic panels', 'shot sequence', 'character prompt',
+            'character reference', 'precise reference', 'novelai v5', 'manga',
+        ],
+        route: SettingsRoute.Illustration,
+    },
+    {
+        id: 'manual.app.lock',
+        visible: mobileShell,
+        label: () => DBState.db.language === 'ko' ? '앱 화면 잠금' : 'App lock',
+        keywords: ['화면 잠금', '앱 잠금', '지문', '생체 인증', '핀번호', '잠금 해제', 'app lock', 'screen lock', 'pin', 'biometrics', 'fingerprint', 'face id', 'touch id'],
+        route: SettingsRoute.AppShell,
     },
     {
         id: 'manual.page.inlayImageGallery',

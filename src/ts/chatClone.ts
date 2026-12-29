@@ -83,6 +83,9 @@ export function remapChatReferences(chat: Chat, idMap: ReadonlyMap<string, strin
             })
         }
     }
+    // A copied chat never inherits a half-finished paid image job.
+    if (chat.postArt?.pending) delete chat.postArt.pending
+    if (chat.postArt?.drafts) delete chat.postArt.drafts
     if (Array.isArray(chat.postArt?.board?.scenes)) {
         chat.postArt.board.scenes = chat.postArt.board.scenes.flatMap(item => {
             if (!item?.source?.id) return [item]

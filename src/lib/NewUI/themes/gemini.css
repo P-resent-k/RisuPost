@@ -1,0 +1,112 @@
+:where(html:not(.rp-reading-amoled, .rp-reading-sepia)) .nu-root {
+  --nu-font: "Google Sans", "Segoe UI", var(--rp-sans);
+  --nu-accent-soft: #d3e4fd;
+  --nu-r-sm: 24px;
+  --nu-r-md: 20px;
+  --nu-r-lg: 28px;
+  --nu-topbar: 60px;
+  --rp-gap: 10px;
+  --rp-face: 26px;
+  --rp-chip: 30px;
+  --rp-halo: linear-gradient(110deg, #3585df, #84a1ff 43%, #b89beb 72%, #ec96a6);
+
+  .nu-nav, .nu-inspector, .nu-topbar, .nu-tabs, .nu-nav-foot { border-color: transparent; }
+  .nu-chat-topbar { padding-inline: 18px 12px; }
+  .nu-nav .nu-row, .nu-inspector .nu-row { min-height: max(var(--nu-row), 40px); padding-inline: 13px; }
+  .nu-row[aria-current="true"] { color: #0a3e88; }
+  .nu-row[aria-current="true"]::before { left: 5px; width: 3px; top: 38%; bottom: 38%; }
+  .nu-nav .nu-field, .nu-inspector .nu-field { height: max(40px,var(--nu-control)); background: #fff; }
+  .nu-seg button { border-radius: 20px; }
+  .nu-tabs .nu-tab[aria-selected="true"] { border-radius: 50%; box-shadow: inset 0 0 0 1px #98bdea; }
+  .nu-page { gap: 38px; }
+  .nu-page .nu-h1 { display: flex; align-items: center; gap: 10px; font-weight: 500; color: #255cbb; }
+  .nu-page .nu-h1::before {
+    content: ""; flex: none; width: 28px; height: 28px; background: url("./art/spark.svg") center / contain no-repeat;
+  }
+  .nu-continue { padding: 28px; background: linear-gradient(115deg,#eef5ff,#f3effe 65%,#fff0f4); border-radius: 32px; }
+  .nu-recent-grid { gap: 12px; }
+  .nu-recent-grid .nu-row { padding: 16px; background: #f2f6fb; border-radius: 20px; }
+  .nu-recent-grid .nu-row:hover { background: #e2edfc; }
+
+  .rp-turn { padding-inline: 10px; }
+  .rp-turn-head { gap: 8px; margin-bottom: 12px; color: #254976; }
+  [data-role="char"] .rp-turn-foot { justify-content: flex-start; margin-top: 12px; }
+  [data-role="char"] .rp-turn-tools { margin-inline: 0; }
+  [data-role="user"] .rp-turn { align-items: flex-end; }
+  [data-role="user"] .rp-turn-head { flex-direction: row-reverse; margin-bottom: 6px; }
+  [data-role="user"] .rp-turn-head > span { color: #4c5c72; font-size: 13px; font-weight: 500; }
+  [data-role="user"] .rp-turn-body {
+    padding: 13px 20px;
+    max-width: 83%;
+    border-radius: 24px 5px 24px 24px;
+    background: #e9eef6;
+  }
+  [data-role="user"] .rp-turn-body:has(textarea) { width: 100%; max-width: 100%; }
+  .rp-turn-tools button { border-radius: 50%; min-height: 30px; min-width: 30px; }
+  .nu-chat-host .plugin-compat-items-stretch {
+    border-radius: 30px;
+    border: 1px solid #d9dce1;
+    padding: 13px 14px 10px;
+    background: #fff;
+    box-shadow: 0 2px 9px #28384e16;
+  }
+  .nu-chat-host .plugin-compat-items-stretch:focus-within {
+    border-color: transparent; background: linear-gradient(#fff,#fff) padding-box, var(--rp-halo) border-box;
+    outline: 0; box-shadow: 0 2px 6px #4285f43d;
+  }
+  .nu-chat-host .plugin-compat-items-stretch .button-icon-send {
+    background: #d5e5fe; color: #103f8b; border-radius: 50%;
+  }
+  .nu-topbar [data-post-assistant] { background: linear-gradient(135deg,#edf4ff,#f8e8ff); border-radius: 50%; color: #514eb9; }
+  @media (max-width: 719px) {
+    & { --nu-topbar: 53px; --rp-gap: 9px; }
+    .nu-chat-topbar { padding-inline: 4px; }
+    .rp-turn { padding-inline: 2px; }
+    [data-role="user"] .rp-turn-body { max-width: 90%; padding: 11px 15px; }
+    .nu-chat-host .plugin-compat-items-stretch { padding: 6px; }
+  }
+
+  &[data-navigation="gemini"] {
+    --nu-nav-w: 284px;
+    .nu-workspace .nu-nav-head { padding-inline: 15px; }
+    .nu-workspace .nu-nav-head [data-nu-nav-toggle]:not(:hover) { background: none; color: inherit; }
+    .nu-ai-nav :is(.nu-row, .nu-group-label), .nu-ai-nav .nu-entry .nu-entry-open { padding-left: 16px; font-size: 14px; }
+    .nu-ai-nav .nu-group-label { font-size: 13px; color: #454b55; }
+    .nu-ai-nav .nu-entry.is-current { color: #062e6f; font-weight: 550; }
+    .nu-workspace .nu-nav-options { padding-inline: 16px; }
+    .nu-work-bar .nu-gemini-home, .nu-start-head strong { color: #444746; font-size: 22px; letter-spacing: -.025em; font-weight: 500; }
+    .nu-work-bar .nu-current-chat .nu-chat-switch { font-weight: 500; }
+    .nu-work-bar .nu-ai-profile { margin-inline: 5px 3px; }
+    .nu-work-bar .nu-ai-profile .nu-avatar {
+      outline: 2px solid white; box-shadow: 0 -2px 0 2px #ea4335, 2px 0 0 2px #4285f4, 0 2px 0 2px #34a853, -2px 0 0 2px #fbbc04;
+    }
+    .nu-start { max-width: 750px; }
+    .nu-start h1 { text-align: left; font-size: clamp(29px, 3.2vw, 42px); font-weight: 500; }
+    .nu-start h1 > span {
+      width: fit-content; font-size: .7em; margin-bottom: 4px;
+      color: #245db9;
+      @supports (background-clip: text) {
+        background: linear-gradient(96deg,#1472da,#7254bb 58%,#bd4068); background-clip: text; color: transparent;
+      }
+    }
+    .nu-start-search { flex-wrap: wrap; padding: 13px 15px; border-color: #d9dce1; background: #fff; box-shadow: 0 2px 9px #28384e16; }
+    .nu-start-search input { flex: 1 0 100%; order: -1; padding: 6px 8px; }
+    .nu-start-search button[type="submit"] { margin-left: auto; background: #e9eef6; color: #31373f; }
+    .nu-start-search:focus-within { background: linear-gradient(#fff,#fff) padding-box, var(--rp-halo) border-box; border-color: transparent; }
+    .nu-start-picks { justify-content: flex-start; }
+    .nu-start-picks .nu-btn { border-color: #d9dce1; }
+    .nu-chat-host .plugin-compat-items-stretch textarea { font-size: 16px; }
+    .nu-chat-host .plugin-compat-items-stretch textarea:focus-visible { outline: none; }
+    .nu-composer-model { border: 1px solid #d7dce2; color: #464a50; }
+    .nu-chat-host .plugin-compat-items-stretch .button-icon-send { background: #edf1f6; color: #1d2229; }
+    .nu-chat-host .plugin-compat-items-stretch .button-icon-send:hover { background: #d3e4fd; }
+  }
+  &[data-navigation="gemini"] [data-role="user"] .rp-turn-head:not(:has(button)) {
+    position: absolute; width: 0; height: 0; clip-path: inset(50%); overflow: hidden;
+  }
+  [data-role="char"] .rp-turn-head > span { font-weight: 550; color: var(--rp-ink); }
+
+  @media (hover: hover) and (pointer: fine) {
+    &[data-navigation="gemini"] [data-role="user"]:not(:hover, :focus-within) .rp-turn-tools:not(:has([aria-expanded="true"])) { opacity: 0; }
+  }
+}

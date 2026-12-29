@@ -14,6 +14,7 @@
     import { recentCharacters } from './data.svelte'
     import { nuState } from './nav.svelte'
     import UpdateCard from './UpdateCard.svelte'
+    import AssistantHome from './layouts/AssistantHome.svelte'
     import { contextMenu } from 'src/lib/UI/ContextMenu/contextMenuAction'
     import { buildCharacterMenu } from 'src/ts/contextMenus/actions.svelte'
     import { openCharacterEditor } from './data.svelte'
@@ -27,6 +28,7 @@
     })
     const first = $derived(recent[0])
     const rest = $derived(recent.slice(1))
+    const assistant = $derived(DBState.db.newUiNavigation === 'gemini' || DBState.db.newUiNavigation === 'gpt')
 
     const firstChat = $derived.by(() => {
         if (!first) return null
@@ -53,6 +55,17 @@
 
 <div class="nu-scroll nu-chrome" style="flex:1" use:contextMenu={{ items: cardMenu, itemSelector: '[data-cha-id]', label: language.contextMenu.characterMenu }}>
     <div class="nu-page">
+        {#if assistant}
+            {#if showAssistant}
+                <div class="nu-start-head">
+                    <strong>{DBState.db.newUiNavigation === 'gemini' ? 'Gemini' : 'ChatGPT'}</strong>
+                    <AssistantButton />
+                </div>
+            {/if}
+            {#if !standaloneWeb}<HomeContinueElsewhere />{/if}
+            <AssistantHome />
+            {#if standaloneWeb && !DBState.db.characters.length}<WebGuide/>{/if}
+        {:else}
         <section class="nu-section" aria-labelledby="nu-continue-h">
             <div class="flex justify-between items-center gap-2">
                 <h1 class="nu-h1" id="nu-continue-h">{standaloneWeb && !DBState.db.characters.length ? (DBState.db.language === 'ko' ? '첫 대화 준비' : 'Your first chat') : language.newUi.continueTitle}</h1>
@@ -104,6 +117,7 @@
             </section>
         {/if}
 
+        {/if}
         {#if standaloneWeb}
             <WebStatus/>
         {:else}
@@ -117,7 +131,7 @@
         <UpdateCard />
         <WebVersion />
 
-        {#if !compact}
+        {#if !compact && !assistant}
             <div class="nu-actions">
                 <button class="nu-btn nu-btn-secondary" onclick={() => addCharacter()}>{language.newUi.addCharacter}</button>
                 <button class="nu-btn" onclick={() => openCharacterManager.set(true)}>{language.newUi.characterManager}</button>

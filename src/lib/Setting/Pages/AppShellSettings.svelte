@@ -2,6 +2,7 @@
     // Native app shell settings (src-tauri, android): data folder, notifications,
     // file types. The menu entry only shows when /api/app/info answers.
     import { onMount } from "svelte";
+    import MobileAppLock from "./MobileAppLock.svelte";
     import { replyAlerts } from "src/ts/native/replyNotifications";
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
@@ -190,6 +191,9 @@
 <SettingPage title={text.title}>
     <div class="flex flex-col gap-6">
         <p class="text-sm text-textcolor2">{text.desc}</p>
+        {#if kind === 'android' || kind === 'ios'}
+            <MobileAppLock {kind} ko={isKo}/>
+        {/if}
         {#if loading}
             <div class="flex items-center justify-center py-8 text-textcolor2">
                 <LoaderCircleIcon class="animate-spin" size={28} />

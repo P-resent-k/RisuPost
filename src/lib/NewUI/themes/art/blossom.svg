@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 94" fill="none">
+  <defs>
+    <g id="flower">
+      <path fill="#fac6bd" stroke="#ca786d" stroke-width=".9" d="M0-4C-9-15 8-16 5-5 16-10 16 7 5 4 12 14-5 16-4 6-12 15-17 0-7-1-18-10-4-15 0-4Z"/>
+      <circle r="3.2" fill="#a52e36"/>
+      <path d="M0 0v-6m0 6 7-1m-7 1 4 7M0 0l-6 4m6-4-5-4" stroke="#a63d41" stroke-width=".7"/>
+      <circle r="1.9" fill="#ffe19a"/>
+    </g>
+  </defs>
+  <path fill="#724337" d="M200 9q-23 19-59 22l-31 20-33 6L38 83l30-27-21-8 32 5 27-7 23-17-35 3-22-11 19 7 52-4 16-8 29-7Z"/>
+  <path d="m186 17-19 32-17 12m-16-33-24-12-37-4M46 78 6 70m73-15L55 32m88-5 31 37" stroke="#714333" stroke-width="2"/>
+  <path fill="#7f9979" d="M98 27q-7-20-29-11 11 17 29 11Zm56 24q-16-9-26 4 14 11 26-4ZM35 76q-2-17-24-20 5 17 24 20Z"/>
+  <use href="#flower" x="153" y="29"/>
+  <use href="#flower" x="108" y="50" transform="rotate(-14 108 50)"/>
+  <use href="#flower" x="90" y="20"/>
+  <use href="#flower" transform="translate(55 51) scale(.76)"/>
+  <use href="#flower" transform="translate(172 54) scale(.62)"/>
+  <use href="#flower" transform="translate(40 78) scale(.61)"/>
+  <path d="M124 66q-1 9-10 8 1-10 10-8Zm-52 3q3 9-5 11-5-8 5-11Z" fill="#eaa6a0"/>
+</svg>

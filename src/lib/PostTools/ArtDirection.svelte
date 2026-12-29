@@ -1,122 +1,177 @@
 <script lang="ts">
-    import { ChevronDownIcon, PlusIcon, Trash2Icon, DownloadIcon, UploadIcon, SaveIcon } from '@lucide/svelte'
+    import { DownloadIcon, UploadIcon, XIcon, PlusIcon, SlidersHorizontalIcon, BookMarkedIcon, TagsIcon } from '@lucide/svelte'
     import type { character } from 'src/ts/storage/databaseTypes'
     import { downloadFile } from 'src/ts/storage/fileIO'
-    import { illustrationStyles, normalizeLook, type IllustrationLook } from 'src/ts/postTools/illustrations'
-    import { shots, lighting, compositions, maxCast } from 'src/ts/postTools/artDirection'
-    import { maxPresets, presetFile, readPresetFile, type ArtPreset } from 'src/ts/postTools/artStudio'
+    import { imageSeed, joinTags, normalizeLook, type IllustrationLook } from 'src/ts/postTools/illustrations'
+    import ArtTagPresets from './ArtTagPresets.svelte'
+    import { isNaiV5 } from 'src/ts/postTools/artReference'
+    import { DBState } from 'src/ts/stores.svelte'
+    import { shots, lighting, compositions } from 'src/ts/postTools/artDirection'
+    import { settingLook, type ScopedCard, type ArtOptions } from 'src/ts/postTools/artOptions'
+    import { maxLookBytes, maxPresets, presetFile, readPresetFile, type ArtPreset } from 'src/ts/postTools/artStudio'
 
-    let { ko, look = $bindable(), char, presets, support, save, setPresets }: {
-        ko: boolean; look: IllustrationLook; char: character; presets: ArtPreset[]
-        support: { negative: boolean; sampling: boolean }
-        save: () => void; setPresets: (p: ArtPreset[]) => void
+    let { ko, look = $bindable(), char, presets = $bindable(), options = $bindable(), support }: {
+        ko: boolean; look: IllustrationLook; char: character; presets: ArtPreset[]; options: ArtOptions
+        support: { negative:boolean; sampling:boolean; seed:boolean }
     } = $props()
-    const t = (a: string, b: string) => ko ? a : b
+    const t = (a:string,b:string) => ko ? a : b
     let name = $state('')
     let notice = $state('')
     let removing = $state('')
+    let tagTitle = $state('')
+    let tagValue = $state('')
     let file: HTMLInputElement
+    const v5 = $derived(DBState.db.sdProvider === 'novelai' && isNaiV5(DBState.db.NAIImgModel))
     const match = $derived(presets.find(p => p.name === name.trim()))
     const groups = [
         { id: 'shot', title: ['구도', 'Camera'], entries: shots },
         { id: 'light', title: ['조명', 'Lighting'], entries: lighting },
-        { id: 'composition', title: ['화면 구성', 'Layout'], entries: compositions },
+        { id: 'composition', title: ['화면 구성', 'Layout'], entries: compositions.slice(0,2) },
     ] as const
-    const swatches: Record<string, string> = {
-        free: 'var(--edge), var(--surface)', book: '#84b9be, #f6e1b0', anime: '#856ddc, #ffa7b9',
-        cinema: '#185366, #eba462', ink: '#242532, #dfdfdd', oil: '#8f3746, #d2b363',
-        pastel: '#f4c1ad, #a4c39c', pixel: '#363d8f, #43cdc1', retro: '#fa8456, #ab4675',
+
+    function localLook() {
+        return normalizeLook({ ...look, characters: (look.characters as ScopedCard[]).filter(c => (c.scope ?? 'chat') === 'chat') })
+    }
+    function apply(p: ArtPreset) {
+        const shared = (look.characters as ScopedCard[]).filter(c => c.scope && c.scope !== 'chat')
+        const next = settingLook(p.look)
+        const ids = new Set(shared.map(c => c.id))
+        next.characters = [...next.characters.map(c => {
+            let id = c.id
+            while (ids.has(id)) id = 'local-' + id
+            ids.add(id)
+            return { ...c, id, scope: 'chat' as const }
+        }), ...shared]
+        look = next
+        name = p.name
+        removing = notice = ''
     }
     function storePreset() {
         if (!name.trim() || (!match && presets.length >= maxPresets)) return
-        setPresets([{ name: name.trim(), look: normalizeLook(look) }, ...presets.filter(p => p.name !== name.trim())])
+        presets = [{ name:name.trim(), look:localLook() }, ...presets.filter(p => p.name !== name.trim())]
         removing = notice = ''
     }
     async function loadFile() {
-        const item = file.files?.[0]
+        const list = Array.from(file.files ?? [])
         file.value = ''
-        if (!item) return
-        try {
-            const p = item.size <= 64000 && readPresetFile(await item.text())
-            if (!p) throw Error()
-            look = p.look
-            name = p.name
-            removing = ''
-            notice = t('편집기에 불러왔어요. 인물과 태그를 확인한 뒤 저장해 주세요.', 'Loaded into the editor. Check the cast and tags before saving.')
-        } catch { notice = t('64 KB 이하의 리스포스트 화풍 파일을 선택해 주세요.', 'Choose a RisuPost look file under 64 KB.') }
+        if (!list.length) return
+        const additions: ArtPreset[] = []
+        const names = new Set(presets.map(p => p.name))
+        for (const item of list) {
+            if (names.size >= maxPresets) break
+            try {
+                const p = item.size <= maxLookBytes && readPresetFile(await item.text())
+                if (!p) continue
+                const base = p.name.slice(0,54)
+                let n = 2
+                while (names.has(p.name)) p.name = base + ' (' + n++ + ')'
+                names.add(p.name)
+                additions.push(p)
+            } catch { /* report skipped entries together */ }
+        }
+        presets = [...additions,...presets]
+        notice = t('가져온 프리셋', 'Imported presets') + ' · ' + additions.length + ' / ' + list.length +
+            (additions.length ? t('  이름을 누르면 현재 채팅에 적용합니다.', '  Press a name to apply it.') : '') +
+            (additions.length !== list.length ? t('  JSON의 형식·크기와 남은 칸을 확인하세요.', '  Check JSON format, size and available slots.') : '')
+    }
+    function saveFragment() {
+        const title = tagTitle.trim()
+        if (!title || !tagValue.trim() || options.fragments.length >= 24) return
+        options.fragments.push({ name:title, tags:tagValue.trim() })
+        tagTitle = tagValue = ''
+    }
+    function append(tags: string) {
+        return [look.extra.trim(), tags].filter(Boolean).join(', ')
     }
 </script>
 
-<div class="rp-stack">
-    <div class="rp-row rp-spread">
-        <strong>{t('기본 화풍', 'Base style')}</strong>
-        <button type="button" class="rp-link" onclick={save}><SaveIcon size={15}/>{t('채팅 기본값으로', 'Save chat default')}</button>
-    </div>
-    <div class="styles">
-        {#each illustrationStyles as style}
-            <button type="button" class:rp-picked={look.style === style.key} aria-pressed={look.style === style.key}
-                onclick={() => look.style = style.key}>
-                <i style:background={'linear-gradient(135deg,' + swatches[style.key] + ')'}></i>
-                {ko ? style.ko : style.en}
-            </button>
-        {/each}
-    </div>
-    <div class="directions">
-        {#each groups as group}
-            <label>{group.title[ko ? 0 : 1]}
-                <select bind:value={look[group.id]}>
-                    {#each group.entries as row}
-                        <option value={row[0]}>{row[ko ? 1 : 2]}</option>
-                    {/each}
-                </select>
+<section class="direction">
+    <div class="vflow">
+        <ArtTagPresets {ko} bind:value={look.extra}/>
+        <div class="compact-flow sections">
+            <label class="tags">
+                <span class="line"><TagsIcon size={15}/>{t('그림체 태그','Art style tags')}</span>
+                <textarea rows="2" maxlength="1600" bind:value={look.extra} placeholder="clean linework, soft shading"></textarea>
             </label>
-        {/each}
-    </div>
-    {#if look.composition === 'comic' || look.composition === 'diptych'}
-        <small class="rp-muted">{t('한 이미지 안에 여러 컷을 요청해요. 배치와 컷 수는 모델에 따라 달라져요.', 'Requests panels in a single image. Layout and panel count depend on the model.')}</small>
-    {/if}
-    <details>
-        <summary>{t('인물과 의상', 'Cast and outfits')} · {look.characters.filter(c => c.enabled).length}/{maxCast}
-            <ChevronDownIcon size={16}/>
-        </summary>
-        <div class="rp-stack">
-            <label>{t('공통 외모와 의상', 'Shared appearance and outfit')}
-                <input bind:value={look.cast} maxlength="1600" placeholder={t('모든 장면에 넣을 특징', 'Details to include in every frame')} />
+            <label class="tags">
+                <span>{t('서브 태그','Sub tags')}</span>
+                <textarea rows="2" maxlength="1600" bind:value={look.subTags} placeholder="detailed background, rim light"></textarea>
             </label>
-            {#each look.characters as person, i}
-                <div class="person">
-                    <div class="rp-row">
-                        <label class="rp-row"><input type="checkbox" bind:checked={person.enabled} />{t('등장', 'Include')}</label>
-                        <input class="rp-grow" maxlength="60" bind:value={person.name} aria-label={t('이름 ', 'Name ') + (i+1)} placeholder={t('이름', 'Name')} />
-                        <button class="rp-icon" aria-label={t('인물 삭제 ', 'Remove person ') + (i+1)} onclick={() => look.characters.splice(i, 1)}><Trash2Icon size={15}/></button>
-                    </div>
-                    <textarea aria-label={t('인물 특징 ', 'Appearance ') + (i+1)} rows="2" bind:value={person.description} maxlength="480"
-                        placeholder={t('외모, 표정, 옷차림과 위치', 'Face, expression, outfit and position')}></textarea>
-                </div>
-            {/each}
-            <button disabled={look.characters.length >= maxCast} onclick={() => look.characters.push({ name: '', description: '', enabled: true })}>
-                <PlusIcon size={15}/>{t('인물 추가', 'Add person')}
-            </button>
-            <small class="rp-muted">{t('등장을 켠 인물의 이름과 특징을 그림 요청에 넣어요. 인물 정보는 화풍 파일에도 포함돼요.', 'Enabled cast descriptions are sent with the image request. Look files include the cast.')}</small>
-        </div>
-    </details>
-    <details>
-        <summary>{t('세부 스타일과 제외 요소', 'Style and negative prompt')}<ChevronDownIcon size={16}/></summary>
-        <div class="rp-stack">
-            <label>{t('추가 스타일', 'Extra style')}<input maxlength="1600" bind:value={look.extra}/></label>
-            {#if support.negative}
-                <label>{t('제외할 요소', 'Negative prompt')}<input maxlength="1600" bind:value={look.negative}/></label>
+            <label class="tags">
+                <span>{t('보조 태그','Additional tags')}</span>
+                <textarea rows="2" maxlength="1600" bind:value={look.auxiliaryTags} placeholder="high quality, sharp focus"></textarea>
+            </label>
+            <label class="tags">
+                <span>{t('네거티브 태그','Negative tags')}</span>
+                <textarea rows="2" maxlength="1600" bind:value={look.negative} placeholder="blurry, watermark"></textarea>
+            </label>
+            {#if !support.negative && look.negative}
+                <p class="sub">{t('현재 제공자는 네거티브 태그를 받지 않습니다. 입력한 값은 보관됩니다.', 'This provider does not use negative tags. The field is retained.')}</p>
             {/if}
+        </div>
+        <details class="fold combined">
+            <summary>{t('기본 프롬프트 미리보기','Base prompt preview')}</summary>
+            <p>{joinTags(look.extra,look.subTags,look.auxiliaryTags) || '—'}</p>
+            <p class="sub">{t('이 뒤에 메시지 묘사와 연출을 붙입니다. 네거티브 태그는 따로 보냅니다.', 'Scene and framing follow these tags. Negative tags go to a separate field.')}</p>
+        </details>
+        {#if options.fragments.length}
+            <div class="line tag-parts">
+                {#each options.fragments as frag, i}
+                    <span>
+                        <button class="link" title={frag.tags} disabled={append(frag.tags).length > 1600} onclick={() => look.extra = append(frag.tags)}>{frag.name}</button>
+                        <button class="ico" aria-label={frag.name + t(' 묶음 삭제',' · Remove')} onclick={() => options.fragments.splice(i,1)}><XIcon size={13}/></button>
+                    </span>
+                {/each}
+            </div>
+        {/if}
+        <details class="fold">
+            <summary><PlusIcon size={16}/>{t('자주 쓰는 태그 묶음','Reusable tag groups')} <span class="num">{options.fragments.length} / 24</span></summary>
+            <div class="compact-flow">
+                <textarea aria-label={t('묶음 태그','Group tags')} rows="2" maxlength="480" bind:value={tagValue} placeholder="clean linework, soft shadows"></textarea>
+                <div class="line">
+                    <input class="flexible" aria-label={t('묶음 이름','Group name')} placeholder={t('묶음 이름','Group name')} maxlength="40" bind:value={tagTitle}/>
+                    <button disabled={!tagTitle.trim() || !tagValue.trim() || options.fragments.length >= 24} onclick={saveFragment}>{t('묶음 추가','Add group')}</button>
+                </div>
+            </div>
+        </details>
+        <div class="cameras">
+            {#each groups as group}
+                {#if group.id !== 'composition' || options.output !== 'comic'}<label>{group.title[ko ? 0 : 1]}
+                    <select bind:value={look[group.id]}>
+                        {#each group.entries as row}
+                            <option value={row[0]}>{row[ko ? 1 : 2]}</option>
+                        {/each}
+                    </select>
+                </label>{/if}
+            {/each}
+        </div>
+        <div class="pair">
+            <label>{t('묘사 형식','Prompt format')}
+                <select bind:value={look.format}><option value="prose">{t('문장','Prose')}</option><option value="tags">{t('쉼표 태그','Comma-separated tags')}</option></select>
+            </label>
+            {#if support.seed}
+                <label>{t('시드','Seed')}
+                    <input type="text" maxlength="10" inputmode="numeric" bind:value={options.seed} placeholder={t('무작위','Random')}/>
+                </label>
+            {/if}
+        </div>
+        {#if support.seed && Number.isNaN(imageSeed(options.seed))}
+            <p role="alert" class="bad">{t('시드는 0부터 4294967295까지의 정수입니다. 수정 전에는 무작위를 사용합니다.', 'Enter an integer from 0 to 4294967295. Invalid seeds use random values.')}</p>
+        {/if}
+    </div>
+    <details class="fold">
+        <summary><SlidersHorizontalIcon size={16}/>{t('태그 치환과 샘플링', 'Tag rules and sampling')}</summary>
+        <div class="compact-flow">
             <label>{t('태그 치환 · 한 줄에 하나', 'Replace tags · one rule per line')}
                 <textarea rows="2" maxlength="1600" bind:value={look.rules} placeholder="cloudy => sunny"></textarea>
             </label>
-            <small class="rp-muted">{t('쉼표로 나눈 태그 전체가 왼쪽과 일치하면 바꿔요. 오른쪽을 비워 두면 삭제해요. 제외 요소에는 적용하지 않아요.', 'Matches whole comma-separated tags. Leave the right side blank to remove a tag. Negative prompts stay unchanged.')}</small>
+            <small class="sub">{t('쉼표로 나눈 태그 전체가 왼쪽과 일치하면 바꿔요. 오른쪽을 비워 두면 삭제해요. 제외 요소에는 적용하지 않아요.', 'Matches whole comma-separated tags. Leave the right side blank to remove a tag. Negative prompts stay unchanged.')}</small>
             {#if support.sampling}
                 <div class="pair">
                     <label>{t('단계 수', 'Steps')}<input type="number" min="1" max="50" bind:value={look.steps} placeholder={t('모델 기본값', 'Default')}/></label>
-                    <label>{t('프롬프트 강도', 'Guidance')}<input type="number" min="0" max="30" step="0.1" bind:value={look.guidance} placeholder={t('모델 기본값', 'Default')}/></label>
+                    <label>{t('프롬프트 강도', 'Guidance')}<input type="number" min={v5 ? 0.1 : 0} max={v5 ? 10 : 30} step="0.1" bind:value={look.guidance} placeholder={t('모델 기본값', 'Default')}/></label>
                 </div>
-                <small class="rp-muted">{t('단계 1~50, 강도 0~30. 단계 수에 따라 비용이 늘 수 있어요. 비우면 제공자 설정을 사용해요.', 'Steps 1–50, guidance 0–30. Higher steps can cost more. Clear to use provider settings.')}</small>
+                <small class="sub">{t('단계 1~50, 강도 ', 'Steps 1–50, guidance ')}{v5 ? '0.1–10' : '0–30'}{t('. 단계 수에 따라 비용이 늘 수 있어요. 비우면 제공자 설정을 사용해요.', '. Higher steps can cost more. Clear to use provider settings.')}</small>
             {/if}
             {#if char.newGenData?.prompt}
                 <button onclick={() => { look.extra = char.newGenData.prompt.replaceAll('{{slot}}','').trim().slice(0,1600); look.negative = (char.newGenData.negative ?? '').slice(0,1600) }}>
@@ -125,56 +180,55 @@
             {/if}
         </div>
     </details>
-    <details>
-        <summary>{t('내 화풍 저장 · 불러오기', 'Save and load looks')} · {presets.length}/{maxPresets}<ChevronDownIcon size={16}/></summary>
-        <div class="rp-stack">
+    <details class="fold">
+        <summary><BookMarkedIcon size={16}/>{t('삽화 프리셋', 'Illustration presets')} <span class="num">{presets.length} / {maxPresets}</span></summary>
+        <div class="compact-flow">
             {#if presets.length}
-                <div class="rp-row">
+                <div class="line">
                     {#each presets as p}
-                        <button class:rp-picked={match === p} onclick={() => { name = p.name; look = normalizeLook(p.look); removing = notice = '' }}>{p.name}</button>
+                        <button class:pick={match === p} onclick={() => { apply(p) }}>{p.name}</button>
                     {/each}
                 </div>
             {/if}
-            <div class="rp-row">
-                <input class="rp-grow" aria-label={t('화풍 이름', 'Look name')} placeholder={t('화풍 이름', 'Look name')} maxlength="60" bind:value={name} oninput={() => removing = ''}/>
+            <div class="line">
+                <input class="flexible" aria-label={t('프리셋 이름', 'Preset name')} placeholder={t('프리셋 이름', 'Preset name')} maxlength="60" bind:value={name} oninput={() => removing = ''}/>
                 <button disabled={!name.trim() || (!match && presets.length >= maxPresets)} onclick={storePreset}>
-                    {match ? t('덮어쓰기', 'Replace') : t('이 채팅에 저장', 'Save to chat')}
+                    {match ? t('덮어쓰기', 'Replace') : t('프리셋 저장', 'Save preset')}
                 </button>
                 {#if match}
                     <button onclick={() => {
                         if (removing !== match.name) { removing = match.name; return }
-                        setPresets(presets.filter(p => p.name !== removing)); removing = name = ''
+                        presets = presets.filter(p => p.name !== removing); removing = name = ''
                     }}>{removing === match.name ? t('삭제 확인', 'Confirm removal') : t('삭제', 'Delete')}</button>
                 {/if}
             </div>
-            <div class="rp-row">
-                <button onclick={() => file.click()}><UploadIcon size={15}/>{t('파일 열기', 'Import look')}</button>
-                <input hidden type="file" accept=".json,application/json" bind:this={file} onchange={loadFile}/>
-                <button onclick={() => downloadFile('RisuPost-look.json', presetFile(name.trim() || t('내 화풍', 'My look'),look))}>
+            <div class="line">
+                <button onclick={() => file.click()}><UploadIcon size={15}/>{t('프리셋 가져오기', 'Import presets')}</button>
+                <input hidden multiple type="file" accept=".json,application/json" bind:this={file} onchange={loadFile}/>
+                <button onclick={() => downloadFile('RisuPost-look.json', presetFile(name.trim() || t('삽화 설정', 'My illustration'),localLook()))}>
                     <DownloadIcon size={15}/>{t('현재 설정 내보내기', 'Export current look')}
                 </button>
             </div>
-            <small class="rp-muted">{t('JSON에 화풍, 연출, 인물, 태그와 세부 설정이 들어가요. 대사, 그림, API 키는 담지 않아요.', 'JSON contains style, direction, cast, tags and sampling options. No messages, images or API keys are included.')}</small>
+            <small class="sub">{t('그림체 태그, 구도, 이 채팅 전용 인물과 샘플링 설정을 담습니다. 공유 인물과 대사, 그림, API 키는 포함하지 않습니다.', 'Includes tags, camera, chat-only cast and sampling. Excludes shared cast, messages, images and keys.')}</small>
             {#if notice}<p role="status">{notice}</p>{/if}
         </div>
     </details>
-</div>
+</section>
 
 <style>
-    .styles, .directions { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 6px; }
-    .styles button { padding: 7px 4px; font-size: 13px; }
-    .styles i { width: 13px; height: 13px; border-radius: 50%; border: 1px solid var(--edge); }
-    .directions select { padding-inline: 7px 2px; }
-    .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
-    .person { display: grid; gap: 6px; background: var(--base); padding: 10px; border-radius: 10px; }
-    .person input.rp-grow { min-width: 6em; }
-    details { border-top: 1px solid var(--edge); }
-    summary { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; min-height: 38px; }
-    summary::-webkit-details-marker { display: none; }
-    details[open] > summary :global(svg) { transform: rotate(180deg); }
-    details[open] > div { padding-block: 6px; }
-    @media (max-width: 370px) {
-        .styles { grid-template-columns: repeat(2,minmax(0,1fr)); }
-        .directions { grid-template-columns: 1fr 1fr; }
-    }
+    .direction > .vflow { gap: 13px; margin-bottom: 18px }
+    .cameras { display:grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap:8px }
+    .cameras select { padding:7px 5px; font-size:13px }
+    .direction .fold .compact-flow { gap:12px }
+    .direction .line button { max-width:100%; overflow-wrap:anywhere }
+    @media(max-width: 400px) { .cameras { grid-template-columns: 1fr 1fr } .cameras label:last-child { grid-column:1/-1 } }
+    .tag-parts { gap:5px }
+    .tag-parts > span { display:inline-flex; background:var(--tint); border-radius:8px; max-width:100% }
+    .tag-parts span button { padding:4px 8px; min-height:30px; min-width:26px; color:var(--accent-ink) }
+    .tag-parts span button.ico { padding:4px }
+    .tags > span { font-size:14px; font-weight:600; color:var(--ink) }
+    .tags textarea { background:var(--base); padding:8px 11px; min-height:54px; line-height:1.45 }
+    .sections { gap:12px }
+    .combined p { overflow-wrap:anywhere; user-select:text; margin:0 0 6px }
+    .direction .fold > summary { padding:9px 0 }
 </style>

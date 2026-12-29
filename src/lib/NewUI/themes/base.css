@@ -1,0 +1,199 @@
+/* Reading profiles supply their own backgrounds. Keep the foreground readable
+   when an AMOLED reader came from a light theme, or a sepia reader from dark. */
+html.rp-reading-amoled .nu-root .rp-thread {
+  --risu-theme-textcolor: #f0f1f5;
+  --risu-theme-textcolor2: #bdc5d3;
+  --risu-theme-selected: #262833;
+  --risu-theme-darkbutton: #222431;
+  --color-textcolor: var(--risu-theme-textcolor);
+  --color-textcolor2: var(--risu-theme-textcolor2);
+  --color-selected: var(--risu-theme-selected);
+  --color-darkbutton: var(--risu-theme-darkbutton);
+  --color-link: #b6d9ff;
+  --FontColorStandard: var(--risu-theme-textcolor);
+  --FontColorItalic: var(--risu-theme-textcolor2);
+  --FontColorQuote1: #c1d9ff;
+  --FontColorQuote2: #a9e4d5;
+  --nu-bg-2: #16171d;
+  --nu-line-strong: #414451;
+  --nu-accent-text: #b6d9ff;
+  color: var(--risu-theme-textcolor);
+  .text-primary { color: var(--color-link); }
+}
+html.rp-reading-sepia .nu-root .rp-thread {
+  --nu-bg-2: #faf4e4;
+  --nu-line-strong: #bdab84;
+  --nu-accent-text: #644925;
+  --color-link: #633d1c;
+}
+:where(html.rp-reading-amoled, html.rp-reading-sepia) .nu-root .rp-thread {
+  --FontColorBold: var(--FontColorStandard);
+  --FontColorItalicBold: var(--FontColorItalic);
+  .chattext {
+    color: var(--FontColorStandard);
+    --tw-prose-headings: var(--FontColorBold);
+    --tw-prose-links: var(--color-link);
+    --tw-prose-code: var(--FontColorStandard);
+    --tw-prose-quotes: var(--FontColorQuote1);
+    --tw-prose-bullets: var(--FontColorItalic);
+  }
+}
+
+:where(html:not(.rp-reading-amoled, .rp-reading-sepia)) .nu-root {
+  /* New UI only. The user controls text size, line spacing and the chat measure. */
+  --rp-sans: "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
+  --rp-serif: "Iowan Old Style", "Palatino Linotype", Georgia, "Noto Serif KR", "KoPub Batang", "Batang", "AppleMyungjo", serif;
+  --rp-mono: "Cascadia Mono", "SFMono-Regular", Consolas, "D2Coding", "Malgun Gothic", monospace;
+  --rp-face: 34px;
+  --rp-portrait: 50%;
+  --rp-gap: 12px;
+  --rp-gutter: clamp(12px, 2.1vw, 32px);
+  --rp-paper: var(--nu-bg-1);
+  --rp-ink: var(--nu-text-1);
+  --rp-sub: var(--nu-text-3);
+  --rp-hue: var(--FontColorQuote1);
+  --rp-alt: var(--FontColorQuote2);
+  --rp-line: var(--risu-theme-darkborderc);
+  --rp-chip: var(--nu-r-sm);
+  --nu-font: var(--rp-sans);
+  --nu-accent-text: var(--rp-hue);
+  --risu-font-family: var(--nu-font);
+
+  .nu-brand { font-size: 16px; letter-spacing: -.02em; }
+  .nu-nav-head, .nu-topbar, .nu-tabs { min-width: 0; }
+  .risu-interactive-primary.bg-primary { color: #fff; }
+  .nu-avatar { border-radius: var(--rp-portrait); }
+  .nu-row[aria-current="true"] { font-weight: 700; }
+  .nu-nav :is(.nu-field, .nu-seg), .nu-inspector .nu-field { border-radius: var(--nu-r-md); }
+  .nu-nav .nu-charlist { padding-top: 10px; }
+  .nu-chat-topbar [data-testid="dev-active-stack-bar"] > button { border-radius: var(--rp-chip); }
+  :is(.nu-page, .nu-topbar) [data-post-assistant] {
+    border-radius: var(--nu-r-sm);
+    box-shadow: none;
+    background: var(--nu-accent-soft);
+    color: var(--nu-accent-text);
+    border: 1px solid transparent;
+  }
+  :is(.nu-page, .nu-topbar) [data-post-assistant]:hover { border-color: currentColor; }
+  .nu-page { padding-block-start: clamp(16px, 5vh, 48px); }
+  .nu-h1 { font-size: clamp(21px, 2.5vw, 27px); line-height: 1.3; }
+  .nu-continue { gap: 14px; min-width: 0; }
+  .nu-continue-text, .nu-row-main { overflow-wrap: anywhere; }
+  .nu-recent-grid { row-gap: 6px; }
+  .nu-recent-grid .nu-row { padding-block: 9px; }
+  .nu-chat-host > .isolate { min-width: 0; }
+  .rp-thread { background: var(--rp-paper); }
+  .nodeonly-standard, .nodeonly-standard .risu-chat[data-chat-index] { background: transparent; }
+  .rp-turn-frame { padding: var(--rp-gap) var(--rp-gutter); min-width: 0; }
+  .rp-turn {
+    position: relative;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--rp-ink);
+  }
+  .rp-turn-head {
+    gap: 9px;
+    min-width: 0;
+    max-width: 100%;
+    margin: 0 0 7px;
+  }
+  .rp-turn-head:not(:has(> *)) { display: none; }
+  .rp-turn-head > div {
+    width: var(--rp-face) !important;
+    min-width: var(--rp-face) !important;
+    height: var(--rp-face) !important;
+    border-radius: var(--rp-portrait);
+    box-shadow: none;
+    background-position: center !important;
+    background-color: var(--nu-bg-3);
+  }
+  .rp-turn-head > div:not([style*="url("]) {
+    background-image: radial-gradient(circle at 50% 38%, var(--rp-sub) 18%, transparent 20%),
+      radial-gradient(ellipse 36% 53% at 50% 103%, var(--rp-sub) 66%, transparent 69%);
+  }
+  .rp-turn-head > div:has(> svg) { background-image: none; }
+  .rp-turn-head > span {
+    min-width: 0;
+    color: inherit;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .rp-turn-body { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .rp-turn-body .chattext:not(.hidden) {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    color: var(--FontColorStandard);
+    --tw-prose-headings: var(--FontColorBold);
+    --tw-prose-links: var(--rp-hue);
+    --tw-prose-quotes: var(--FontColorStandard);
+    --tw-prose-quote-borders: var(--rp-hue);
+    --tw-prose-bullets: var(--rp-sub);
+    --tw-prose-counters: var(--rp-sub);
+    --tw-prose-code: var(--FontColorBold);
+  }
+  .rp-turn-body .chattext > p { margin-block: .66em; }
+  .rp-turn-body .chattext > :first-child { margin-block-start: 0; }
+  .rp-turn-body .chattext > :last-child { margin-block-end: 0; }
+  .rp-turn-body .chattext > :is(pre, table) { max-width: 100%; overflow-x: auto; }
+  .rp-turn-body .chattext > table { display: block; }
+  .rp-turn-body .chattext :where(pre, code) { --risu-font-family: var(--rp-mono); word-break: normal; }
+  .rp-turn-body .chattext > pre { background: #161b25; color: #f5f6fa; }
+  .rp-turn-body .chattext > :is(ul, ol) { padding-inline-start: 1.45em; }
+  .rp-turn-body .chattext :is(img, video) { max-width: 100%; }
+  .rp-turn-foot {
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    border: 0;
+    padding: 0;
+    margin-top: 6px;
+  }
+  .rp-turn-info, .rp-turn-info > div, .rp-turn-info > div > button { max-width: 100%; }
+  .rp-turn-info > div > button > [class*="text-emerald-"] { color: var(--rp-hue); }
+  .rp-turn-info > div > button > .opacity-75 { opacity: 1; }
+  .rp-turn-info:not(:has(button, div > div)) { display: none; }
+  .rp-turn-tools { min-width: 0; width: auto; max-width: 100%; }
+  .rp-turn-tools > div { min-width: 0; color: var(--rp-sub); }
+  .rp-turn-tools > div > div { margin: 0; gap: 3px; }
+  .rp-turn-tools button {
+    justify-content: center;
+    border-radius: var(--nu-r-sm);
+    min-height: 26px;
+    min-width: 26px;
+  }
+  .rp-turn-tools button:not(:disabled):hover { background-color: var(--nu-accent-soft); color: var(--nu-accent-text); }
+  .rp-turn-tools button.button-icon-remove:hover { background-color: transparent; color: var(--nu-danger); }
+  .rp-turn-tools button svg { width: 16px; height: 16px; margin: auto; }
+  .rp-turn-tools button:focus-visible { outline-offset: -1px; }
+  .rp-thread [data-composer] .no-scrollbar > :is(button, div) { border-radius: var(--rp-chip); }
+  .rp-thread [data-composer] .no-scrollbar button:hover { color: var(--nu-accent-text); }
+  .nu-chat-host .plugin-compat-items-stretch { border: 1px solid var(--rp-line); }
+  .nu-chat-host .plugin-compat-items-stretch:focus-within { outline: 2px solid var(--nu-accent-text); outline-offset: 1px; }
+  .nu-chat-host .plugin-compat-items-stretch .button-icon-send:hover { outline: 2px solid var(--nu-accent-text); outline-offset: 1px; }
+  .nu-chat-host .text-input-area::placeholder { color: var(--rp-sub); opacity: 1; }
+  .nu-chat-host .text-input-area { caret-color: var(--nu-accent-text); }
+
+  @media (max-width: 719px) {
+    & { --rp-face: 29px; --rp-gutter: 12px; --rp-gap: 10px; }
+    .rp-turn-head > span { font-size: 14px; }
+    .nu-page .nu-continue { gap: 12px; padding-inline: 14px; }
+  }
+  @media (pointer: coarse) {
+    .rp-turn-tools button { min-width: 32px; min-height: 34px; }
+    .rp-turn-tools button svg { width: 18px; height: 18px; }
+  }
+  @media (pointer: coarse) and (max-width: 430px) {
+    /* Reserve room for the chat name, assistant and optional proxy switch. */
+    .nu-chat-topbar { gap: 0; }
+    .nu-chat-topbar > .nu-avatar { display: none; }
+    .nu-chat-topbar .nu-btn-icon { width: clamp(34px, (100vw - 156px) / 6, 44px); }
+    .nu-chat-topbar.has-proxy .nu-btn-icon { width: clamp(32px, (100vw - 156px) / 7, 44px); }
+    .nu-chat-topbar .nu-chat-switch { min-height: 23px; gap: 1px; }
+  }
+}

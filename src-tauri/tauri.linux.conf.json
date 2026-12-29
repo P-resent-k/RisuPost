@@ -11,7 +11,8 @@
     "fileAssociations": [
       { "ext": ["charx"], "name": "RisuPost Character", "role": "Editor", "mimeType": "application/x-risupost-charx" },
       { "ext": ["risum"], "name": "RisuPost Module", "role": "Editor", "mimeType": "application/x-risupost-risum" },
-      { "ext": ["risup"], "name": "RisuPost Preset", "role": "Editor", "mimeType": "application/x-risupost-risup" }
+      { "ext": ["risup"], "name": "RisuPost Preset", "role": "Editor", "mimeType": "application/x-risupost-risup" },
+      { "ext": ["risutheme"], "name": "RisuPost Theme", "role": "Editor", "mimeType": "application/x-risupost-risutheme" }
     ]
   }
 }

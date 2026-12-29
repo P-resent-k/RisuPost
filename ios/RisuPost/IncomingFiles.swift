@@ -7,7 +7,7 @@ import Foundation
 /// path the Windows shell uses). Until the server runs they wait here.
 final class IncomingFiles {
     static let shared = IncomingFiles()
-    static let extensions: Set<String> = ["charx", "png", "risum", "risup"]
+    static let extensions: Set<String> = ["charx", "png", "risum", "risup", "risutheme"]
 
     private let dir: URL
     private var pending: [(copy: URL, name: String)] = []

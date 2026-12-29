@@ -39,10 +39,12 @@
 		<true/>
 	</dict>
 	<!-- Device sync connects to RisuPost on a PC or phone in the same network. -->
+	<key>NSFaceIDUsageDescription</key>
+	<string>앱 잠금을 사용하면 Face ID로 RisuPost의 대화를 엽니다. / Use Face ID to unlock your chats when app lock is enabled.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>같은 네트워크에 있는 다른 기기(PC·휴대폰)의 RisuPost와 데이터를 동기화할 때 그 기기에 연결합니다. / Connects to RisuPost on your other devices in the same network to sync your data.</string>
 
-	<!-- Character cards (.charx, card PNG), modules (.risum), presets (.risup). -->
+	<!-- Character cards (.charx, card PNG), modules (.risum), presets (.risup), themes (.risutheme). -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -79,6 +81,18 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>dev.risupost.risup</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>RisuPost theme</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>dev.risupost.risutheme</string>
 			</array>
 		</dict>
 		<dict>
@@ -144,6 +158,23 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>risup</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>dev.risupost.risutheme</string>
+			<key>UTTypeDescription</key>
+			<string>RisuPost theme</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>risutheme</string>
 				</array>
 			</dict>
 		</dict>

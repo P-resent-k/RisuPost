@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { isNaiV5, preciseSupported } from "src/ts/postTools/artReference";
     import SettingFieldLabel from "src/lib/Setting/Wrappers/SettingFieldLabel.svelte";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
     import SettingTabs from "src/lib/UI/GUI/SettingTabs.svelte";
@@ -320,7 +321,7 @@
     {#snippet control()}<NumberInput className="w-24" size="sm" padding min={0} max={2048} bind:value={DBState.db.NAIImgConfig.steps}/>{/snippet}
 </SettingRowLayout>
             <SettingRowLayout item={f('ob10', `CFG scale`, 'naiCFG')}>
-    {#snippet control()}<NumberInput className="w-24" size="sm" padding min={0} max={2048} bind:value={DBState.db.NAIImgConfig.scale}/>{/snippet}
+    {#snippet control()}<NumberInput className="w-24" size="sm" padding min={isNaiV5(DBState.db.NAIImgModel) ? 0.1 : 0} max={isNaiV5(DBState.db.NAIImgModel) ? 10 : 2048} bind:value={DBState.db.NAIImgConfig.scale}/>{/snippet}
 </SettingRowLayout>
             <SettingRowLayout item={f('ob11', `CFG rescale`, 'naiCFGRescale')}>
     {#snippet control()}<NumberInput className="w-24" size="sm" padding min={0} max={1} bind:value={DBState.db.NAIImgConfig.cfg_rescale}/>{/snippet}
@@ -333,7 +334,7 @@
                 {#if DBState.db.NAIImgModel !== 'nai-diffusion-5-full' && DBState.db.NAIImgModel !== 'nai-diffusion-5-curated'}
                     <OptionInput value="vibe" >Vibe Trasfer</OptionInput>
                 {/if}
-                {#if DBState.db.NAIImgModel === 'nai-diffusion-4-5-full' || DBState.db.NAIImgModel === 'nai-diffusion-4-5-curated'}
+                {#if preciseSupported(DBState.db.NAIImgModel)}
                     <OptionInput value="character" >Character Reference</OptionInput>
                 {/if}
             </SelectInput>
@@ -466,8 +467,7 @@
                 {/if}
             {/if}
 
-            {#if DBState.db.NAIImgConfig.reference_mode === 'character' && 
-                (DBState.db.NAIImgModel === 'nai-diffusion-4-5-full' || DBState.db.NAIImgModel === 'nai-diffusion-4-5-curated')}
+            {#if DBState.db.NAIImgConfig.reference_mode === 'character' && preciseSupported(DBState.db.NAIImgModel)}
                 
                 <div class="relative py-3">
                     <button class="mb-2" onclick={async () => {

@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "RisuPost",
   "mainBinaryName": "RisuPost",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "identifier": "app.risupost.desktop",
   "build": {
     "frontendDist": "./splash"
@@ -27,7 +27,8 @@
     "fileAssociations": [
       { "ext": ["charx"], "name": "RisuPost Character", "description": "RisuPost character card", "role": "Editor", "mimeType": "application/octet-stream" },
       { "ext": ["risum"], "name": "RisuPost Module", "description": "RisuPost module", "role": "Editor", "mimeType": "application/octet-stream" },
-      { "ext": ["risup"], "name": "RisuPost Preset", "description": "RisuPost preset", "role": "Editor", "mimeType": "application/octet-stream" }
+      { "ext": ["risup"], "name": "RisuPost Preset", "description": "RisuPost preset", "role": "Editor", "mimeType": "application/octet-stream" },
+      { "ext": ["risutheme"], "name": "RisuPost Theme", "description": "RisuPost theme preset", "role": "Editor", "mimeType": "application/octet-stream" }
     ],
     "icon": [
       "icons/32x32.png",

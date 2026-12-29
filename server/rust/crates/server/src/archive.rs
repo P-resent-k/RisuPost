@@ -326,8 +326,22 @@ pub fn visit_chat_inlays(chat: &Value, mut visit: impl FnMut(&str)) -> usize {
             scan(value);
         }
     }
-    if let Some(art) = chat.get("postArt").get("items").as_arr() {
-        for reference in art.iter().filter_map(|item| item.get("ref").as_str()) {
+    let art = chat.get("postArt");
+    if let Some(items) = art.get("items").as_arr() {
+        for item in items.iter() {
+            if let Some(reference) = item.get("ref").as_str() {
+                scan(reference);
+            }
+            // A flattened page still needs its individual panels for lettering.
+            if let Some(frames) = item.get("comic").get("frames").as_arr() {
+                for reference in frames.iter().filter_map(|f| f.get("ref").as_str()) {
+                    scan(reference);
+                }
+            }
+        }
+    }
+    if let Some(pending) = art.get("pending").get("frames").as_arr() {
+        for reference in pending.iter().filter_map(|f| f.get("ref").as_str()) {
             scan(reference);
         }
     }
@@ -473,6 +487,16 @@ mod tests {
         assert_eq!(visit_chat_inlays(&ill, |id| refs.push(id.to_string())), 0);
         assert_eq!(refs, ["art"]);
         assert_eq!(deep_inlay_refs(&ill), ["art"]);
+    }
+    #[test]
+    fn keeps_comic_sources_and_unfinished_panels_after_archiving() {
+        let chat = crate::jsjson::parse(
+            br#"{"postArt":{"items":[{"ref":"{{inlay::page}}","comic":{"frames":[{"ref":"{{inlay::panel}}"}]}}],"pending":{"frames":[{"ref":"{{inlay::first}}"},{}]}}}"#,
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        assert_eq!(visit_chat_inlays(&chat, |id| ids.push(id.to_owned())), 0);
+        assert_eq!(ids, ["page", "panel", "first"]);
     }
     #[test]
     fn inlay_refs() {

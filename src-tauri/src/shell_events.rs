@@ -15,7 +15,7 @@ use tauri::{AppHandle, Manager, UserAttentionType};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
-pub const OPENABLE_EXTENSIONS: [&str; 3] = ["charx", "risum", "risup"];
+pub const OPENABLE_EXTENSIONS: [&str; 4] = ["charx", "risum", "risup", "risutheme"];
 
 /// Whether the main window has focus, kept by its Focused events (main.rs).
 /// `notify` runs on a server thread; asking the window would wait on the UI
@@ -291,20 +291,24 @@ mod tests {
         let root = std::env::temp_dir().join(format!("risupost-finder-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let card = root.join("테스트 #1.CHARX");
+        let theme = root.join("밤하늘.RisuTheme");
         let other = root.join("other.txt");
+        fs::write(&theme, b"theme").unwrap();
         fs::write(&card, b"card").unwrap();
         fs::write(&other, b"other").unwrap();
         let selected = finder_files(&[
             Url::from_file_path(&card).unwrap(),
+            Url::from_file_path(&theme).unwrap(),
             Url::from_file_path(&other).unwrap(),
             Url::from_file_path(root.join("missing.risum")).unwrap(),
             Url::parse("https://example.invalid/card.charx").unwrap(),
             Url::parse("file://remote/preset.risup").unwrap(),
         ]);
         fs::remove_file(&other).unwrap();
+        fs::remove_file(&theme).unwrap();
         fs::remove_file(&card).unwrap();
         fs::remove_dir(&root).unwrap();
-        assert_eq!(selected, [card]);
+        assert_eq!(selected, [card, theme]);
     }
 }
 

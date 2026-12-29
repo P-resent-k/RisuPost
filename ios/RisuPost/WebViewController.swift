@@ -34,6 +34,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private static let maxRecoveries = 3
     private static let recoveryWindow: TimeInterval = 60
 
+    weak var appLock: DeviceAppLock?
     private var webView: WKWebView!
     private var downloads: Downloads!
     private let statusPane = UIStackView()
@@ -139,8 +140,16 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     // MARK: state
 
+    func lockChanged(_ status: String) {
+        guard isViewLoaded, webView != nil else { return }
+        if loadedPort == 0 && appLock?.covered != true { render() }
+        if loadedPort != 0 {
+            webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('risupost-app-lock',{detail:\(status)}))", completionHandler: nil)
+        }
+    }
+
     private func render() {
-        guard !gaveUp else { return }
+        guard !gaveUp, loadedPort != 0 || appLock?.covered != true else { return }
         startTimer?.invalidate()
         startTimer = nil
         switch ServerHost.shared.state {
@@ -262,6 +271,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 downloadMarker.accessibilityIdentifier = "risupost.scrolled"
             }
         #endif
+        case "appLock":
+            if let command = body["action"] as? String { appLock?.command(command) }
         case "replyPermission":
             Notifications.shared.askIfUndecided()
         case "replyProgress":
@@ -403,7 +414,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     /// WebKit requires the handler to be called once; if nothing can be shown, answer at once.
     private func present(_ alert: UIAlertController, orElse fallback: @escaping () -> Void) {
-        guard viewIfLoaded?.window != nil else {
+        guard viewIfLoaded?.window != nil, appLock?.covered != true else {
             fallback()
             return
         }

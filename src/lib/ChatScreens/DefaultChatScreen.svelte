@@ -1,6 +1,8 @@
 <script lang="ts">
     import AssistantButton from '../PostTools/AssistantButton.svelte'
     import { uiMode } from '../NewUI/uiMode.svelte'
+    import { composerContext, type ComposerControls } from '../NewUI/layouts/composer'
+    import { ArrowUpIcon } from '@lucide/svelte'
     import { MobileGUI } from 'src/ts/stores.svelte'
     import { openPostPanel, registerPostComposer } from "src/ts/postTools/panel"
     import { deviceSyncState, connectedDeviceCount } from 'src/ts/sync/deviceSyncStatus.svelte'
@@ -35,7 +37,7 @@
     import ShDropdownMenuContent from 'src/lib/UI/GUI/ShDropdownMenuContent.svelte';
     import ShDropdownMenuItem from 'src/lib/UI/GUI/ShDropdownMenuItem.svelte';
     import { selectedCharID, createSimpleCharacter, hypaV3ModalOpen, ScrollToMessageStore, additionalChatMenu, additionalFloatingActionButtons, chatDeselected, chatPanelStore, alertStore, holdChatEditorOverlay } from "../../ts/stores.svelte";
-    import { tick, untrack } from 'svelte';
+    import { getContext, tick, untrack } from 'svelte';
     import Chat from "./Chat.svelte";
     import { getAdditionalChatLoadPages, getInitialChatLoadPages } from 'src/ts/chatLoadPages';
     import { type Chat as ChatData, type Message, loadTogglesFromChat } from "../../ts/storage/database.svelte";
@@ -1362,6 +1364,11 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
 
     let inputHeight = $state("44px")
     let multiline = $state(false)
+    const controls = getContext<ComposerControls | undefined>(composerContext)
+    const navigation = $derived(controls && uiMode.current === 'new' ? DBState.db.newUiNavigation : undefined)
+    const gemini = $derived(navigation === 'gemini')
+    const assistantLayout = $derived(gemini || navigation === 'gpt')
+    let showReplies = $state(false)
     let inputOverflow = $state(false)
     let inputEle:HTMLTextAreaElement = $state()
     let inputTranslateHeight = $state("44px")
@@ -1481,7 +1488,9 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                 // effect read and then changed makes it run (and measure) again.
                 let isMultiline = multiline
                 let inlineHeight: number | undefined
-                if(messageInput === ''){
+                if(gemini){
+                    isMultiline = true
+                } else if(messageInput === ''){
                     isMultiline = false
                 } else if(!isMultiline){
                     inlineHeight = measureHeightAt(ref)
@@ -1515,6 +1524,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     // in the textarea by then, and a pre-effect measured the old text.
     $effect(() => {
         editorWidth // Rotation or changing the UI scale can rewrap an existing draft.
+        messageInput // A permanent second row still needs to remeasure every edit.
         updateInputSize()
     });
     // The translate box is measured after its DOM value updates, which covers
@@ -1853,7 +1863,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                         <IncomingDraft notice={incomingDraft} disabled={draftBlocked} insert={insertDraft} />
                     {/key}
                 {/if}
-                {#if DBState.db.characters[$selectedCharID]?.chaId !== '§playground'}
+                {#if DBState.db.characters[$selectedCharID]?.chaId !== '§playground' && (!assistantLayout || showReplies || messageInput.trimStart().startsWith('/'))}
                     <QuickRepliesBar
                         {messageInput}
                         onInsert={handleInsertQuickReply}
@@ -1865,6 +1875,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                      relied on the pre-redesign container class. Keep it so they can still find/anchor their UI,
                      and it scopes the timer re-flow rules in <style> below. -->
                 <div
+                    role="group" aria-label={language.chatInputExpandTitle}
                     class="flex flex-wrap items-center gap-1 rounded-3xl border border-darkborderc bg-bgcolor px-2 py-1.5 transition-colors focus-within:border-textcolor plugin-compat-items-stretch {chatFileDragDepth > 0 ? chatFileDropOutlineClass : ''}"
                     ondragenter={handleChatFileDragEnter}
                     ondragover={handleChatFileDragOver}
@@ -1876,13 +1887,25 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                         <ShDropdownMenuTrigger>
                             {#snippet child({ props })}
                                 <button {...props}
-                                        aria-label="menu"
+                                        aria-label={assistantLayout ? language.tools : 'menu'}
+                                        data-nu-tools={assistantLayout ? navigation : undefined}
                                         class="shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors">
-                                    <MenuIcon size={20} />
+                                    {#if gemini}
+                                        <SlidersHorizontalIcon size={17} /><span>{language.tools}</span>
+                                    {:else if assistantLayout}
+                                        <Plus size={22} />
+                                    {:else}
+                                        <MenuIcon size={20} />
+                                    {/if}
                                 </button>
                             {/snippet}
                         </ShDropdownMenuTrigger>
                         <ShDropdownMenuContent side="top" align="start" class="min-w-48 max-h-[70vh] overflow-y-auto">
+                            {#if assistantLayout}
+                                <ShDropdownMenuItem onSelect={() => { showReplies = !showReplies }}>
+                                    <ZapIcon /><span>{language.newUi.quickReplies}</span>
+                                </ShDropdownMenuItem>
+                            {/if}
                             <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-textcolor2 select-none">
                                 {DBState.db.language === 'ko' ? 'AI 도구' : 'AI Tools'}
                             </div>
@@ -1890,7 +1913,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                                 <BotIcon /><span>{DBState.db.language === 'ko' ? 'AI 도우미' : 'AI assistant'}</span>
                             </ShDropdownMenuItem>
                             <ShDropdownMenuItem onSelect={() => openPostPanel('illustration')}>
-                                <PaletteIcon /><span>{DBState.db.language === 'ko' ? '삽화 만들기' : 'Illustrate scene'}</span>
+                                <PaletteIcon /><span>{DBState.db.language === 'ko' ? '삽화 보관함' : 'Illustration gallery'}</span>
                             </ShDropdownMenuItem>
                             <ShDropdownMenuItem onSelect={() => openPromptInspector()}>
                                 <BugIcon /><span>{DBState.db.language === 'ko' ? '프롬프트 디버거' : 'Prompt Inspector'}</span>
@@ -1982,15 +2005,18 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                             {/each}
                         </ShDropdownMenuContent>
                     </ShDropdownMenu>
+                    {#if navigation !== 'gpt'}
                     <button
                         type="button"
+                        data-nu-attach={gemini ? 'gemini' : undefined}
                         title={language.postFile}
                         aria-label={language.postFile}
                         onclick={async () => { await attach(() => postChatFile(messageInput)) }}
                         class="shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor2 hover:text-textcolor hover:bg-primary/20 transition-colors cursor-pointer"
                     >
-                        <ImagePlusIcon size={18} />
+                        {#if gemini}<Plus size={21} />{:else}<ImagePlusIcon size={18} />{/if}
                     </button>
+                    {/if}
                 {:else}
                     <button type="button" onclick={(e) => {
                         DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message.push({
@@ -2016,12 +2042,12 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                     <AssistantButton compact />
                 {/if}
                 <textarea use:composerViewport class="text-input-area outline-hidden text-textcolor px-2 py-1.5 min-w-0 bg-transparent input-text text-base resize-none overflow-x-hidden max-w-full"
-                          class:flex-1={!multiline}
-                          class:basis-full={multiline}
-                          class:order-first={multiline}
+                          class:flex-1={!multiline && !gemini}
+                          class:basis-full={multiline || gemini}
+                          class:order-first={multiline || gemini}
                           class:overflow-y-auto={inputOverflow}
                           class:overflow-y-hidden={!inputOverflow}
-                          placeholder={willResend ? language.resendLastMessage : language.enterMessageToPersona(activePersonaName)}
+                          placeholder={willResend ? language.resendLastMessage : gemini ? language.newUi.askGemini : assistantLayout ? language.newUi.askAnything : language.enterMessageToPersona(activePersonaName)}
                           bind:value={messageInput}
                           bind:this={inputEle}
                           onkeydown={(e) => {
@@ -2071,6 +2097,13 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                 >
                     <Maximize2 size={18} />
                 </button>
+                {#if gemini && controls}
+                    <button type="button" class="nu-composer-model order-1" data-nu-model-button
+                        aria-haspopup="dialog" aria-expanded={controls.open} aria-label={language.newUi.changeModel}
+                        title={language.newUi.changeModel + ' · ' + controls.model} onclick={controls.toggle}>
+                        <span>{controls.model || language.model}</span><ChevronDownIcon size={16} />
+                    </button>
+                {/if}
 
                 {#if currentChatGenerating || currentChatPreparing || doingChatInputTranslate}
                     <!-- Spins while THIS chat's reply generates (0.8.5: other chats can
@@ -2090,6 +2123,8 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                     >
                         {#if willResend}
                             <RefreshCcwIcon size={18} />
+                        {:else if navigation === 'gpt'}
+                            <ArrowUpIcon size={22} />
                         {:else}
                             <Send size={18} />
                         {/if}
@@ -2129,6 +2164,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
 
             {#if fileInput.length > 0}
                 <div
+                    role="group" aria-label={language.postFile}
                     class="flex items-center ml-4 flex-wrap p-2 m-2 border-darkborderc border rounded-md {chatFileDragDepth > 0 ? chatFileDropOutlineClass : ''}"
                     ondragenter={handleChatFileDragEnter}
                     ondragover={handleChatFileDragOver}
@@ -2354,6 +2390,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
         role="dialog"
+        tabindex="-1"
         aria-modal="true"
         aria-label={language.chatInputExpandTitle}
         class="fixed inset-0 z-50 bg-bgcolor flex flex-col p-4"

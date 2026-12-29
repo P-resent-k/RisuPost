@@ -4,12 +4,13 @@
  */
 
 /** Which importer importFileByName hands a file to, by extension in any case (Card.PNG, X.CHARX). */
-export type ImportFileKind = 'character' | 'preset' | 'module'
+export type ImportFileKind = 'character' | 'preset' | 'module' | 'theme'
 
 export function importKindByName(name: string): ImportFileKind | null {
     const lower = name.toLowerCase()
     if (lower.endsWith('.charx') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png')) return 'character'
     if (lower.endsWith('.risupreset') || lower.endsWith('.risup')) return 'preset'
+    if (lower.endsWith('.risutheme')) return 'theme'
     if (lower.endsWith('risum')) return 'module'
     return null
 }

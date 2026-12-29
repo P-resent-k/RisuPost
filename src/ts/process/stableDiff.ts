@@ -1,3 +1,5 @@
+import { isNaiV5, preciseSupported, preciseParameters, precisePng, type PreciseInput } from '../postTools/artReference'
+import { maxCast, legacyCastLimit, portraitCaptions, supportsPortraits, type Portrait } from '../postTools/artCast'
 import { boundedNumber } from '../postTools/artDirection'
 import { replaceThoughtBlocks } from '../parser/thoughts'
 import { get } from "svelte/store"
@@ -149,13 +151,22 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
     if(db.sdProvider === 'novelai'){
         const dimensions = applyImageOrientation(db.NAIImgConfig.width, db.NAIImgConfig.height, options?.orientation)
 
-        genPrompt = genPrompt
+        const naiV5Model = isNaiV5(db.NAIImgModel)
+        const precise = preciseParameters(db.NAIImgModel, reference ? [] : options?.preciseReferences)
+        const hasCardReferences = precise.director_reference_images.length > 0
+        const sampler = naiV5Model && db.NAIImgConfig.sampler === 'ddim_v3' ? 'k_euler_ancestral' : db.NAIImgConfig.sampler
+        const scale = guidance ?? db.NAIImgConfig.scale
+        const naiPrompt = (prompt: string) => prompt
             .replaceAll('\\(', "♧")
             .replaceAll('\\)', "♤")
             .replaceAll('(','{')
             .replaceAll(')','}')
             .replaceAll('♧','(')
             .replaceAll('♤',')')
+        genPrompt = naiPrompt(genPrompt)
+        const cast = portraitCaptions(supportsPortraits(db.sdProvider, db.NAIImgModel)
+            ? options?.portraits?.map(p => ({ ...p, prompt: naiPrompt(p.prompt) })) : undefined,
+            naiV5Model ? maxCast : legacyCastLimit)
 
         let reqlist:any = {}
 
@@ -163,8 +174,15 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             body: {
                 "input": genPrompt,
                 "model": db.NAIImgModel,
+                ...(naiV5Model && { use_new_shared_trial: true }),
                 "parameters": {
-                    "params_version": 3,
+                    "params_version": naiV5Model ? 4 : 3,
+                    ...(naiV5Model && {
+                        image_format: 'png',
+                        characterPrompts: cast.positive.map(({char_caption, centers}, i) => ({
+                            prompt: char_caption, uc: cast.negative[i].char_caption, center: centers[0],
+                        })),
+                    }),
                     "add_original_image": true,
                     "cfg_rescale": db.NAIImgConfig.cfg_rescale,
                     "controlnet_strength": 1,
@@ -172,14 +190,14 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                     "n_samples": 1,
                     "width": dimensions.width,
                     "height": dimensions.height,
-                    "sampler": db.NAIImgConfig.sampler,
+                    sampler,
                     "steps": steps ?? db.NAIImgConfig.steps,
-                    "scale": guidance ?? db.NAIImgConfig.scale,
+                    "scale": naiV5Model ? Math.min(10, Math.max(0.1, scale ?? 5)) : scale,
                     "negative_prompt": neg,
                     "sm": db.NAIImgModel.includes('nai-diffusion-3') || db.NAIImgModel.includes('nai-diffusion-furry-3') || db.NAIImgModel.includes('nai-diffusion-2') ? db.NAIImgConfig.sm : undefined,
                     "sm_dyn": db.NAIImgModel.includes('nai-diffusion-3') || db.NAIImgModel.includes('nai-diffusion-furry-3') ? db.NAIImgConfig.sm_dyn : undefined,
                     "noise_schedule": db.NAIImgConfig.noise_schedule,
-                    "normalize_reference_strength_multiple":true,
+                    "normalize_reference_strength_multiple":naiV5Model ? undefined : true,
                     "ucPreset": 3,
                     "uncond_scale": 1,
                     "qualityToggle": false,
@@ -187,25 +205,25 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                     "legacy": false,
                     //add v4
                     "autoSmea": false,
-                    "use_coords": false,
+                    "use_coords": cast.coords,
                     "legacy_uc": db.NAIImgConfig.legacy_uc,
                     "v4_prompt":{
                         caption:{
                             base_caption:genPrompt,
-                            char_captions: []
+                            char_captions: cast.positive
                         },
-                        use_coords: false,
+                        use_coords: cast.coords,
                         use_order: true,
                     },
                     "v4_negative_prompt":{
                         caption:{
                             base_caption:neg,
-                            char_captions: []
+                            char_captions: cast.negative
                         },
                         legacy_uc: db.NAIImgConfig.legacy_uc,
                     },
-                    "reference_image_multiple" : [],
-                    "reference_strength_multiple" : [],
+                    "reference_image_multiple": naiV5Model ? undefined : [],
+                    "reference_strength_multiple": naiV5Model ? undefined : [],
                     //add reference image
                     "image": undefined, 
                     "strength": undefined,
@@ -213,14 +231,10 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                     //add additional parameters
                     "seed": seed ?? random(0, 2**32-1),
                     "extra_noise_seed": seed ?? random(0, 2**32-1),
-                    "prefer_brownian": true,
+                    "prefer_brownian": !naiV5Model || sampler === 'k_euler_ancestral',
                     "deliberate_euler_ancestral_bug": false,
                     "skip_cfg_above_sigma": null,
-                    //add character reference
-                    "director_reference_images": [],
-                    "director_reference_descriptions": [],
-                    "director_reference_information_extracted": [],
-                    "director_reference_strength_values": [],
+                    ...precise,
                 }
             },
             headers:{
@@ -243,8 +257,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
         // Add vibe reference_image_multiple if exists.
         // V5 models do not support Vibe Transfer — never attach encodings
         // saved from V4/V4.5 use (the stored vibe_data itself is kept).
-        const naiV5Model = db.NAIImgModel === 'nai-diffusion-5-full' || db.NAIImgModel === 'nai-diffusion-5-curated'
-        if(!reference && !naiV5Model && db.NAIImgConfig.reference_mode === 'vibe' && db.NAIImgConfig.vibe_data) {
+        if(!reference && !hasCardReferences && !naiV5Model && db.NAIImgConfig.reference_mode === 'vibe' && db.NAIImgConfig.vibe_data) {
             const vibeData = db.NAIImgConfig.vibe_data;
             // Determine which model to use based on vibe_model_selection or fallback to current model
             const modelKey = db.NAIImgConfig.vibe_model_selection || 
@@ -283,71 +296,17 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             }
         }
 
-        if(!reference && db.NAIImgConfig.reference_mode === 'character' &&
-            (db.NAIImgModel.includes('nai-diffusion-4-5-full') || db.NAIImgModel.includes('nai-diffusion-4-5-curated'))
-        ) {
-            let base64img = ''
-            if(!db.NAIImgConfig.character_image || db.NAIImgConfig.character_image === ''){
-                const charimg = currentChar.image;
-                const img = await readImage(charimg)
-                if (img) {
-                    base64img = Buffer.from(img).toString('base64')
-                }
-            }   
-            else{
-                base64img = db.NAIImgConfig.character_base64image;
-            }
-            
-            try {
-                const canvas = document.createElement('canvas');
-                const ctx = canvas.getContext('2d');
-                const imageObj = new Image();
-                
-                await new Promise<void>((resolve) => {
-                    imageObj.onload = () => resolve();
-                    imageObj.src = `data:image/png;base64,${base64img}`;
-                });
-                
-                canvas.width = 1472;
-                canvas.height = 1472;
-                
-                const scale = Math.min(1472 / imageObj.width, 1472 / imageObj.height);
-                const scaledWidth = Math.floor(imageObj.width * scale);
-                const scaledHeight = Math.floor(imageObj.height * scale);
-                
-                const x = (1472 - scaledWidth) / 2;
-                const y = (1472 - scaledHeight) / 2;
-                
-                ctx.fillStyle = 'black';
-                ctx.fillRect(0, 0, 1472, 1472);
-                
-                ctx.drawImage(imageObj, x, y, scaledWidth, scaledHeight);
-                
-                const blob = await new Promise<Blob>((resolve) => {
-                    canvas.toBlob(resolve, 'image/png');
-                });
-                
-                if (blob) {
-                    const arrayBuffer = await blob.arrayBuffer();
-                    base64img = Buffer.from(arrayBuffer).toString('base64');
-                }
-            } catch (error) {
-                console.warn('Image resize failed, using original:', error);
-            }
-            
-            if(base64img){
-                commonReq.body.parameters.director_reference_descriptions = [
-                    {
-                        caption: {
-                            base_caption: "character" + (db.NAIImgConfig.style_aware ? "&style" : ""),
-                            char_captions: []
-                        },
-                        legacy_uc: db.NAIImgConfig.legacy_uc,
-                    }
-                ]
-                commonReq.body.parameters.director_reference_images = [base64img]
-                commonReq.body.parameters.director_reference_information_extracted = [1]
-                commonReq.body.parameters.director_reference_strength_values = [1]
+        if (!reference && !hasCardReferences && db.NAIImgConfig.reference_mode === 'character' && preciseSupported(db.NAIImgModel)) {
+            const config = db.NAIImgConfig
+            const bytes = config.character_image && config.character_base64image
+                ? Buffer.from(config.character_base64image, 'base64')
+                : !config.character_image && currentChar?.image ? await readImage(currentChar.image) : null
+            if (bytes?.length) {
+                const png = await precisePng(new Blob([new Uint8Array(bytes)]), db.NAIImgModel, signal)
+                Object.assign(commonReq.body.parameters, preciseParameters(db.NAIImgModel, [{
+                    png, type: config.style_aware ? 'character&style' : 'character',
+                    strength: 1, fidelity: 1, sameOutfit: !!config.style_aware,
+                }]))
             }
         }
 
@@ -357,7 +316,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             reqlist.body.parameters.image = reference.png
             reqlist.body.parameters.strength = strength
             reqlist.body.parameters.noise = 0
-        } else if(db.NAII2I){
+        } else if(db.NAII2I && !hasCardReferences){
 
             let base64img = ''
             if(!db.NAIImgConfig.image || db.NAIImgConfig.image === ''){
@@ -1003,11 +962,13 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
 export type ImageOrientation = 'landscape' | 'portrait' | 'square'
 
 export interface ImageGenerationOptions {
+    portraits?: Portrait[]
     orientation?: ImageOrientation
     seed?: number
     steps?: number
     guidance?: number
     reference?: { png: string; strength: number }
+    preciseReferences?: PreciseInput[]
     signal?: AbortSignal
 }
 

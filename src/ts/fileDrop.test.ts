@@ -23,6 +23,15 @@ describe('classifyDroppedFiles', () => {
         expect(r.unsupported).toEqual([])
     })
 
+    it('routes theme extensions, inspected JSON and theme packages while retaining unrelated dispatch', () => {
+        const files = ['a.RISUTHEME','someone.json','b.json','themed.ZIP','music.zip','d.risup'].map(f)
+        const out = classifyDroppedFiles(files, { themes:new Set([files[2],files[3]]) })
+        expect(out.themes).toEqual([files[0],files[2],files[3]])
+        expect(out.characters).toEqual([files[1]])
+        expect(out.unsupported).toEqual([files[4]])
+        expect(out.presets).toEqual([files[5]])
+    })
+
     it('leaves other files out', () => {
         const r = classifyDroppedFiles([f('notes.txt'), f('plugin.js'), f('archive.zip'), f('noext'), f('bot.charx.part')])
         expect(r.characters).toEqual([])

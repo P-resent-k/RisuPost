@@ -1,6 +1,8 @@
 <script lang="ts">
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
     import './newui.css'
+    import './layouts.css'
+    import { normalizeNavigation } from 'src/ts/gui/newUiLayouts'
     import { onDestroy, onMount } from 'svelte'
     import { GlobeIcon, HomeIcon, PanelLeftIcon, SearchIcon, SettingsIcon, UsersIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
@@ -40,6 +42,9 @@
     const width = $derived(uiLayoutWidth(viewportWidth))
     const layout = $derived<'wide' | 'narrow' | 'phone'>(width < 720 ? 'phone' : width < 1024 ? 'narrow' : 'wide')
     const dockInspector = $derived(width >= 1280)
+    const navigation = $derived(normalizeNavigation(DBState.db.newUiNavigation))
+    const assistantHome = $derived((navigation === 'gemini' || navigation === 'gpt') && $selectedCharID < 0 && nuState.mobileTab === 'home')
+    const drawerAvailable = $derived(layout === 'narrow' || (layout === 'phone' && navigation !== 'standard' && ($selectedCharID >= 0 || assistantHome) && !$settingsOpen))
 
     let regionLink = $state('')
     let regionRequest = $state(0)
@@ -88,7 +93,7 @@
 
     $effect(() => { syncLayer('chat', $selectedCharID >= 0, () => deselectCharacter()) })
     $effect(() => { syncLayer('settings', $settingsOpen, () => { settingsOpen.set(false); SettingsMenuIndex.set(-1) }) })
-    $effect(() => { syncLayer('nav', layout !== 'wide' && nuState.navOpen, () => { nuState.navOpen = false }) })
+    $effect(() => { syncLayer('nav', drawerAvailable && nuState.navOpen, () => { nuState.navOpen = false }) })
     $effect(() => { syncLayer('palette', nuState.paletteOpen, () => { nuState.paletteOpen = false }) })
     $effect(() => { syncLayer('mobileChars', layout === 'phone' && nuState.mobileTab === 'characters',() => { nuState.mobileTab = 'home' }) })
     $effect(() => {
@@ -104,7 +109,7 @@
             if (nuState.mobileTab === 'realm') nuState.mobileTab = 'home'
         }
     })
-    $effect(() => { if (layout === 'wide') nuState.navOpen = false })
+    $effect(() => { if (!drawerAvailable) nuState.navOpen = false })
     // Yumi Provider's status window can be dragged while the plugin runs (yumiFloatingDrag.ts).
     const yumiRunning = $derived(yumi.active)
     $effect(() => { if (yumiRunning) return installYumiFloatingDrag() })
@@ -153,11 +158,11 @@
 
 <svelte:window bind:innerWidth={viewportWidth} onkeydowncapture={onKeydown} />
 
-<div class="nu-root" data-layout={layout}>
+<div class="nu-root" data-layout={layout} data-navigation={navigation}>
     <div class="nu-shell">
         {#if !regionOnly && layout === 'wide'}
             <Navigator />
-        {:else if !regionOnly && layout === 'narrow' && nuState.navOpen}
+        {:else if !regionOnly && drawerAvailable && nuState.navOpen}
             <button class="nu-scrim" aria-label={language.newUi.closePanel} onclick={() => nuState.navOpen = false}></button>
             <Navigator drawer onPick={() => nuState.navOpen = false} />
         {/if}
@@ -170,14 +175,14 @@
             <div class="nu-main">
                 {#if !regionOnly && layout !== 'wide'}
                     <header class="nu-topbar nu-chrome">
-                        {#if layout === 'narrow'}
+                        {#if layout === 'narrow' || assistantHome}
                             <button class="nu-btn nu-btn-icon" title={language.newUi.characters} aria-label={language.newUi.characters}
                                 aria-expanded={nuState.navOpen} onclick={() => nuState.navOpen = !nuState.navOpen}>
                                 <PanelLeftIcon size={18} />
                             </button>
                         {/if}
                         <div class="nu-topbar-title" style="padding-left:var(--nu-s-2)">
-                            <strong>{layout === 'phone' && nuState.mobileTab === 'characters' ? language.newUi.characters : ((layout === 'phone' && nuState.mobileTab === 'realm') || (layout !== 'phone' && nuState.realmOpen)) && realmMode.enabled ? language.newUi.realm : 'RisuPost'}</strong>
+                            <strong>{layout === 'phone' && nuState.mobileTab === 'characters' ? language.newUi.characters : realmShowing ? language.newUi.realm : navigation === 'gemini' ? 'Gemini' : navigation === 'gpt' ? 'ChatGPT' : 'RisuPost'}</strong>
                         </div>
                         <span class="nu-spacer"></span>
                         <AssistantButton compact={layout === 'phone'} />

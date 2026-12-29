@@ -18,6 +18,8 @@
     import SliderInput from "src/lib/UI/GUI/SliderInput.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import { setUiMode, uiMode } from "src/lib/NewUI/uiMode.svelte";
+    import { newUiLayouts, normalizeNavigation } from "src/ts/gui/newUiLayouts";
+    import { designs } from "src/lib/NewUI/themes/catalog";
     import { realmMode, setRealmEnabled } from "src/lib/NewUI/realmMode.svelte";
     import { UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PRESETS, UI_SCALE_STEP, setUiScale, uiScale } from "src/ts/gui/uiScale.svelte";
     import { plainDisplayState, setPlainDisplay } from "src/ts/gui/plainDisplay.svelte";
@@ -27,6 +29,7 @@
     import SegmentedControl from "src/lib/UI/GUI/SegmentedControl.svelte";
     import { notificationState, saveNotificationSettings } from "src/ts/notifications/center.svelte";
 
+    const layoutLanguage = $derived(DBState.db.language === 'ko' ? 'ko' : 'en')
     let genDetail = $state(notificationState.settings.generationDetail);
     $effect(() => {
         if (genDetail !== notificationState.settings.generationDetail) {
@@ -42,6 +45,20 @@
     <div class="flex flex-col gap-1">
         <CheckInput check={uiMode.current === 'new'} name={language.newUi.tryNewUi} onChange={(v) => setUiMode(v ? 'new' : 'classic')} />
         <span class="text-xs text-textcolor2">{language.newUi.tryNewUiDesc}</span>
+        {#if uiMode.current === 'new'}
+            <label class="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm text-textcolor">
+                {language.newUi.navigationLayout}
+                <select class="min-w-0 max-w-full rounded-md border border-darkborderc bg-bgcolor p-2 text-sm"
+                    data-nu-layout-picker
+                    bind:value={() => normalizeNavigation(DBState.db.newUiNavigation), (v) => DBState.db.newUiNavigation = normalizeNavigation(v)}>
+                    <option value="standard">{newUiLayouts.standard[layoutLanguage]}</option>
+                    {#each designs as design (design.id)}
+                        <option value={design.navigation}>{design[layoutLanguage].name.split(' · ')[0]} · {newUiLayouts[design.navigation][layoutLanguage]}</option>
+                    {/each}
+                </select>
+            </label>
+            <span class="text-xs text-textcolor2">{language.newUi.navigationLayoutDesc}</span>
+        {/if}
     </div>
     <div class="flex flex-col gap-1.5 pt-2 border-t border-darkborderc/60">
         <div class="flex items-center justify-between gap-2">

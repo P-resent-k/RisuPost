@@ -44,6 +44,57 @@ describe('illustration provider options', () => {
 })
 
 describe('one-shot studio controls', () => {
+  test('isolates NovelAI cast captions and sends matching positive and negative coordinates only for this request', async () => {
+    const config = { sdProvider:'novelai', NAIImgUrl:'https://example.invalid/', NAIImgModel:'nai-diffusion-4-5-full',
+      NAIImgConfig:{ width:832, height:1216, reference_mode:'none' } }
+    vi.mocked(getDatabase).mockReturnValue(config as any)
+    vi.mocked(globalFetch).mockResolvedValue({ok:true,data:new Uint8Array(),status:200,headers:{}})
+    const capture = () => (vi.mocked(globalFetch).mock.calls.at(-1)[1].body as any).parameters
+    for (const model of ['nai-diffusion-4-5-full', 'nai-diffusion-5-full']) {
+      config.NAIImgModel = model
+      await generateAIImage('coast', {} as any, 'rain', 'inlay', { portraits: [
+        { prompt: '(hair)', negative: 'hat', position: 'left' }, { prompt: 'coat', negative: '', position: 'right' },
+      ] })
+      expect(capture()).toMatchObject({
+        use_coords:true, v4_prompt:{ use_coords:true, caption:{base_caption:'coast', char_captions:[
+          {char_caption:'{hair}', centers:[{x:.2,y:.5}]}, {char_caption:'coat', centers:[{x:.8,y:.5}]},
+        ]}}, v4_negative_prompt:{ caption:{base_caption:'rain', char_captions:[
+          {char_caption:'hat', centers:[{x:.2,y:.5}]}, {char_caption:'', centers:[{x:.8,y:.5}]},
+        ]}},
+      })
+    }
+    await generateAIImage('coast', {} as any, '', 'inlay')
+    expect(capture()).toMatchObject({use_coords:false, v4_prompt:{caption:{char_captions:[]}}})
+  })
+
+  test.each(['nai-diffusion-5-full','nai-diffusion-5-curated'])('builds versioned V5 prompts and one-call references for %s', async (model) => {
+    const config = { sdProvider:'novelai',NAIImgUrl:'https://example.invalid/',NAIImgModel:model,
+      NAIImgConfig:{ width:832,height:1216,scale:12,sampler:'ddim_v3',reference_mode:'vibe',vibe_data:{encodings:{}} } }
+    vi.mocked(getDatabase).mockReturnValue(config as any)
+    vi.mocked(globalFetch).mockResolvedValue({ok:true,data:new Uint8Array(),status:200,headers:{}})
+    const capture = () => vi.mocked(globalFetch).mock.calls.at(-1)[1].body as any
+    await generateAIImage('night',{} as any,'blur','inlay',{
+      portraits:[{prompt:'(coat)',negative:'hat',position:'right'}],
+      preciseReferences:[{type:'character',strength:3.5,sameOutfit:true,fidelity:.8,png:'portrait'}],
+    })
+    expect(capture()).toMatchObject({ action:'generate',model,use_new_shared_trial:true,parameters:{
+      params_version:4,image_format:'png',n_samples:1,scale:10,sampler:'k_euler_ancestral',
+      characterPrompts:[{prompt:'{coat}',uc:'hat',center:{x:.8,y:.5}}],
+      director_reference_descriptions:[{caption:{base_caption:'character_mainoutfit'}}],
+      director_reference_images:['portrait'],director_reference_strength_values:[3.5],
+      director_reference_secondary_strength_values:[0],
+    }})
+    expect(JSON.stringify(capture())).not.toContain('reference_image_multiple')
+    await generateAIImage('new image',{} as any,'','inlay')
+    expect(capture().parameters.director_reference_images).toEqual([])
+    expect(capture().parameters.characterPrompts).toEqual([])
+    config.NAIImgModel = 'nai-diffusion-4-5-full'
+    config.NAIImgConfig.reference_mode = 'none'
+    await generateAIImage('old model',{} as any,'','inlay')
+    expect(capture().parameters.params_version).toBe(3)
+    expect(capture()).not.toHaveProperty('use_new_shared_trial')
+  })
+
   test('applies a square without exceeding the original area, and only uploads references on explicit calls', async () => {
     const config = { sdProvider: 'webui', sdSteps: 20, sdCFG: 8, webUiUrl: 'http://127.0.0.1:1234', sdConfig:{width:1024, height:640, enable_hr:true} }
     vi.mocked(getDatabase).mockReturnValue(config as any)

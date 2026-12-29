@@ -1,8 +1,8 @@
 <script lang="ts">
     import { Dialog } from 'bits-ui'
-    import { BotIcon, FileLock2Icon, ImageIcon, XIcon } from '@lucide/svelte'
+    import { BotIcon, FileLock2Icon, ImageIcon, PenToolIcon, XIcon } from '@lucide/svelte'
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
-    import { closeWarning, toolsBusy } from 'src/ts/postTools/activity'
+    import { closeWarning, panelBusy as toolsBusy } from 'src/ts/postTools/activity'
     import { openPostPanel, requestPostClose, closePostPanel, type PostPanel, type PostTab } from 'src/ts/postTools/panel'
     import RenderBoundary from '../UI/RenderGuard/RenderBoundary.svelte'
     import './postTools.css'
@@ -15,7 +15,7 @@
     const tab = $derived(initial.tab)
     const tool = $derived({
         assistant: { icon: BotIcon, label: ko ? 'AI 도우미' : 'AI assistant' },
-        illustration: { icon: ImageIcon, label: ko ? '삽화 스튜디오' : 'Illustration studio' },
+        illustration: { icon: PenToolIcon, label: ko ? '삽화 보관함' : 'Illustration gallery' },
         offline: { icon: FileLock2Icon, label: ko ? '파일로 이어가기' : 'Transfer by file' },
     }[tab])
     function pick(next: PostTab, prompt?: string) {
@@ -23,6 +23,22 @@
     }
     const error = $derived(ko ? '화면을 불러오지 못했습니다. 닫고 다시 열어 주세요.' : 'Could not load this view. Close and reopen to retry.')
 </script>
+
+{#snippet toolTabs()}
+    <div class="rp-switch" role="tablist" aria-label="PostTools">
+        {#each ([
+            { id: 'assistant', icon: BotIcon, label: ko ? 'AI 도우미' : 'Assistant' },
+            { id: 'illustration', icon: ImageIcon, label: ko ? '삽화' : 'Illustration' },
+            { id: 'offline', icon: FileLock2Icon, label: ko ? '이어가기' : 'Transfer' },
+        ] as const) as item}
+            {@const ItemIcon = item.icon}
+            <button type="button" role="tab" title={item.label} aria-label={item.label} aria-selected={tab === item.id}
+                disabled={$toolsBusy || (!ready && item.id !== 'assistant')} onclick={() => pick(item.id)}>
+                <ItemIcon size={15}/><span>{item.label}</span>
+            </button>
+        {/each}
+    </div>
+{/snippet}
 
 <Dialog.Root open={true} onOpenChange={open => { if (!open) requestPostClose() }}>
     <Dialog.Portal>
@@ -39,28 +55,10 @@
                         {[char.name, chat.name].filter(Boolean).join(' · ')}
                     </span>
                 {/if}
+                {#if tab === 'illustration'}{@render toolTabs()}{/if}
                 <button onclick={requestPostClose} class="rp-icon" aria-label={ko ? '닫기' : 'Close'}><XIcon size={19} /></button>
             </header>
-            <div class="flex items-center gap-1 px-3 py-1.5 border-b border-darkborderc/60 bg-darkbg/50 overflow-x-auto text-xs" role="tablist" aria-label="PostTools">
-                {#each ([
-                    { id: 'assistant', icon: BotIcon, label: ko ? 'AI 도우미' : 'Assistant' },
-                    { id: 'illustration', icon: ImageIcon, label: ko ? '삽화' : 'Illustration' },
-                    { id: 'offline', icon: FileLock2Icon, label: ko ? '이어가기' : 'Transfer' },
-                ] as const) as item}
-                    {@const ItemIcon = item.icon}
-                    <button
-                        type="button"
-                        role="tab"
-                        aria-selected={tab === item.id}
-                        disabled={$toolsBusy || (!ready && item.id !== 'assistant')}
-                        onclick={() => pick(item.id)}
-                        class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md shrink-0 transition-colors cursor-pointer disabled:opacity-45 {tab === item.id ? 'bg-primary text-white font-semibold' : 'text-textcolor2 hover:text-textcolor hover:bg-bgcolor/60'}"
-                    >
-                        <ItemIcon size={13} />
-                        <span>{item.label}</span>
-                    </button>
-                {/each}
-            </div>
+            {#if tab !== 'illustration'}{@render toolTabs()}{/if}
             {#if $closeWarning}
                 <div class="rp-hint rp-row" role="alert">
                     {#if tab === 'offline'}
@@ -101,7 +99,7 @@
                             {#await import('./Illustrations.svelte')}
                                 <p class="rp-muted" role="status">{ko ? '삽화 여는 중…' : 'Opening illustrations…'}</p>
                             {:then m}
-                                <m.default {char} {chat} {ko} turn={initial.turn} prompt={initial.prompt} />
+                                <m.default {char} {chat} {ko} turn={initial.turn} art={initial.art} />
                             {:catch}<p role="alert">{error}</p>{/await}
                         </RenderBoundary>
                     </section>

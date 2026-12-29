@@ -101,6 +101,7 @@ class MainActivity : Activity() {
     private lateinit var downloads: Downloads
     private lateinit var bridge: AppBridge
     private lateinit var root: FrameLayout
+    private lateinit var appLock: DeviceAppLock
     private var shellScript: ScriptHandler? = null
     private var loadedToken: String? = null
     private lateinit var statusPane: ScrollView
@@ -186,8 +187,28 @@ class MainActivity : Activity() {
             addView(statusPane, FrameLayout.LayoutParams(fill, fill))
         }
         webView = createWebView()
-        setContentView(root)
-        setUpSystemBars(root)
+        appLock = DeviceAppLock(this, root) { covered, state ->
+            val revealed = bridge.covered && !covered
+            bridge.covered = covered
+            if (covered) {
+                backPending = false
+                backSerial++
+            }
+            if (revealed && started) {
+                if (DeviceAppLock.enabled(this)) bridge.clearLastReply()
+                render()
+                bridge.notifyIncoming()
+            }
+            if (loadedPort != 0 && !destroyed) {
+                webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('risupost-app-lock',{detail:$state}))", null)
+            }
+        }
+        bridge.onAppLock = { command ->
+            val url = webView.url?.let { Uri.parse(it) }
+            if (url != null && isLocal(url) && url.port == loadedPort && !destroyed) appLock.command(command)
+        }
+        setContentView(appLock.host)
+        setUpSystemBars(appLock.host)
 
         if (savedInstanceState == null) bridge.receive(intent)
     }
@@ -244,6 +265,7 @@ class MainActivity : Activity() {
                     callback: ValueCallback<Array<Uri>>,
                     params: FileChooserParams,
                 ): Boolean {
+                    if (bridge.covered) { callback.onReceiveValue(null); return true }
                     fileCallback?.onReceiveValue(null)
                     fileCallback = callback
                     fileMultiple = params.mode == FileChooserParams.MODE_OPEN_MULTIPLE
@@ -401,6 +423,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        appLock.pause()
         AppUpdater.paused(this)
         bridge.inFront = false
         resumed = false
@@ -476,6 +499,7 @@ class MainActivity : Activity() {
         super.onResume()
         bridge.inFront = true
         resumed = true
+        appLock.resume()
         AppUpdater.resumed(this, pageBusy)
         resumeTimers()
         checkHealth()
@@ -707,6 +731,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         started = false
+        appLock.stop()
         visibleActivities = (visibleActivities - 1).coerceAtLeast(0)
         ui.removeCallbacks(startTimedOut)
         ServerService.setScreenVisible(visibleActivities > 0)
@@ -755,6 +780,8 @@ class MainActivity : Activity() {
         ui.removeCallbacksAndMessages(null)
         ServerService.removeListener(onServerState)
         bridge.onBusy = null
+        bridge.onAppLock = null
+        appLock.destroy()
         ServerService.clearReplyProgress()
         try {
             webView.resumeTimers()
@@ -768,7 +795,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
-        if (gaveUp || destroyed) return
+        if (gaveUp || destroyed || (bridge.covered && loadedPort == 0)) return
         ui.removeCallbacks(startTimedOut)
         when (ServerService.state) {
             ServerService.State.READY -> {
@@ -812,6 +839,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == DeviceAppLock.CONFIRM_DEVICE) {
+            appLock.credentialResult(resultCode)
+            return
+        }
         if (requestCode == Downloads.REQUEST_SAVE) {
             downloads.onSaveResult(resultCode, data)
             return
@@ -840,7 +871,7 @@ class MainActivity : Activity() {
      */
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (backPending || loadedPort == 0 || webView.visibility != View.VISIBLE) {
+        if (bridge.covered || backPending || loadedPort == 0 || webView.visibility != View.VISIBLE) {
             // A second press while the page has not answered, or no page yet.
             backPending = false
             backSerial++

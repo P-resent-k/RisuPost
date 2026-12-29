@@ -1,0 +1,33 @@
+/* Keep the native New UI shell, including in clients without data-navigation.
+   Message styling, illustrations, colors and fonts still come from the design. */
+:where(html:not(.rp-reading-amoled, .rp-reading-sepia)) .nu-root:is([data-navigation="standard"],:not([data-navigation])) {
+  --nu-nav-w: 272px;
+  --nu-inspector-w: 328px;
+  .nu-nav:not(.nu-nav-rail, .nu-nav-channels) {
+    display: flex; flex-direction: column; width: var(--nu-nav-w);
+    > .nu-list {
+      display: flex; flex-direction: column; flex-shrink: 0;
+      background: transparent; margin: 0; gap: 0; padding: 0 var(--nu-s-2);
+      max-height: 40%; overflow-y: auto;
+    }
+    > .nu-list > .nu-row {
+      flex-direction: row; gap: var(--nu-s-2); justify-content: flex-start;
+      padding: var(--nu-s-1) var(--nu-s-2); min-height: var(--nu-row);
+      font-size: var(--nu-text-sm); line-height: var(--nu-lh-sm);
+    }
+    > .nu-list > .nu-row > svg { width: 16px; height: 16px; }
+    .nu-nav-foot .nu-spacer { flex: 1; }
+  }
+  .nu-chat-topbar .nu-topbar-title { flex-direction: column; align-items: flex-start; gap: 0; }
+  .nu-chat-topbar .nu-topbar-title > strong { padding: 0; border: 0; font-size: var(--nu-text-md); }
+  .nu-chat-topbar .nu-chat-switch { font-size: var(--nu-text-xs); font-weight: 400; }
+  .nu-chat-topbar .nu-chat-switch::before { content: none; }
+  .nu-chat-topbar > .nu-avatar { display: inline-flex; width: 28px; height: 28px; }
+  .nu-page .nu-recent-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%,220px),1fr)); gap: 6px var(--nu-s-4);
+  }
+  .nu-page .nu-recent-grid .nu-row-main { flex-direction: column; align-items: stretch; gap: 2px; }
+  @media (pointer: coarse) and (max-width: 430px) {
+    .nu-chat-topbar > .nu-avatar { display: none; }
+  }
+}

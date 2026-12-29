@@ -1,11 +1,15 @@
 import { derived, writable } from 'svelte/store'
+import { artworkBusy } from './artActivity'
 import type { PostTab } from './panel'
 
 /** More than one tool may be open, and an image save can run inside a
  * generation. Only the final release may let the phone go idle. */
 const running = writable(new Map<symbol, PostTab>())
 export const activeTools = derived(running, tasks => new Set(tasks.values()))
-export const toolsBusy = derived(running, tasks => tasks.size > 0)
+export const panelBusy = derived(running, tasks => tasks.size > 0)
+// A chat-initiated draw should keep the device awake but never trap an
+// unrelated dialog in its close confirmation.
+export const toolsBusy = derived([panelBusy, artworkBusy], ([panel, drawing]) => panel || drawing)
 export const closeWarning = writable(false)
 
 export function beginTool(tab: PostTab, signal?: AbortSignal) {

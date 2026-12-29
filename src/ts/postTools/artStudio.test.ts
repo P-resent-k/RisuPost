@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { artPrompt, gallery, normalizeLook, saveIllustration } from './illustrations'
 import { direction, maxCast, replaceTags } from './artDirection'
-import { artPresets, embeddedScenes, findArt, maxPresets, presetFile, readPresetFile, variationSeed } from './artStudio'
+import { artPresets, embeddedScenes, findArt, maxLookBytes, maxPresets, presetFile, readPresetFile, variationSeed } from './artStudio'
 import type { Chat } from '../storage/databaseTypes'
 
 describe('illustration studio', () => {
@@ -24,7 +24,7 @@ describe('illustration studio', () => {
         expect(replaceTags('a, A, a*, abc', 'a* => $1\nA => B')).toBe('B, B, $1, abc')
     })
     it('keeps presets bounded, portable, and independent of prompt, seed, images and credentials', () => {
-        const source = { ...normalizeLook(), characters: Array(20).fill({ name: 'A', enabled: true, description: 'x'.repeat(512) }),
+        const source = { ...normalizeLook(), characters: Array(maxCast+1).fill({ name: 'A', enabled: true, description: 'x'.repeat(512) }),
             extra: 'sky', secret: 'no', seed: 170, scene: 'chat log', ref: 'picture bytes', steps: 24, orientation: 'square' as const }
         const file = presetFile('one', source)
         expect(file).not.toMatch(/secret|picture bytes|chat log|170/)
@@ -38,7 +38,7 @@ describe('illustration studio', () => {
         expect(p.look.characters[0].name).toBe('A')
         expect(readPresetFile('{broken')).toBeUndefined()
         expect(readPresetFile('{"version":1}')).toBeUndefined()
-        expect(readPresetFile(file + ' '.repeat(64000))).toBeUndefined()
+        expect(readPresetFile(file + ' '.repeat(maxLookBytes))).toBeUndefined()
         expect(artPresets([p,p,null])).toHaveLength(1)
         expect(artPresets(Array.from({length:50},(_,i) => ({name:String(i),look:{}})))).toHaveLength(maxPresets)
         expect(direction({ steps: 10.1, guidance: Infinity, light: 'invalid' })).toMatchObject({steps:undefined, guidance:undefined, light:'auto'})
@@ -47,7 +47,7 @@ describe('illustration studio', () => {
         const chat = {message: Array.from({length: 16}, (_,i) => ({
             chatId: 'm'+i, data: i === 9 ? 'no tags' : '{{image_prompt::image '+i+'}}', role: 'char', disabled: i === 10, isComment: i===11,
         })), toolHiddenTurns: ['m12'] } as Chat
-        chat.message[13].data = '<illustration>sun</illustration> {{asset_prompt::moon}} {{asset_prompt::moon}}'
+        chat.message[13].data = '<think>{{image_prompt::private}}</think><script><illustration>ignored</illustration></script><illustration>sun</illustration> {{asset_prompt::moon}} {{asset_prompt::moon}}'
         let id = 0
         const rows = embeddedScenes(chat,13,() => String(++id))
         expect(rows.map(i=>i.at)).toEqual([5,6,7,8,13,13])

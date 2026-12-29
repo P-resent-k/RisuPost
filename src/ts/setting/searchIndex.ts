@@ -151,6 +151,7 @@ function routeLabel(route: SettingsRouteValue): string {
         case SettingsRoute.PromptPreset: return language.promptPresetMenu;
         case SettingsRoute.RemoteAccess: return language.remoteAccess;
         case SettingsRoute.System: return language.system;
+        case SettingsRoute.AppShell: return language.appShell.title;
         case SettingsRoute.InlayImageGallery: return language.playground.inlayImageGallery;
         default: return '';
     }
@@ -248,6 +249,7 @@ export function searchSettings(rawQuery: string, ctx: SettingContext): SettingSe
     }
 
     for (const entry of searchManifestEntries) {
+        if (entry.visible && !entry.visible()) continue;
         const label = entry.label();
         const help = entry.help?.();
         // Manifest entries carry no labelKey to resolve in English — their

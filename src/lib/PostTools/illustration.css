@@ -1,0 +1,89 @@
+/* The dialog and settings share the same editing surfaces. Keep every
+   rule under an illustration root so other tools and chat CSS stay local. */
+.rp-tools.rp-tool-illustration, .art-settings {
+    --surface: var(--risu-theme-bgcolor);
+    --base: var(--risu-theme-darkbg);
+    --ink: var(--risu-theme-textcolor);
+    --soft: color-mix(in srgb, var(--risu-theme-textcolor2) 65%, var(--ink));
+    --art-paper: color-mix(in srgb, var(--surface) 94%, var(--ink));
+    --edge: color-mix(in srgb, var(--ink) 14%, transparent);
+    --accent: var(--risu-theme-primary);
+    --accent-ink: color-mix(in srgb, var(--accent) 60%, var(--ink));
+    --art-on: var(--risu-theme-primary-foreground, white);
+    --tint: color-mix(in srgb, var(--accent) 14%, transparent);
+    --hover: color-mix(in srgb, var(--ink) 7%, transparent);
+    --bad: color-mix(in srgb, var(--risu-theme-draculared, #d3444a) 72%, var(--ink));
+    --art-good: color-mix(in srgb, var(--risu-theme-success, #269b72) 70%, var(--ink));
+    --art-shadow: #0002;
+    color-scheme: dark;
+}
+.rp-tools.rp-tool-illustration[data-theme="light"], .art-settings[data-theme="light"] {
+    --art-paper: var(--risu-theme-bgcolor);
+    --art-shadow: #0001;
+    color-scheme: light;
+}
+.art-ui { color: var(--ink); font: 14px/1.5 system-ui, "Segoe UI", "Malgun Gothic", sans-serif; word-break: keep-all; overflow-wrap: anywhere; min-width: 0; scrollbar-width: thin; scrollbar-color: var(--edge) transparent }
+.art-ui *, .art-ui *::before, .art-ui *::after { box-sizing: border-box }
+.art-ui :where(button,input,textarea,select) {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    font: inherit; color: var(--ink); border: 1px solid var(--edge); min-width: 0;
+    border-radius: 9px; padding: 8px 11px; background: var(--art-paper);
+}
+.art-ui :where(input,textarea,select) { width: 100%; max-width: 100%; line-height: 1.45; color: var(--ink) }
+.art-ui :where(select) { appearance: auto; cursor: pointer }
+.art-ui :where(textarea) { display: block; min-height: 64px; resize: vertical; line-height: 1.7 }
+.art-ui :where(button) { cursor: pointer; font-weight: 550; font-size: 13px; line-height: 1.4; min-height: 36px }
+.art-ui :where(button,select) { transition: color .14s, background-color .14s, border-color .14s }
+.art-ui :where(input[type=checkbox],input[type=range]) { accent-color: var(--accent); width: auto }
+.art-ui :where(input[type=checkbox]) { appearance: auto; width: 15px; height: 15px; padding: 0; flex: none; cursor: pointer }
+.art-ui :where(label) { display: grid; gap: 6px; font-weight: 500; color: var(--soft); font-size: 13px; min-width: 0 }
+.art-ui :where(label) :is(input, textarea, select) { color: var(--ink); font-weight: 400; font-size: 14px }
+.art-ui input::placeholder, .art-ui textarea::placeholder { color: color-mix(in srgb, var(--soft) 75%, transparent) }
+.art-ui :where(input, textarea, select, button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.art-ui fieldset { border: 0; margin: 0; min-width: 0; padding: 0 }
+.art-ui :is(h3,h4,p) { margin: 0 }
+.art-ui h3 { font-size: 16px; font-weight: 650; letter-spacing: -.02em }
+.art-ui h4 { font-size: 14px; font-weight: 600 }
+.art-ui svg { flex: none }
+.art-ui button:disabled { opacity: .44; cursor: default }
+.art-ui button:not(:disabled):hover { background-color: var(--hover) }
+.art-ui [hidden] { display: none !important }
+.art-ui button.solid, .art-ui button.solid:not(:disabled):hover { background: var(--accent); color: var(--art-on); border: 1px solid transparent; font-weight: 700 }
+.art-ui button.solid:not(:disabled):hover { filter: brightness(1.08) }
+.art-ui button.ghost, .art-ui button.link, .art-ui button.ico { background: transparent; border-color: transparent; color: var(--soft); padding: 5px 7px; min-height: 32px }
+.art-ui button.link { color: var(--accent-ink) }
+.art-ui button.ico { min-width: 32px; flex: none }
+.art-ui button.danger, .art-ui .bad { color: var(--bad) }
+.art-ui button.pick, .art-ui button.pick:not(:disabled):hover { color: var(--accent-ink); background: var(--tint); border-color: color-mix(in srgb, var(--accent) 60%, transparent) }
+.art-ui .vflow { display: flex; flex-direction: column; gap: 16px; min-width: 0 }
+.art-ui .compact-flow { display: flex; flex-direction: column; gap: 10px; min-width: 0 }
+.art-ui .line { display: flex; gap: 8px; align-items: center; min-width: 0; flex-wrap: wrap }
+.art-ui .line > :where(input,select) { width: auto }
+.art-ui .spread { justify-content: space-between }
+.art-ui .flexible { flex: 1 1 100px; min-width: 0 }
+.art-ui .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
+.art-ui .sub { color: var(--soft); font-size: 12px; line-height: 1.65; font-weight: 400 }
+.art-ui .num { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--soft) }
+.art-ui .toggle { display: inline-flex; align-items: center; gap: 7px; cursor: pointer }
+.art-ui .scroll { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin }
+.art-ui .fold { border-top: 1px solid var(--edge) }
+.art-ui .fold > summary {
+    cursor: pointer; color: var(--ink); padding: 13px 0; display: flex; align-items: center;
+    gap: 8px; list-style: none; font-size: 13px; font-weight: 550;
+}
+.art-ui .fold > summary::-webkit-details-marker { display: none }
+.art-ui .fold > summary::after { content:''; flex: none; margin: 0 5px 3px auto; border: solid var(--soft); border-width: 0 1.5px 1.5px 0; width: 7px; height: 7px; transform: rotate(45deg) }
+.art-ui .fold[open] > summary::after { transform: rotate(225deg); margin-bottom: -3px }
+.art-ui .fold[open] { padding-bottom: 16px }
+.art-ui .callout { border-radius: 9px; padding: 10px 12px; font-size: 13px; line-height: 1.6; color: var(--accent-ink); background: var(--tint) }
+.art-ui .choice { display: flex; gap: 3px; border-radius: 10px; padding: 3px; background: var(--base); border: 1px solid var(--edge) }
+.art-ui .choice button { border: 0; background: transparent; color: var(--soft); flex: 1; padding: 6px; min-height: 32px; font-size: 12px; border-radius: 7px }
+.art-ui .choice button[aria-pressed=true] { background: var(--art-paper); color: var(--accent-ink); font-weight: 650; box-shadow: 0 1px 4px var(--art-shadow) }
+.art-ui .empty { display: flex; flex-direction: column; gap: 12px; padding: 48px 12px; text-align: center; align-items: center }
+.art-ui .empty > svg { color: var(--accent-ink); stroke-width: 1.4 }
+@media (max-width: 650px) {
+    .art-ui :is(input,select,textarea):not([type=checkbox]) { font-size: 16px }
+    .art-ui button:is(.ghost,.link,.ico), .art-ui .choice button { min-height: 38px }
+    .art-ui .pair { gap: 8px }
+}
+@media (prefers-reduced-motion: reduce) { .art-ui * { transition: none } }

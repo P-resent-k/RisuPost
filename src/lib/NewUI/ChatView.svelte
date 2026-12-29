@@ -1,6 +1,6 @@
 <script lang="ts">
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
-    import { ArrowLeftIcon, ArrowLeftRightIcon, BotIcon, ChevronDownIcon, PanelLeftIcon, PanelRightIcon, SearchIcon, BookOpenIcon } from '@lucide/svelte'
+    import { ArrowLeftIcon, ArrowLeftRightIcon, BotIcon, ChevronDownIcon, HashIcon, PanelLeftIcon, PanelRightIcon, SearchIcon, BookOpenIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
     import { deselectCharacter } from 'src/ts/characters'
@@ -17,15 +17,24 @@
     import { chatPromptName, chatPersonaName } from './data.svelte'
     import { getModelInfo } from 'src/ts/model/modellist'
     import { LEGACY_SLOT } from 'src/ts/preset/types'
+    import { setContext } from 'svelte'
+    import { normalizeNavigation } from 'src/ts/gui/newUiLayouts'
+    import { composerContext, type ComposerControls } from './layouts/composer'
+    import WorkspaceBar from './layouts/WorkspaceBar.svelte'
 
     interface Props {
         layout: 'wide' | 'narrow' | 'phone'
         /** Window is wide enough to keep the chat panel docked. */
         dockInspector: boolean
     }
-    let { layout, dockInspector }: Props = $props()
+    let { layout, dockInspector: canDock }: Props = $props()
 
     const chara = $derived(DBState.db.characters[$selectedCharID])
+    const mode = $derived(normalizeNavigation(DBState.db.newUiNavigation))
+    const channels = $derived(mode === 'channels')
+    // History is already present on the left in these layouts. Open the
+    // inspector on demand without overwriting the user's saved dock preference.
+    const dockInspector = $derived(canDock && (mode === 'standard' || channels))
     const chat = $derived(chara?.chats?.[chara.chatPage])
     const activeStackModel = $derived.by(() => {
         const lock = DBState.db.nodeOnlyModelModeLock ?? 'none'
@@ -77,13 +86,22 @@
             writePref('inspector', nuState.inspectorOpen ? 'open' : 'closed')
         } else floatingOpen = !floatingOpen
     }
-    // "Change model" popup (0.8.3): hangs under its button; a sheet on phones.
-    let modelAnchor = $state<{ top: number, right: number } | null>(null)
+    // Keep the popup in the chat column for both header and composer anchors.
+    let modelAnchor = $state<{ top?: number, bottom?: number, right: number } | null>(null)
     let modelOpen = $state(false)
+    setContext<ComposerControls>(composerContext, {
+        get model() { return activeStackModel },
+        get open() { return modelOpen },
+        toggle: toggleModel,
+    })
     function toggleModel(e: MouseEvent) {
         if (!modelOpen) {
             const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-            modelAnchor = { top: Math.round(r.bottom + 4), right: Math.max(8, Math.round(window.innerWidth - r.right)) }
+            const edge = mode === 'gpt' ? r.left + 420 : r.right
+            const right = Math.max(8, Math.min(window.innerWidth - 428, Math.round(window.innerWidth - edge)))
+            modelAnchor = r.top > window.innerHeight / 2
+                ? { bottom: Math.round(window.innerHeight - r.top + 4), right }
+                : { top: Math.round(r.bottom + 4), right }
         }
         modelOpen = !modelOpen
     }
@@ -118,19 +136,27 @@
                 </div>
             </div>
         {:else}
+            {#if mode !== 'standard' && mode !== 'channels'}
+                <WorkspaceBar {mode} {layout} {openPanel} {togglePanel} {inspectorVisible} {toggleModel} {modelOpen}
+                    model={activeStackModel} preset={activeStackPreset} {openYumi} />
+            {:else}
             <header class="nu-topbar nu-chrome nu-chat-topbar" class:has-proxy={yumi.active}>
-                {#if layout === 'phone'}
+                {#if layout === 'phone' && !channels}
                     <button class="nu-btn nu-btn-icon" title={language.newUi.back} aria-label={language.newUi.back} onclick={() => deselectCharacter()}>
                         <ArrowLeftIcon size={18} />
                     </button>
-                {:else if layout === 'narrow'}
+                {:else if layout !== 'wide'}
                     <button class="nu-btn nu-btn-icon" title={language.newUi.characters} aria-label={language.newUi.characters} aria-expanded={nuState.navOpen}
                         onclick={() => nuState.navOpen = !nuState.navOpen}>
                         <PanelLeftIcon size={18} />
                     </button>
                 {/if}
                 {#if chara}
-                    <Avatar image={chara.image} name={chara.name} />
+                    {#if channels}
+                        <HashIcon size={22} aria-hidden="true" class="nu-channel-hash" />
+                    {:else}
+                        <Avatar image={chara.image} name={chara.name} />
+                    {/if}
                     <div class="nu-topbar-title">
                         <strong title={chara.name}>{chara.name}</strong>
                         <button class="nu-chat-switch" onclick={() => openPanel('chats')} title={language.newUi.switchChat}>
@@ -187,6 +213,7 @@
                     <PanelRightIcon size={18} />
                 </button>
             </header>
+            {/if}
             <div class="nu-chat-host">
                 <RenderBoundary where="chat-screen" autoRetry={2} resetKey={shownKey}><ChatScreen /></RenderBoundary>
             </div>

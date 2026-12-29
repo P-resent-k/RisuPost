@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -37,7 +38,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Opening .charx/.risum/.risup files (AppBridge.receive). File
+            <!-- Opening .charx/.risum/.risup/.risutheme files (AppBridge.receive). File
                  managers usually report them as application/octet-stream or,
                  for .charx (a zip), application/zip. -->
             <intent-filter>
@@ -71,6 +72,14 @@
                 <data android:pathPattern=".*\\..*\\.RISUM" />
                 <data android:pathPattern=".*\\.Risum" />
                 <data android:pathPattern=".*\\..*\\.Risum" />
+                <data android:pathPattern=".*\\.risutheme" />
+                <data android:pathPattern=".*\\..*\\.risutheme" />
+                <data android:pathPattern=".*\\.RISUTHEME" />
+                <data android:pathPattern=".*\\..*\\.RISUTHEME" />
+                <data android:pathPattern=".*\\.Risutheme" />
+                <data android:pathPattern=".*\\..*\\.Risutheme" />
+                <data android:pathPattern=".*\\.RisuTheme" />
+                <data android:pathPattern=".*\\..*\\.RisuTheme" />
                 <data android:pathPattern=".*\\.risup" />
                 <data android:pathPattern=".*\\..*\\.risup" />
                 <data android:pathPattern=".*\\.RISUP" />
@@ -79,6 +88,7 @@
                 <data android:pathPattern=".*\\..*\\.Risup" />
                 <data android:pathAdvancedPattern=".*\\.[cC][hH][aA][rR][xX]" />
                 <data android:pathAdvancedPattern=".*\\.[rR][iI][sS][uU][mMpP]" />
+                <data android:pathAdvancedPattern=".*\\.[rR][iI][sS][uU][tT][hH][eE][mM][eE]" />
             </intent-filter>
             <!-- Sharing; a PNG only means something as a character card, so
                  PNGs are a share target only, never "open with". -->

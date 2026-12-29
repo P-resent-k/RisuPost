@@ -1,12 +1,14 @@
+import { appearance, castCards } from './artCast'
 import { hiddenTurns } from './hiddenTurns'
 import type { Illustration, IllustrationLook } from './illustrations'
 import { artId, imageSeed, normalizeLook } from './illustrations'
-import { sourceOf } from './sceneSources'
+import { sourceOf, withoutHiddenBlocks } from './sceneSources'
 import type { Chat } from '../storage/databaseTypes'
 import { maxScenes, type Scene } from './storyboard'
 
 export type ArtPreset = { name: string; look: IllustrationLook }
 export const maxPresets = 24
+export const maxLookBytes = 1024 * 1024
 const field = (x: unknown, n: number) => typeof x === 'string' ? x.slice(0, n) : ''
 
 export function artPresets(value: unknown): ArtPreset[] {
@@ -26,7 +28,8 @@ export function presetFile(name: string, look: IllustrationLook) {
     return JSON.stringify({ format: 'risupost-art-look', version: 1, name: field(name, 60).trim(), look: normalizeLook(look) }, null, 2)
 }
 export function readPresetFile(raw: string) {
-    if (raw.length > 64000) return
+    // A full V5 roster may include 22 prompts and six outfits per actor.
+    if (raw.length > maxLookBytes) return
     try {
         const doc = JSON.parse(raw)
         if (doc?.format !== 'risupost-art-look' || doc.version !== 1 || Array.isArray(doc.look)) return
@@ -38,7 +41,8 @@ export function findArt(items: Illustration[], term: string, filter: 'all' | 'fa
     const needle = term.trim().toLowerCase()
     return items.filter(i => {
         if (filter === 'fav' && !i.favorite || filter === 'attached' && !i.attached || filter === 'loose' && i.attached) return false
-        return !needle || [i.scene, i.provider, i.cast, i.style, i.extra, i.seed, i.caption].some(s =>
+        return !needle || [i.scene, i.provider, i.cast, i.style, i.extra, i.subTags, i.auxiliaryTags, i.negative, i.seed, i.caption, ...castCards(i.characters).filter(c => c.enabled).flatMap(c =>
+            [c.name, c.aliases, appearance(c), c.outfits.find(o => o.id === c.outfit)?.name])].some(s =>
             (typeof s === 'string' || typeof s === 'number') && String(s).toLowerCase().includes(needle))
     })
 }
@@ -63,7 +67,7 @@ export function embeddedScenes(chat: Chat, end: number, uuid: () => string): Sce
         const row = chat.message[at]
         if (row?.disabled === 'allBefore') break
         if (!row?.chatId || excluded.has(row.chatId) || row.disabled || row.isComment || typeof row.data !== 'string') continue
-        const text = row.data.slice(-32000)
+        const text = withoutHiddenBlocks(row.data).slice(-32000)
         let first = true
         for (const m of text.matchAll(/\{\{(?:image_prompt|asset_prompt|illustration)::([^{}]{1,4000})\}\}|<(image_prompt|illustration|scene_prompt)>([^<>]{1,4000})<\/\2>/gi)) {
             const scene = (m[1] ?? m[3]).trim()

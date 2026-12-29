@@ -13,8 +13,8 @@
     import { nuState, syncLayer, writePref } from './nav.svelte'
 
     interface Props {
-        /** Top-right corner the popup hangs from (desktop); ignored as a sheet. */
-        anchor: { top: number, right: number } | null
+        /** Desktop header popups open below the trigger, composer popups above it. */
+        anchor: { top?: number, bottom?: number, right: number } | null
         sheet: boolean
         onClose: () => void
     }
@@ -59,7 +59,10 @@
 <button class="nu-popup-scrim" class:nu-popup-scrim-dim={sheet} aria-label={t.closePanel} tabindex="-1" onclick={onClose}></button>
 <div class="nu-popup nu-chrome" class:nu-popup-sheet={sheet} role="dialog" aria-modal="true" aria-label={t.changeModel} tabindex="-1"
     bind:this={panel} onkeydown={onKey} data-nu-model-popup
-    style={!sheet && anchor ? `top:${anchor.top}px;right:${anchor.right}px` : undefined}>
+    style:top={!sheet && anchor?.top != null ? anchor.top + 'px' : undefined}
+    style:bottom={!sheet && anchor?.bottom != null ? anchor.bottom + 'px' : undefined}
+    style:right={!sheet && anchor ? anchor.right + 'px' : undefined}
+    style:max-height={!sheet && anchor ? `min(75vh, 640px, calc(100dvh - ${(anchor.top ?? anchor.bottom ?? 0) + 8}px))` : undefined}>
     <div class="nu-popup-head">
         <strong>{t.changeModel}</strong>
         <span class="nu-spacer"></span>

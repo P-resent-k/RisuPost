@@ -49,7 +49,7 @@ function indexPassages(rows: Passage[]): IndexedPassage[] {
     }))
 }
 const topics: Passage[] = [
-    { title: 'RisuPost', section: 'Illustrations · 삽화', en: true, text: 'Chat menu or message menu → Illustrate. Configure an image provider in settings. Enter a prompt or ask the auxiliary model to describe the scene, review, then generate. Chat illustrations are stored separately from dialogue.' },
+    { title: 'RisuPost', section: 'Illustrations · 삽화', en: true, text: 'Choose a provider in Illustration settings. Select a single image or comic, set tags and cast, then press the picture icon on a message or right-click it and choose Generate illustration or Generate comic. Choose automatic framing and one to six panels or set a narrower range. Automatic illustration is optional for each chat. NovelAI prepares descriptions and needs a click per image. Open Illustration gallery in the chat menu to manage images or edit balloons without regenerating the art.' },
     { title: 'RisuPost', section: 'Assistant · AI 도우미', en: true, text: 'Open the assistant from Home or the chat menu. Turn on only the data needed under context. You can search settings, explain the app, draft a reply, plan changes, create a character or persona, add lore and bookmark messages. Review changes and apply selected proposals. Undo is available in this panel until you leave. No access to credentials, script execution or file deletion.' },
     { title: 'RisuPost', section: '긴 대화 · 성능 · Performance', en: false, text: '긴 채팅에서 화면이 느릴 때 처음 표시할 메시지 수와 추가 로딩 개수를 줄이고 스트리밍 표시 최적화를 사용하세요. 성능은 메모리 모드, 채팅 렌더링, 플러그인, 모듈의 스크립트와 에셋에도 영향을 받습니다. 대화 기록을 지울 필요는 없습니다.' },
 ]

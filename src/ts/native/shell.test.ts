@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { appShellKind, startAppShell } from './shell'
+import { appShellKind, requestAppLock, startAppShell } from './shell'
 import { appUpdateSupported } from './appUpdate.svelte'
 
 vi.mock('../globalApi.svelte', () => ({ forageStorage: { createAuth: async () => 'test' } }))
@@ -29,4 +29,22 @@ it('keeps the previous desktop, iOS and browser detection paths', () => {
     expect(appUpdateSupported()).toBe(true)
     vi.stubGlobal('webkit', { messageHandlers: { risupostIOS: { postMessage: vi.fn() } } })
     expect(appShellKind()).toBe('ios')
+})
+
+it('requests a native prompt, never a web-controlled unlock decision', () => {
+    expect(requestAppLock('status')).toBe(false)
+    const postMessage = vi.fn()
+    vi.stubGlobal('webkit', {messageHandlers:{risupostIOS:{postMessage}}})
+    expect(requestAppLock('enable')).toBe(false)
+    vi.stubGlobal('__RISUPOST_SHELL__', {token:'mobile'})
+    expect(requestAppLock('enable')).toBe(true)
+    expect(postMessage).toHaveBeenCalledWith({type:'appLock',action:'enable'})
+    expect(requestAppLock('unlock' as never)).toBe(false)
+    const appLock = vi.fn()
+    vi.stubGlobal('RisuPostApp',{notify:vi.fn(),appLock})
+    expect(requestAppLock('lock')).toBe(true)
+    expect(appLock).toHaveBeenCalledWith('lock')
+    expect(requestAppLock('success' as never)).toBe(false)
+    expect(appLock).toHaveBeenCalledTimes(1)
+    expect(postMessage).toHaveBeenCalledTimes(1)
 })

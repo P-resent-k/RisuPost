@@ -7,7 +7,6 @@ import { type character, type customscript, getDatabase, getShownCharacter, getS
 import { downloadFile, loadAssetManifestItems } from "../globalApi.svelte";
 import { alertError, notifySuccess } from "../alert";
 import { language } from "src/lang";
-import { selectSingleFile } from "../util";
 import { assetRegex, type CbsConditions, hasPotentialCbs, risuChatParser as risuChatParserOrg, type simpleCharacterArgument, tryRapidDisplay } from "../parser/parser.svelte";
 import { hydrateAssetListsForCbs } from "../parser/assetListHydration";
 import { getModuleAssets, getModules } from "./modules";
@@ -46,30 +45,14 @@ export function exportRegex(s?:customscript[]){
     notifySuccess(language.successExport)
 }
 
-export async function importRegex(o?:customscript[]):Promise<customscript[]>{
-    o = o ?? []
-    const filedata = (await selectSingleFile(['json']))?.data
-    if(!filedata){
-        return o
-    }
-    let db = getDatabase()
-    try {
-        const imported= JSON.parse(Buffer.from(filedata).toString('utf-8'))
-        if(imported.type === 'regex' && imported.data){
-            const datas:customscript[] = imported.data
-            const script = o
-            for(const data of datas){
-                script.push(data)
-            }
-            return o
-        }
-        else{
-            alertError("File invaid or corrupted")
-        }
-
-    } catch (error) {
-        alertError(error)
-    }
+export async function importRegex(o: customscript[] = []): Promise<customscript[]> {
+    const { pickImports } = await import('../importFiles')
+    await pickImports(['json'], async file => {
+        const imported = JSON.parse(new TextDecoder().decode(file.data))
+        if (imported?.type !== 'regex' || !Array.isArray(imported.data)) throw Error(language.errors.noData)
+        for (const script of imported.data) o.push(script)
+        return true
+    })
     return o
 }
 

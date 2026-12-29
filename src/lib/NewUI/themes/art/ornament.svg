@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 24" fill="none" stroke="#a37a37">
+  <g id="leaf">
+    <path d="M0 12h112q12 0 22-9M52 12l6-3h37c11 0 19-8 25-6s0 9-3 5 6-2 13 4"/>
+    <path d="M85 12q22 0 33 7t14-2q-6 5-10-1t-22-4m27 0 8 5M18 12l6-3 6 3-6 3z"/>
+    <path d="M40 12q10-6 12 0-2 6-12 0m65-6q-13 2-21-4 13-2 21 4" fill="#a37a37"/>
+  </g>
+  <use href="#leaf" transform="translate(280) scale(-1 1)"/>
+  <path d="m140 1 7 11-7 11-7-11z"/>
+  <path d="m140 7 3 5-3 5-3-5z" fill="#a37a37"/>
+</svg>

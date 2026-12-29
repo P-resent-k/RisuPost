@@ -9,6 +9,7 @@ describe('importKindByName', () => {
         expect(importKindByName('b.JPG')).toBe('character')
         expect(importKindByName('P.RISUP')).toBe('preset')
         expect(importKindByName('old.RisuPreset')).toBe('preset')
+        expect(importKindByName('chat.RisuTheme')).toBe('theme')
         expect(importKindByName('M.RISUM')).toBe('module')
     })
     it('keeps the lowercase cases as before', () => {

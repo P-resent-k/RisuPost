@@ -281,40 +281,42 @@ export async function runDeviceStorageExport(): Promise<void> {
 }
 
 export async function runDeviceStorageImport(installed: string[]): Promise<DeviceStorageImportSummary | null> {
-    const { alertConfirm, alertConfirmMulti, alertError } = await import('../alert')
-    const { selectSingleFile } = await import('../util')
+    const { alertConfirm, alertConfirmMulti } = await import('../alert')
+    const { pickImports } = await import('../importFiles')
     const { language } = await import('../../lang')
     const t = language.pluginDeviceData
-    const picked = await selectSingleFile(['json'])
-    if (!picked) return null
-    let plan: ImportPlan
-    try {
-        plan = (await loadDeviceStorageImportPlan(new TextDecoder().decode(picked.data), new Set(installed))).plan
-    } catch (error) {
-        alertError(`${t.badFile} (${error instanceof Error ? error.message : String(error)})`)
-        return null
+    const summary: DeviceStorageImportSummary = {
+        written: 0, failed: 0, skippedExisting: 0, skippedNotInstalled: 0, skippedDuplicate: 0, notInstalled: []
     }
-    let overwrite = false
-    if (plan.conflicts > 0) {
-        const choice = await alertConfirmMulti(t.conflictTitle, [t.overwrite, t.skip], t.conflictDetail(plan.conflicts))
-        if (choice < 0) return null
-        overwrite = choice === 0
-    }
-    let keepNotInstalled = false
-    if (plan.notInstalled.length > 0) {
-        keepNotInstalled = await alertConfirm(t.keepNotInstalled(plan.notInstalled.map((p) => p ?? t.unassigned).join(', ')))
-    }
-    const selection = selectImportEntries(plan, { overwrite, keepNotInstalled })
-    const { written, failed } = await applyDeviceStorageImport(selection.write)
-    if (failed.length) console.warn('[device plugin data] failed keys', failed)
-    return {
-        written,
-        skippedExisting: selection.skippedExisting,
-        skippedNotInstalled: selection.skippedNotInstalled,
-        skippedDuplicate: selection.skippedDuplicate,
-        failed: failed.length,
-        notInstalled: plan.notInstalled,
-    }
+    const result = await pickImports(['json'], async picked => {
+        let plan: ImportPlan
+        try {
+            plan = (await loadDeviceStorageImportPlan(new TextDecoder().decode(picked.data), new Set(installed))).plan
+        } catch (error) {
+            throw Error(`${t.badFile} (${error instanceof Error ? error.message : String(error)})`)
+        }
+        let overwrite = false
+        if (plan.conflicts > 0) {
+            const choice = await alertConfirmMulti(t.conflictTitle, [t.overwrite, t.skip], t.conflictDetail(plan.conflicts))
+            if (choice < 0) return 'skipped'
+            overwrite = choice === 0
+        }
+        let keepNotInstalled = false
+        if (plan.notInstalled.length > 0) {
+            keepNotInstalled = await alertConfirm(t.keepNotInstalled(plan.notInstalled.map((p) => p ?? t.unassigned).join(', ')))
+        }
+        const selection = selectImportEntries(plan, { overwrite, keepNotInstalled })
+        const { written, failed } = await applyDeviceStorageImport(selection.write)
+        if (failed.length) console.warn('[device plugin data] failed keys', failed)
+        summary.written += written
+        summary.failed += failed.length
+        summary.skippedExisting += selection.skippedExisting
+        summary.skippedNotInstalled += selection.skippedNotInstalled
+        summary.skippedDuplicate += selection.skippedDuplicate
+        summary.notInstalled = [...new Set([...summary.notInstalled, ...plan.notInstalled])]
+        return true
+    })
+    return result?.ok ? summary : null
 }
 
 export async function applyDeviceStorageImport(entries: PlannedEntry[]): Promise<{ written: number; failed: { plugin: string | null; key: string; error: string }[] }> {

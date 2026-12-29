@@ -160,6 +160,32 @@
 .nu-root .nu-nav-foot .nu-status { min-width: 0; }
 .nu-root .nu-nav-foot .nu-status-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
+/* A preset can pair the normal icon rail with a list of the current
+   character's chats. The columns scroll separately, even in a drawer. */
+.nu-root .nu-nav.nu-nav-channels {
+  display: grid; width: min(var(--nu-channels-w, 310px), calc(100% - 20px));
+  grid-template: var(--nu-topbar) auto minmax(0, 1fr) auto / var(--nu-channels-rail, 60px) minmax(0, 1fr);
+}
+.nu-root .nu-nav-channels > .nu-rail { grid-area: 1 / 1 / -1 / 2; background: var(--nu-bg-1); }
+.nu-root .nu-nav-channels > :not(.nu-rail) { grid-column: 2; min-width: 0; }
+.nu-root .nu-nav-channels > .nu-list { overflow: auto; max-height: 31dvh; }
+.nu-root .nu-nav-channels > .nu-nav-head { padding-inline: 8px; gap: 4px; }
+.nu-root .nu-nav-channels .nu-channel-switch,
+.nu-root .nu-nav-channels .nu-channel-persona { min-width: 0; justify-content: flex-start; padding: 0 5px; font-weight: var(--nu-weight-strong); }
+.nu-root .nu-nav-channels .nu-channel-switch svg { flex-shrink: 0; }
+.nu-root .nu-nav-channels .nu-channel-switch[aria-expanded="true"] svg { transform: rotate(180deg); }
+.nu-root .nu-nav-channels .nu-nav-foot { padding-inline: 6px; gap: 2px; }
+.nu-root .nu-nav-channels .nu-status { padding-inline: 6px; flex-shrink: 0; gap: 1px; }
+.nu-root .nu-nav-channels .nu-status-label { display: none; }
+.nu-root .nu-channels { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--nu-line); }
+.nu-root .nu-channels .nu-field { margin: var(--nu-s-2) var(--nu-s-3) 0; flex-shrink: 0; }
+.nu-root .nu-channel-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 4px 4px; }
+.nu-root .nu-channel-heading .nu-btn { gap: 4px; color: var(--nu-text-2); font-size: var(--nu-text-xs); }
+.nu-root .nu-channel-heading [aria-expanded="false"] svg { transform: rotate(-90deg); }
+.nu-root .nu-channels .nu-row svg, .nu-root .nu-channel-hash { flex-shrink: 0; color: var(--nu-text-3); }
+.nu-root .nu-members { padding-inline: var(--nu-s-2); }
+.nu-root .nu-members .nu-group-label { font-weight: var(--nu-weight-strong); }
+
 /* ── Buttons ──────────────────────────────────────────────── */
 .nu-root .nu-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: var(--nu-s-2);

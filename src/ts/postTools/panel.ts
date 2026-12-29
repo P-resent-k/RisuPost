@@ -1,14 +1,15 @@
 import { get, writable } from 'svelte/store'
-import { closeWarning, toolsBusy } from './activity'
+import { closeWarning, panelBusy as toolsBusy } from './activity'
 
 export type PostTab = 'assistant' | 'illustration' | 'offline'
-export type PostPanel = { tab: PostTab, turn?: number, prompt?: string }
+export type ArtTarget = { ref?: string }
+export type PostPanel = { tab: PostTab, turn?: number, prompt?: string, art?: ArtTarget }
 
 export const postPanel = writable<PostPanel | null>(null)
-export function openPostPanel(tab: PostTab, turn?: number, prompt?: string) {
+export function openPostPanel(tab: PostTab, turn?: number, prompt?: string, art?: ArtTarget) {
     if (get(postPanel) && get(toolsBusy)) { closeWarning.set(true); return }
     closeWarning.set(false)
-    postPanel.set({ tab, turn, prompt })
+    postPanel.set({ tab, turn, prompt, art })
 }
 export function requestPostClose() {
     if (!get(postPanel)) return false

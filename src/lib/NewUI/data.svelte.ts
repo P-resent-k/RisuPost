@@ -3,7 +3,7 @@
 
 import { get } from 'svelte/store'
 import { v4 } from 'uuid'
-import { DBState, ReloadGUIPointer, selectedCharID } from 'src/ts/stores.svelte'
+import { DBState, ReloadGUIPointer, selectedCharID, selIdState } from 'src/ts/stores.svelte'
 import { newChatModelDefaults, type folder } from 'src/ts/storage/database.svelte'
 import { changeChatTo, requestImmediateSave } from 'src/ts/globalApi.svelte'
 import { getCharacterIndexObject } from 'src/ts/util'
@@ -92,8 +92,31 @@ export function recentCharacters(limit = 8): CharEntry[] {
 }
 
 export function currentCharacter() {
-    const id = get(selectedCharID)
+    // $derived consumers (including the channel footer) must follow rail switches.
+    const id = selIdState.selId
     return id >= 0 ? DBState.db.characters[id] : undefined
+}
+
+/** Compact pickers use the same visibility rules as the regular character list.
+ * Keep the selected character in reach and deduplicate characters in two folders. */
+export function visibleCharacters() {
+    const seen = new Set<string>()
+    const result: CharEntry[] = []
+    for (const entry of buildCharacterTree()) {
+        for (const c of entry.type === 'folder' ? entry.items : [entry]) {
+            if (c.type !== 'char' || seen.has(c.chaId)) continue
+            seen.add(c.chaId)
+            result.push(c)
+        }
+    }
+    return result
+}
+
+export function characterShortcuts(limit: number) {
+    const current = selIdState.selId
+    return visibleCharacters()
+        .sort((a, b) => Number(b.index === current) - Number(a.index === current) || b.last - a.last)
+        .slice(0, limit)
 }
 
 /** Same steps as the Classic chat list's "New chat" button. */
@@ -126,13 +149,18 @@ export function chatPromptName(): string {
     return (bound ?? db.botPresets[db.botPresetsId])?.name ?? ''
 }
 
-/** Name of the persona this chat speaks as (bound or global). */
-export function chatPersonaName(): string {
+/** Use the same bound or global persona for the name and the portrait. */
+export function chatPersona() {
     const chara = currentCharacter()
     const chat = chara?.chats?.[chara.chatPage]
     const db = DBState.db
     const bound = chat?.bindedPersona ? db.personas.find(p => p.id === chat.bindedPersona) : undefined
-    return (bound ?? db.personas[db.selectedPersona])?.name ?? db.username ?? ''
+    const persona = bound ?? db.personas[db.selectedPersona]
+    return { name: persona?.name ?? db.username ?? '', image: persona?.icon ?? db.userIcon }
+}
+
+export function chatPersonaName(): string {
+    return chatPersona().name
 }
 
 /** Lower-cased, space-insensitive match used by every New UI search box. */

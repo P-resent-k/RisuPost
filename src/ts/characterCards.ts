@@ -398,6 +398,11 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
 export async function importFileByName(name:string, data:Uint8Array):Promise<boolean> {
     // Extensions in any case (Card.PNG, X.CHARX); the name itself is passed on unchanged.
     const kind = importKindByName(name)
+    if (kind === 'theme') {
+        const { importThemeFiles } = await import('./storage/presets')
+        const result = await importThemeFiles([{ name:lowerCaseExtension(name), data }], true)
+        return result.ok > 0
+    }
     if(kind === 'character'){
         // importCharacterProcess returns the last index even when the user
         // declines the card, so count the characters instead.

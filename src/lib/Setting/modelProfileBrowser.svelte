@@ -5,7 +5,7 @@
     import { DBState, modelProfileReplaceTarget, openModelPresetEditId } from "src/ts/stores.svelte";
     import { alertConfirm, alertError, doingAlert, notifySuccess } from "src/ts/alert";
     import { downloadFile } from "src/ts/globalApi.svelte";
-    import { selectSingleFile } from "src/ts/util";
+    import { pickImports } from "src/ts/importFiles";
     import {
         getBundledRegistryId,
         getOfficialRegistry,
@@ -245,32 +245,31 @@
     }
 
     async function importProfile() {
-        const file = await selectSingleFile(['json']);
-        if (!file) return;
-        let parsed: unknown;
-        try {
-            parsed = JSON.parse(new TextDecoder().decode(file.data));
-        } catch {
-            alertError(language.profileImportParseError);
-            return;
-        }
-        const res = validateFragment(parsed);
-        if (!res.ok || !res.fragment) {
-            alertError(`${language.profileImportInvalid}\n\n- ${res.errors.join('\n- ')}`);
-            return;
-        }
-        const fragment = res.fragment;
-        const cache = (DBState.db.modelProfileRegistryCache ??= createEmptyRegistryCache());
-        const targetId = fragment.profile.id.startsWith(CUSTOM_ID_PREFIX)
-            ? fragment.profile.id
-            : `${CUSTOM_ID_PREFIX}${fragment.profile.id}`;
-        const exists = cache.registries[CUSTOM_REGISTRY_ID]?.profiles?.[targetId] !== undefined;
-        if (exists && !(await alertConfirm(language.profileOverwriteConfirm))) {
-            return;
-        }
-        importFragment(cache, fragment, Date.now());
-        activeTab = 'custom';
-        notifySuccess(language.profileImported);
+        await pickImports(['json'], async (file, single) => {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(new TextDecoder().decode(file.data));
+            } catch {
+                throw Error(language.profileImportParseError);
+            }
+            const res = validateFragment(parsed);
+            if (!res.ok || !res.fragment) {
+                throw Error(`${language.profileImportInvalid}\n\n- ${res.errors.join('\n- ')}`);
+            }
+            const fragment = res.fragment;
+            const cache = (DBState.db.modelProfileRegistryCache ??= createEmptyRegistryCache());
+            const targetId = fragment.profile.id.startsWith(CUSTOM_ID_PREFIX)
+                ? fragment.profile.id
+                : `${CUSTOM_ID_PREFIX}${fragment.profile.id}`;
+            const exists = cache.registries[CUSTOM_REGISTRY_ID]?.profiles?.[targetId] !== undefined;
+            if (exists && !(await alertConfirm(language.profileOverwriteConfirm))) {
+                return 'skipped';
+            }
+            importFragment(cache, fragment, Date.now());
+            activeTab = 'custom';
+            if (single) notifySuccess(language.profileImported);
+            return true;
+        })
     }
 
     async function deleteCustom(profile: ModelProfile) {

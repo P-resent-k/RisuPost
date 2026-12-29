@@ -66,7 +66,7 @@
             } },
             { id: 'assistant', group: g.groupActions, label: DBState.db.language === 'ko' ? 'AI 도우미' : 'AI assistant', run: () => openPostPanel('assistant') },
             ...(hasChar ? [
-                { id: 'illustration', group: g.groupActions, label: DBState.db.language === 'ko' ? '삽화 만들기' : 'Illustrate scene', run: () => openPostPanel('illustration') },
+                { id: 'illustration', group: g.groupActions, label: DBState.db.language === 'ko' ? '삽화 보관함' : 'Illustration gallery', run: () => openPostPanel('illustration') },
                 { id: 'newchat', group: g.groupActions, label: g.newChat, run: () => createNewChat() },
                 { id: 'panel', group: g.groupActions, label: g.openPanel, run: () => { nuState.inspectorRequest++ } },
                 { id: 'edit', group: g.groupActions, label: g.editCharacter, run: () => { nuState.inspectorTab = 'character'; writePref('inspectorTab', 'character'); nuState.inspectorRequest++ } },

@@ -47,7 +47,7 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
         private const val MAX_CHUNK = 4 * 1024 * 1024
         // .risupreset: the older preset file; it arrives through the
         // application/octet-stream filter and the page imports it like .risup.
-        private val EXTENSIONS = setOf("charx", "risum", "risup", "risupreset", "png")
+        private val EXTENSIONS = setOf("charx", "risum", "risup", "risupreset", "risutheme", "png")
     }
 
     private class Incoming(val id: String, val name: String, val file: File)
@@ -57,6 +57,14 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
     private val taken = ConcurrentHashMap.newKeySet<String>()
     private val incomingDir = File(activity.cacheDir, "incoming")
     @Volatile var inFront = false
+    @Volatile var covered = false
+    @Volatile var onAppLock: ((String) -> Unit)? = null
+
+    @JavascriptInterface
+    fun appLock(action: String) {
+        if (action !in setOf("status", "enable", "disable", "lock")) return
+        main.post { onAppLock?.invoke(action) }
+    }
     /** MainActivity: the page reports whether it is generating (or otherwise busy). */
     @Volatile var onBusy: ((Boolean) -> Unit)? = null
 
@@ -66,6 +74,10 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
     }
 
     // ---- notifications ----
+
+    fun clearLastReply() {
+        activity.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+    }
 
     @JavascriptInterface
     fun notify(title: String, body: String) {
@@ -87,9 +99,13 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
         )
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(activity, CHANNEL)
         else @Suppress("DEPRECATION") Notification.Builder(activity)
+        val redact = DeviceAppLock.enabled(activity)
+        val message = if (redact) {
+            if (activity.resources.configuration.locales[0].language == "ko") "새 답변이 도착했습니다." else "A new reply is ready."
+        } else body.take(360)
         val notification = builder
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle(title.ifBlank { "RisuPost" }.take(80))
+            .setContentTitle(if (redact) "RisuPost" else title.ifBlank { "RisuPost" }.take(80))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setCategory(Notification.CATEGORY_MESSAGE)
             .apply {
@@ -98,8 +114,8 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
                     setDefaults(Notification.DEFAULT_SOUND)
                 }
             }
-            .setContentText(body.take(360))
-            .setStyle(Notification.BigTextStyle().bigText(body.take(360)))
+            .setContentText(message)
+            .setStyle(Notification.BigTextStyle().bigText(message))
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
@@ -202,12 +218,16 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
                 }
             }
             if (added == 0) {
-                toast("RisuPost can import .charx, .risum, .risup and character card PNG files.")
+                toast("RisuPost can import .charx, .risum, .risup, .risutheme and character card PNG files.")
                 return@thread
             }
             // The page drains the list when it loads; nudge it if it already has.
-            main.post { webView.evaluateJavascript("window.__risupostIncoming && window.__risupostIncoming()", null) }
+            main.post { if (!covered && onBusy != null) notifyIncoming() }
         }
+    }
+
+    fun notifyIncoming() {
+        if (incoming.isNotEmpty()) webView.evaluateJavascript("window.__risupostIncoming && window.__risupostIncoming()", null)
     }
 
     private fun urisOf(intent: Intent): List<Uri> = when (intent.action) {
@@ -238,6 +258,7 @@ class AppBridge(private val activity: Activity, private val currentWebView: () -
 
     @JavascriptInterface
     fun takeIncomingFiles(): String {
+        if (covered) return "[]"
         val list = JSONArray()
         for (item in incoming.values) {
             // Each file is handed out once; it stays readable until released.

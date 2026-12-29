@@ -18,7 +18,7 @@
         syncCurrentTranslatorPresetToLegacyFields,
         translatorPresetImportExtensions,
     } from "src/ts/translator/presets";
-    import { selectSingleFile } from "src/ts/util";
+    import { pickImports } from "src/ts/importFiles";
     import { language } from "src/lang";
 
     function normalizeTranslatorPresets() {
@@ -157,10 +157,7 @@
         size="icon-sm"
         className="hover:text-primary"
         onclick={async () => {
-            try {
-                const selectedFile = await selectSingleFile(translatorPresetImportExtensions);
-
-                if (!selectedFile) return;
+            await pickImports(translatorPresetImportExtensions, async (selectedFile, single) => {
 
                 const newPreset = await decodeTranslatorPresetFile(selectedFile.data);
                 const presets = DBState.db.translatorPresets;
@@ -170,10 +167,9 @@
                 DBState.db.translatorPresetId = DBState.db.translatorPresets.length - 1;
                 normalizeTranslatorPresets();
 
-                notifySuccess(language.successImport);
-            } catch (error) {
-                alertError(`${error}`);
-            }
+                if (single) notifySuccess(language.successImport);
+                return true;
+            });
         }}
     >
         <HardDriveUploadIcon size={16} />

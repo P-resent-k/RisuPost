@@ -37,9 +37,10 @@ android {
         // The native server is built with `cargo ndk --platform 24` (stage.py).
         minSdk = 24
         targetSdk = 35
-        versionCode = 62
-        versionName = "1.7.0"
-        testInstrumentationRunner = "dev.risupost.local.ReplyAlertsProbe"
+        versionCode = 63
+        versionName = "1.7.1"
+        testInstrumentationRunner = if (project.findProperty("risupost.testAppLock") == "true")
+            "dev.risupost.local.AppLockProbe" else "dev.risupost.local.ReplyAlertsProbe"
         // ABIs are chosen by `splits.abi` below.
         testVersion?.let { (code, name) ->
             versionCode = code

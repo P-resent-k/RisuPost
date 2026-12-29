@@ -1,9 +1,10 @@
 import type { Chat, Message } from '../storage/databaseTypes'
 import type { ImageOrientation } from '../process/stableDiff'
-import { sourceOf, type Source } from './sceneSources'
+import { allowsScene, paragraphText, sourceOf, type Source } from './sceneSources'
 import { getImageType } from '../media/imageType'
 
 import { direction, directionPrompt, replaceTags, type Direction } from './artDirection'
+import { appearance, supportsPortraits, type Portrait } from './artCast'
 import type { ArtPreset } from './artStudio'
 
 export const illustrationStyles = [
@@ -31,14 +32,20 @@ export function artSupport(provider: string) {
     }
 }
 export type IllustrationLook = Direction & {
-    style: string, cast: string, negative: string, extra: string, orientation?: ImageOrientation
+    style: string, cast: string, negative: string, extra: string, subTags?: string, auxiliaryTags?: string, orientation?: ImageOrientation
 }
 export type Illustration = IllustrationLook & {
     /** Standard token, so deep archive/backup scans also find the original. */
     ref: string, at: number, provider: string, scene: string, width: number, height: number,
-    source?: Source, attached: boolean, seed?: number, favorite?: boolean, caption?: string, usedReference?: boolean
+    comic?: import('./comic').ComicPage
+    source?: Source, paragraph?: number, attached: boolean, seed?: number, favorite?: boolean, caption?: string, usedReference?: boolean, model?: string
 }
-export type ArtBook = { presets?: ArtPreset[], look?: IllustrationLook, items: Illustration[], board?: import('./storyboard').Storyboard }
+export type ArtBook = {
+    options?: import('./artOptions').ArtOptions
+    pending?: import('./artPlan').PrintRun
+    drafts?: import('./artDraft').ArtDraft[]
+    presets?: ArtPreset[], look?: IllustrationLook, items: Illustration[], board?: import('./storyboard').Storyboard
+}
 
 export function artId(ref: string) {
     return typeof ref === 'string' ? /^\{\{inlay::([a-f0-9-]{36})\}\}$/i.exec(ref)?.[1] : undefined
@@ -49,45 +56,91 @@ export function normalizeLook(value?: IllustrationLook): IllustrationLook {
         ...direction(value),
         style: illustrationStyles.some(s => s.key === value?.style) ? value.style : 'free',
         cast: part(value?.cast), negative: part(value?.negative), extra: part(value?.extra),
+        subTags: part(value?.subTags), auxiliaryTags: part(value?.auxiliaryTags),
         orientation: value?.orientation === 'square' || value?.orientation === 'landscape' || value?.orientation === 'portrait' ? value.orientation : undefined
     }
 }
+/** Preserve editing sections on disk. Only the provider receives a single
+ * line of positive text. Leave weighting syntax and interior commas intact. */
+export function joinTags(...groups: (string | undefined)[]) {
+    return groups.flatMap(group => (group ?? '').split(/\r?\n/))
+        .map(line => line.trim().replace(/^,+\s*|\s*,+$/g,'')).filter(Boolean).join(', ')
+}
 export function artPrompt(scene: string, look: IllustrationLook) {
-    const input = [scene, look.cast, ...directionPrompt(look), illustrationStyles.find(s => s.key === look.style)?.tags ?? '', look.extra]
-        .map(s => s.trim()).filter(Boolean).join(', ')
+    const input = joinTags(look.extra, look.subTags, look.auxiliaryTags, scene, look.cast,
+        ...directionPrompt(look), illustrationStyles.find(s => s.key === look.style)?.tags)
     return replaceTags(input, look.rules)
 }
 
-const byMessage = new WeakMap<Illustration[], Map<string, Illustration>>()
+/** A request is assembled once for both inspection and dispatch. Only newer
+ * NovelAI models have separate character captions. Other engines get one
+ * complete prompt, including position and the selected wardrobe. */
+export function artRequest(scene: string, look: IllustrationLook, provider: string, model = '') {
+    const separate = supportsPortraits(provider, model)
+    const people: Portrait[] = []
+    for (const person of look.characters ?? []) {
+        if (!person.enabled) continue
+        const prompt = replaceTags(joinTags(appearance(person)), look.rules)
+        if (prompt) people.push({ prompt, negative: joinTags(person.negative), position: person.position ?? 'auto' })
+    }
+    const prompt = artPrompt(scene, separate ? { ...look, characters: [] } : look)
+    const negative = artSupport(provider).negative ? joinTags(look.negative, ...(separate ? [] : people.map(p => p.negative))) : ''
+    return { prompt, negative, portraits: separate ? people : undefined }
+}
+
+const byMessage = new WeakMap<Illustration[], Map<string, Illustration[]>>()
 export function gallery(chat?: Chat): Illustration[] {
     const items = chat?.postArt?.items
     return Array.isArray(items) ? items.filter(i => i && artId(i.ref) && typeof i.scene === 'string' &&
         i.width > 0 && i.height > 0 && Number.isFinite(i.width) && Number.isFinite(i.height)) : []
 }
 
-// The only writer replaces the item array, so every visible row shares one
-// index. The hash avoids showing art for a different swipe of the same turn.
-export function inlineIllustration(chat: Chat, message: Message) {
+// A turn can hold one chosen variant per paragraph plus a cover at the
+// bottom. Only the item array changes on writes. Never rewrite message data.
+export function inlineIllustrations(chat: Chat, message: Message): Illustration[] {
     const items = chat?.postArt?.items
-    if (!Array.isArray(items) || !items.length || !message?.chatId) return
+    if (!Array.isArray(items) || !items.length || !message?.chatId) return []
     let index = byMessage.get(items)
     if (!index) {
         index = new Map()
-        for (const item of gallery(chat)) if (item.attached && item.source?.id) index.set(item.source.id, item)
+        for (const item of gallery(chat)) {
+            if (!item.attached || !item.source?.id) continue
+            const list = index.get(item.source.id) ?? []
+            list.push(item)
+            index.set(item.source.id, list)
+        }
         byMessage.set(items, index)
     }
-    const item = index.get(message.chatId)
-    if (item?.source && item.source.hash === sourceOf(message).hash) return item
+    const related = index.get(message.chatId)
+    if (!related) return []
+    const { hash } = sourceOf(message)
+    const slots = new Map<number, Illustration>()
+    for (const item of related) {
+        if (item.source.hash !== hash) continue
+        const key = Number.isInteger(item.paragraph) && item.paragraph > 0 ? item.paragraph : Infinity
+        slots.set(key, item)
+    }
+    return [...slots.values()].sort((a, b) => (a.paragraph ?? Infinity) - (b.paragraph ?? Infinity))
+}
+
+export function inlineIllustration(chat: Chat, message: Message) {
+    return inlineIllustrations(chat, message).at(-1)
 }
 
 export function saveIllustration(chat: Chat, item: Illustration) {
     if (!artId(item?.ref)) return false
     const items = gallery(chat)
     const at = items.findIndex(i => i.ref === item.ref)
-    if (item.attached && item.source) {
-        if (!chat.message.some(m => m.chatId === item.source.id && sourceOf(m).hash === item.source.hash)) return false
+    if (item.attached) {
+        if (!item.source?.id) return false
+        const turn = chat.message.findIndex(m => m.chatId === item.source.id)
+        const row = chat.message[turn]
+        if (!allowsScene(chat, turn) || sourceOf(row).hash !== item.source.hash) return false
+        if (item.paragraph != null && (!Number.isInteger(item.paragraph) || item.paragraph < 1 || item.paragraph > paragraphText(row.data).length)) return false
         for (let i = 0; i < items.length; i++) {
-            if (items[i].attached && items[i].source?.id === item.source.id) items[i] = { ...items[i], attached: false }
+            const prior = items[i]
+            if (prior.attached && prior.source?.id === item.source.id && prior.source.hash === item.source.hash &&
+                prior.paragraph === item.paragraph) items[i] = { ...prior, attached: false }
         }
     }
     if (at === -1) items.push(item)

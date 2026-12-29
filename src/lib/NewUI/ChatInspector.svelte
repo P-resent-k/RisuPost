@@ -17,7 +17,8 @@
     import ModuleChatMenu from 'src/lib/Setting/Pages/Module/ModuleChatMenu.svelte'
     import InspectorPlugins from './InspectorPlugins.svelte'
     import { openSettings, SettingsRoute } from 'src/ts/routing'
-    import { createNewChat, matches } from './data.svelte'
+    import { chatPersona, createNewChat, matches } from './data.svelte'
+    import Avatar from './Avatar.svelte'
     import { INSPECTOR_TABS, nuState, writePref, type InspectorTab } from './nav.svelte'
     import { PinIcon } from '@lucide/svelte'
     import ChatManageMenu from 'src/lib/ChatManage/ChatManageMenu.svelte'
@@ -42,6 +43,7 @@
     let chatViewMode = $state<'list' | 'tree'>('list')
 
     const chara = $derived(DBState.db.characters[$selectedCharID])
+    const persona = $derived(chatPersona())
     // Pinned chats first; counts for unopened chats come from the server (src/ts/chatManage).
     const pins = $derived(new Set(chara?.pinnedChats ?? []))
     const chatStats = $derived(cachedChatStats(chara?.chaId))
@@ -150,6 +152,20 @@
                 {/if}
             </div>
             <div class="nu-inspector-body" style="padding-top:0">
+                {#if DBState.db.newUiNavigation === 'channels' && !query}
+                    <section class="nu-members">
+                        <h3 class="nu-group-label">{language.newUi.participants} — 2</h3>
+                        <button class="nu-row" onclick={() => setTab('character')} title={language.newUi.editCharacter}>
+                            <Avatar image={chara.image} name={chara.name} />
+                            <span class="nu-row-title">{chara.name}</span>
+                        </button>
+                        <button class="nu-row" onclick={() => { openSettings(SettingsRoute.Persona); onPicked() }} title={language.persona}>
+                            <Avatar image={persona.image} name={persona.name} />
+                            <span class="nu-row-title">{persona.name || language.persona}</span>
+                        </button>
+                        <h3 class="nu-group-label">{language.newUi.textChannels} — {chats.length}</h3>
+                    </section>
+                {/if}
                 <div class="nu-list" use:contextMenu={{ items: chatRowMenu, itemSelector: '[data-chat-index]', label: language.contextMenu.chatMenu }}>
                     {#if chatViewMode === 'tree' && !query}
                         {#each branchRows as row (row.index + ':' + (row.chat.id ?? ''))}

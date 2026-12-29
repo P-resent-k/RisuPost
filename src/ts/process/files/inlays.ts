@@ -760,11 +760,16 @@ export function scanLocalInlayReferences(): InlayScanResult {
             refCounts[id] = (refCounts[id] ?? 0) + 1
         }
     }
+    if (Array.isArray(db?.illustrationReferences)) for (const entry of db.illustrationReferences) scan(entry?.ref)
     for (const char of characters) {
         if (!Array.isArray(char?.chats)) continue
         for (const chat of char.chats) {
             if (chat?.scriptstate) for (const value of Object.values(chat.scriptstate)) scan(value)
-            if (Array.isArray(chat?.postArt?.items)) for (const item of chat.postArt.items) scan(item?.ref)
+            if (Array.isArray(chat?.postArt?.items)) for (const item of chat.postArt.items) {
+                scan(item?.ref)
+                if (Array.isArray(item?.comic?.frames)) for (const frame of item.comic.frames) scan(frame?.ref)
+            }
+            if (Array.isArray(chat?.postArt?.pending?.frames)) for (const frame of chat.postArt.pending.frames) scan(frame?.ref)
             if (!Array.isArray(chat?.message)) continue
             for (const msg of chat.message) {
                 if (typeof msg?.data === 'string') totalMessages++

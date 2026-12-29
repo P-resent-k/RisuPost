@@ -1,0 +1,118 @@
+:where(html:not(.rp-reading-amoled, .rp-reading-sepia)) .nu-root {
+  --nu-font: "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", system-ui, sans-serif;
+  --nu-r-sm: 12px;
+  --nu-r-md: 18px;
+  --nu-r-lg: 22px;
+  --nu-topbar: 56px;
+  --nu-accent-soft: #e5f0f9;
+  --rp-face: 42px;
+  --rp-portrait: 38%;
+  --rp-gap: 10px;
+  --rp-chip: 18px;
+  --rp-sky: linear-gradient(180deg, #a6d7f5 0%,#cde6f2 57%,#ffebce);
+  --rp-yellow: #ffe264;
+
+  .nu-nav, .nu-inspector { background: #fff; }
+  .nu-nav-head { padding-inline: 19px 10px; }
+  .nu-brand { font-size: 19px; letter-spacing: -.05em; color: #264a64; }
+  .nu-nav > .nu-list { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .nu-nav > .nu-list > .nu-row { justify-content: flex-start; background: #f4f7f9; padding-inline: 10px; }
+  .nu-nav > .nu-list > :not(.nu-row), .nu-nav > .nu-list > .nu-row:last-child:nth-child(odd) { grid-column: 1/-1; }
+  .nu-nav > .nu-list .nu-row[aria-current="true"] { background: #ffefaa; }
+  .nu-nav .nu-charlist { margin-top: 10px; padding-top: 15px; border-top: 1px solid #e9edf0; }
+  .nu-field { background: #f1f4f7; }
+  .nu-nav .nu-field { height: max(var(--nu-control), 38px); border-radius: 20px; }
+  .nu-nav .nu-seg { background: transparent; }
+  .nu-nav .nu-seg button { background: transparent; border-radius: 0; color: #596777; }
+  .nu-nav .nu-seg [aria-pressed="true"] { color: #172331; box-shadow: inset 0 -2px #1f3c52; }
+  .nu-nav .nu-row[aria-current="true"]::before, .nu-inspector .nu-row[aria-current="true"]::before { content: none; }
+  .nu-nav [data-cha-id], .nu-inspector [data-chat-id] { min-height: max(var(--nu-row-rich),54px); font-size: 14px; gap: 12px; }
+  .nu-nav .nu-charlist .nu-avatar { width: 38px; height: 38px; }
+  .nu-nav [data-cha-id][aria-current="true"] { background: #fff4c9; }
+  .nu-nav .nu-nav-foot, .nu-tabbar { background: #f7fafb; }
+  .nu-chat-topbar { background: #a6d7f5; border: 0; }
+  .nu-chat-topbar .nu-avatar { width: 35px; height: 35px; }
+  .nu-chat-topbar [data-post-assistant] { color: #22384e; background: #ffffff70; }
+  .nu-tabs .nu-tab[aria-selected="true"] { color: #213146; background: var(--rp-yellow); border-radius: 50%; box-shadow: none; }
+  .nu-continue {
+    background: linear-gradient(90deg,#c7e6fb 0%,#c7e6fbe0 42%,#cfe6f300 85%),
+      url("./art/neighborhood.svg") center bottom 28% / 100% auto no-repeat, var(--rp-sky);
+    padding: 26px; border-radius: 20px;
+  }
+  .nu-continue-text { padding: 8px 10px; background: #ffffffca; border-radius: 4px 13px 13px 13px; }
+  .nu-btn-primary { background: var(--rp-yellow); color: #303340; }
+  .nu-btn-primary:hover { background: #ffd148; }
+  .nu-recent-grid .nu-avatar { width: 50px; height: 50px; }
+  .nu-recent-grid .nu-row { gap: 12px; }
+
+  .rp-thread {
+    background: linear-gradient(0deg,#ddecf522,#cfe5f340 37%,transparent),
+      url("./art/neighborhood.svg") center bottom / max(100%, 720px) auto no-repeat, var(--rp-sky);
+  }
+  .rp-turn { align-items: flex-start; }
+  .rp-turn:has(.rp-turn-head > div) { padding-left: calc(var(--rp-face) + 14px); }
+  .rp-turn-head { margin-bottom: 5px; }
+  .rp-turn-head > span { font-weight: 600; font-size: 14px; color: #17384c; text-shadow: 0 1px 1px #fffffff0; }
+  .rp-turn-head > div { position: absolute; left: 0; top: 2px; box-shadow: 0 1px 2px #23456730; }
+  .rp-turn-body {
+    --bubble: #fff;
+    position: relative; max-width: 84%;
+    padding: 11px 16px; background: var(--bubble);
+    border-radius: 4px 18px 18px 18px; box-shadow: 0 1px 2px #2345671a;
+  }
+  .rp-turn-body::before {
+    content: ""; position: absolute; top: 0; left: -7px;
+    width: 12px; height: 13px; background: var(--bubble);
+    clip-path: polygon(0 0, 100% 8%, 100% 100%);
+  }
+  [data-role="user"] .rp-turn { align-items: flex-end; padding: 0; }
+  [data-role="user"] .rp-turn-head { flex-direction: row-reverse; }
+  [data-role="user"] .rp-turn-head > div { display: none; }
+  [data-role="user"] .rp-turn-body { --bubble: var(--rp-yellow); border-radius: 18px 4px 18px 18px; }
+  [data-role="user"] .rp-turn-body::before {
+    left: auto; right: 0; width: 9px;
+    box-shadow: 7px 0 var(--bubble);
+    clip-path: polygon(0 8%, 178% 0, 0 100%);
+  }
+  .rp-turn-body:has(textarea) { width: 100%; max-width: 100%; }
+  .rp-turn-body .chattext > p { margin-block: .5em; }
+  .rp-turn-foot { max-width: 100%; border-radius: 14px; padding-inline: 4px; margin-top: 5px; background: #f8fcffde; }
+  .rp-turn-tools > div { color: #375266; }
+  .rp-turn-tools button { border-radius: 50%; min-width: 24px; }
+  .rp-turn-tools button svg { width: 15px; height: 15px; }
+  .rp-thread [data-composer] { background: #fff; }
+  .nu-chat-host .plugin-compat-items-stretch { border: 0; border-radius: 23px; background: #f3f6f8; }
+  .nu-chat-host .plugin-compat-items-stretch .button-icon-send { color: #203341; border-radius: 50%; background: var(--rp-yellow); }
+  @media (max-width: 719px) {
+    & { --rp-face: 35px; --rp-gap: 8px; }
+    .rp-thread { background-position: center, 18% bottom 20px, center; }
+    .rp-turn-body { max-width: 94%; padding: 10px 14px; }
+    [data-role="user"] .rp-turn-body { max-width: 86%; }
+    .rp-turn-tools button { min-width: 28px; }
+  }
+
+  &[data-navigation="everyday"] {
+    --nu-nav-w: 294px;
+    .nu-workspace .nu-go-home { font-size: 20px; letter-spacing: -.04em; }
+    .nu-workspace .nu-go-home svg { display: none; }
+    .nu-workspace .nu-nav-head { border-bottom: none; }
+    .nu-story { padding-top: 0; }
+    .nu-story .nu-index-heading { margin-top: 0; }
+    .nu-story [data-nu-new-chat] { background: var(--rp-yellow); border-radius: 50%; }
+    .nu-story .nu-picks { padding: 9px 0 13px; }
+    .nu-story .nu-picks button { gap: 10px; padding: 3px; border-radius: 10px; }
+    .nu-story .nu-picks button[aria-current="true"] { background: none; }
+    .nu-picks [aria-current] .nu-avatar { outline-color: #ecb43b; }
+    .nu-picks .nu-avatar { border-radius: 38%; }
+    .nu-story .nu-contacts { gap: 1px; }
+    .nu-story .nu-contacts button { border-radius: 13px; padding: 12px 9px; gap: 12px; }
+    .nu-contacts .nu-contact-info { gap: 4px; }
+    .nu-contact-info strong { font-size: 14px; }
+    .nu-story .nu-contacts small { color: #516072; }
+    .nu-contacts .nu-contact-time { padding-top: 2px; font-size: 11px; }
+    .nu-work-bar .nu-subject { margin-right: 4px; }
+    .nu-work-bar .nu-topbar-title strong { font-size: 16px; }
+    .nu-work-bar .nu-layout-model { background: #ffffff6b; border-radius: 22px; }
+    .nu-story .nu-entry.is-current { background: #fff3ba; }
+  }
+}

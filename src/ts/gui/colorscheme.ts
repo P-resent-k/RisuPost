@@ -1,8 +1,7 @@
 import { get, writable } from "svelte/store";
 import { getDatabase } from "../storage/databaseAccess.svelte";
 import { downloadFile } from "../storage/fileIO";
-import { BufferToText, selectSingleFile } from "../util";
-import { notifyError } from "../alert";
+import { BufferToText } from "../util";
 import { isLite } from "../lite";
 import { CustomCSSStore, SafeModeStore } from "../stores.svelte";
 
@@ -409,14 +408,9 @@ export function exportColorScheme(){
 }
 
 export async function importColorScheme(){
-    const uarray = await selectSingleFile(['json'])
-    if(uarray == null){
-        return
-    }
-    const string = BufferToText(uarray.data)
-    let colorScheme: ColorScheme
-    try{
-        colorScheme = JSON.parse(string)
+    const { pickImports } = await import('../importFiles')
+    await pickImports(['json'], async (file, single) => {
+        const colorScheme: ColorScheme = JSON.parse(BufferToText(file.data))
         if(
             typeof colorScheme.bgcolor !== 'string' ||
             typeof colorScheme.darkbg !== 'string' ||
@@ -429,24 +423,30 @@ export async function importColorScheme(){
             typeof colorScheme.darkbutton !== 'string' ||
             typeof colorScheme.type !== 'string'
         ){
-            notifyError('Invalid color scheme')
-            return
+            throw Error('Invalid color scheme')
         }
         // `primary` is optional in old export files (pre-primary-token migration).
         // Backfill from the default so a re-export round-trips with the field set.
         if(typeof colorScheme.primary !== 'string'){
             colorScheme.primary = defaultColorScheme.primary
         }
-        changeColorScheme('custom')
-        let db = getDatabase()
-        db.colorScheme = colorScheme
+        const db = getDatabase()
+        if (!single) {
+            // A display has one active palette. Keep all selected palettes
+            // as named theme presets instead of overwriting one slot N times.
+            const { saveCurrentThemePreset, changeToThemePreset } = await import('../storage/presets')
+            saveCurrentThemePreset()
+            const preset = { ...db.themePresets[db.themePresetsId],
+                name: file.name.replace(/\.json$/i, ''), colorSchemeName: 'custom', colorScheme }
+            db.themePresets.push(preset)
+            changeToThemePreset(db.themePresets.length - 1, false)
+        } else {
+            changeColorScheme('custom')
+            db.colorScheme = colorScheme
+        }
         updateColorScheme()
-    }
-    catch(e){
-        notifyError('Invalid color scheme')
-        return
-    
-    }
+        return true
+    })
 }
 
 export function updateTextThemeAndCSS(){

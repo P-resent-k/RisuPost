@@ -12,7 +12,8 @@
     import { DBState } from 'src/ts/stores.svelte';
     import TextAreaInput from "../UI/GUI/TextAreaInput.svelte";
     import { HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
-    import { selectSingleFile } from "src/ts/util";
+    import { language } from "src/lang"
+    import { pickImports } from "src/ts/importFiles"
     import { endGeneration, isChatGenerating } from "src/ts/process/generationState";
     import { doingChat, previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
@@ -195,30 +196,16 @@
         </button>
 
         <button class="text-textcolor2 hover:text-textcolor" onclick={async () => {
-            const selected = await selectSingleFile([
-                'txt', 'csv', 'json'
-            ])
-            if(!selected){
-                return
-            }
-            const file = new TextDecoder().decode(selected.data)
-            if(selected.name.endsWith('.json')){
-                const parsed = JSON.parse(file)
-                if(Array.isArray(parsed)){
-                    autopilot = parsed
-                }
-            }
-            if(selected.name.endsWith('.csv')){
-                autopilot = file.split('\n').map(x => {
-                    return x.replace(/\r/g, '')
-                        .replace(/\\n/g, '\n')
-                        .replace(/\\t/g, '\t')
-                        .replace(/\\r/g, '\r')
-                })
-            }
-            if(selected.name.endsWith('.txt')){
-                autopilot = file.split('\n')
-            }
+            const lines: string[] = []
+            const result = await pickImports(['txt', 'csv', 'json'], async ({name, data}) => {
+                const text = new TextDecoder().decode(data)
+                const rows = name.endsWith('.json') ? JSON.parse(text) : text.split(/\r?\n/)
+                if (!Array.isArray(rows) || !rows.every(row => typeof row === 'string')) throw Error(language.errors.noData)
+                for (const row of rows) lines.push(name.endsWith('.csv')
+                    ? row.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r') : row)
+                return true
+            })
+            if (result?.ok) autopilot = lines
         }}>
             <HardDriveUploadIcon />
         </button>

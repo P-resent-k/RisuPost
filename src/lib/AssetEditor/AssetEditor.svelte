@@ -453,20 +453,23 @@
     }
 
     async function importZip(conflict: ConflictMode) {
-        const files = await selectFileByDom(['zip'], 'single')
-        const file = files?.[0]
-        if (!file) return
-        const done = await run(L.importing, async (progress) => {
-            const res = await importAssetZip(file, storeAssetFile, (p) => progress(p.bytes, p.total))
-            const plan = conflictOps(items, res.entries.map((e) => [e.name, e.path, e.ext] as Tuple), conflict)
-            items = await applyOps(owner, items, plan.ops)
-            return { plan, skipped: res.skipped }
+        const files = await selectFileByDom(['zip'], 'multiple')
+        if (!files?.length) return
+        const { runBatchImport } = await import('src/ts/batchImport')
+        await runBatchImport(files, async file => {
+            const done = await run(L.importing, async (progress) => {
+                const res = await importAssetZip(file, storeAssetFile, (p) => progress(p.bytes, p.total))
+                const plan = conflictOps(items, res.entries.map((e) => [e.name, e.path, e.ext] as Tuple), conflict)
+                items = await applyOps(owner, items, plan.ops)
+                return { plan, skipped: res.skipped }
+            })
+            if (!done) return false
+            undo = null
+            panel = null
+            if (files.length === 1) notifySuccess(L.imported(done.plan.added, done.plan.replaced, done.plan.skipped))
+            if (done.skipped.length) notifyError(L.importSkipped(done.skipped.slice(0, 10).map((s) => s.file).join(', ') + (done.skipped.length > 10 ? ' …' : '')))
+            return true
         })
-        if (!done) return
-        undo = null
-        panel = null
-        notifySuccess(L.imported(done.plan.added, done.plan.replaced, done.plan.skipped))
-        if (done.skipped.length) notifyError(L.importSkipped(done.skipped.slice(0, 10).map((s) => s.file).join(', ') + (done.skipped.length > 10 ? ' …' : '')))
     }
 
     // ── copy ────────────────────────────────────────────────────────────

@@ -8,7 +8,6 @@ import { type character, getDatabase, setDatabase, saveImage, normalizeChat } fr
 import type { Chat } from './storage/database.svelte'
 import { normalizeExportedMemoryBindings } from './process/memory/memoryPresets'
 import { fetchChatFromServer } from './storage/chatStorage'
-import { selectSingleFile } from './util'
 import { createBlankChar } from './characters'
 import { CharXWriter } from './process/processzip'
 import { getInlayAsset, setInlayAsset, getInlayInfosBatch, type InlayAsset } from './process/files/inlays'
@@ -105,7 +104,11 @@ export function scanCharacterInlayIds(char: character): Set<string> {
         }
         if (chat?.scriptstate) scanUnknown(chat.scriptstate)
         if (Array.isArray(chat?.postArt?.items)) {
-            for (const item of chat.postArt.items) scanText(item?.ref)
+            for (const item of chat.postArt.items) {
+                scanText(item?.ref)
+                if (Array.isArray(item?.comic?.frames)) for (const frame of item.comic.frames) scanText(frame?.ref)
+            }
+            if (Array.isArray(chat.postArt.pending?.frames)) for (const frame of chat.postArt.pending.frames) scanText(frame?.ref)
         }
         if (!Array.isArray(chat?.message)) continue
         for (const msg of chat.message) {
@@ -716,12 +719,11 @@ export async function exportCharacterPackage(
 // ── Import (new character) ──
 
 export async function importCharacterPackage(): Promise<void> {
-    try {
-        const file = await selectSingleFile(['zip'])
-        if (!file) return
+    const { pickImports } = await import('./importFiles')
+    await pickImports(['zip'], async (file, single) => {
 
         const parsed = await parseAndValidatePackage(file)
-        if (!parsed) return
+        if (!parsed) return false
         const { unzipped, manifest } = parsed
 
         // Warn if character is empty
@@ -731,7 +733,7 @@ export async function importCharacterPackage(): Promise<void> {
         }
 
         const confirmed = await alertConfirm(summary)
-        if (!confirmed) return
+        if (!confirmed) return 'skipped'
 
         const progressLabel = language.characterPackageImport
         const importTotalSteps =
@@ -764,7 +766,7 @@ export async function importCharacterPackage(): Promise<void> {
             const charxBytes = unzipped[manifest.character.file]
             if (!charxBytes) {
                 alertError('Character file not found in package')
-                return
+                return false
             }
             const result = await importCharacterProcess({
                 name: manifest.character.file.split('/').pop() || 'package.charx',
@@ -772,7 +774,7 @@ export async function importCharacterPackage(): Promise<void> {
             })
             if (result === undefined || result === null) {
                 alertError('Failed to import character from package')
-                return
+                return false
             }
             newCharIndex = result
         }
@@ -795,7 +797,7 @@ export async function importCharacterPackage(): Promise<void> {
                 if (chat.id) trackChatForSave(newChar.chaId, chat.id)
             }
             await flushSaves()
-            notifySuccess(language.characterPackageImportSuccess)
+            if (single) notifySuccess(language.characterPackageImportSuccess)
         } catch (error) {
             db.characters.splice(newCharIndex, 1)
             if (addedPersonaIds.length > 0) {
@@ -806,39 +808,38 @@ export async function importCharacterPackage(): Promise<void> {
             checkCharOrder()
             throw error
         }
-    } catch (error) {
-        alertError(error)
-    }
+        return true
+    })
 }
 
 // ── Import to existing character ──
 
 export async function importPackageToCharacter(charIndex: number): Promise<void> {
-    try {
-        const file = await selectSingleFile(['zip'])
-        if (!file) return
+    const { pickImports } = await import('./importFiles')
+    const targetId = getDatabase().characters[charIndex]?.chaId
+    await pickImports(['zip'], async (file, single) => {
 
         const parsed = await parseAndValidatePackage(file)
-        if (!parsed) return
+        if (!parsed) return false
         const { unzipped, manifest } = parsed
 
         const db = getDatabase()
-        const targetChar = db.characters[charIndex] as character
+        const targetChar = db.characters.find(c => targetId && c?.chaId === targetId) as character
         if (!targetChar) {
             alertError('Character not found')
-            return
+            return false
         }
 
         // Warn if character names differ
         if (!manifest.character.isEmpty && manifest.character.name !== targetChar.name) {
             const nameConfirmed = await alertConfirm(language.characterPackageNameMismatch)
-            if (!nameConfirmed) return
+            if (!nameConfirmed) return 'skipped'
         }
 
         // Show summary
         const summary = buildImportSummary(manifest)
         const confirmed = await alertConfirm(summary)
-        if (!confirmed) return
+        if (!confirmed) return 'skipped'
 
         const progressLabel = language.characterPackageImportToChar
         const importTotalSteps =
@@ -846,8 +847,8 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
             + (manifest.chats ? 1 : 0)
             + (manifest.inlays && manifest.inlays.files.length > 0 ? 1 : 0)
         if (importTotalSteps === 0) {
-            notifySuccess(language.characterPackageImportSuccess)
-            return
+            if (single) notifySuccess(language.characterPackageImportSuccess)
+            return true
         }
         let importCurrentStep = 0
         const importProgress: ProgressFn = (msg) => {
@@ -874,7 +875,7 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
                 if (chat.id) trackChatForSave(targetChar.chaId, chat.id)
             }
             await flushSaves()
-            notifySuccess(language.characterPackageImportSuccess)
+            if (single) notifySuccess(language.characterPackageImportSuccess)
         } catch (error) {
             targetChar.chats = prevChats
             targetChar.chatFolders = prevFolders
@@ -885,7 +886,6 @@ export async function importPackageToCharacter(charIndex: number): Promise<void>
             setDatabase(db)
             throw error
         }
-    } catch (error) {
-        alertError(error)
-    }
+        return true
+    })
 }

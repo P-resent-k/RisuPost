@@ -70,8 +70,13 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         // The page skips the notification while it is in front; so does the shell.
         guard UIApplication.shared.applicationState != .active else { return }
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? "RisuPost" : title
-        content.body = body
+        if DevicePrivacy.enabled {
+            content.title = "RisuPost"
+            content.body = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "새 답변이 도착했습니다." : "A new reply is ready."
+        } else {
+            content.title = title.isEmpty ? "RisuPost" : title
+            content.body = body
+        }
         content.sound = .default
         let request = UNNotificationRequest(identifier: "reply", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in

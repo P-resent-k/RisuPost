@@ -7,7 +7,7 @@
     import type { SeparateParameters } from "src/ts/storage/database.svelte";
     import { downloadFile } from "src/ts/globalApi.svelte";
     import { FileDownIcon, FileUpIcon, ImportIcon } from "@lucide/svelte";
-    import { selectSingleFile } from "src/ts/util";
+    import { pickImports } from "src/ts/importFiles";
 
 
     let {
@@ -48,16 +48,12 @@
             <FileDownIcon />
         </button>
         <button class="bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded ml-2" onclick={async () => {
-            const file = await selectSingleFile(['json'])
-            if(!file) return
-            const fileText = await (new TextDecoder()).decode(file.data)
-            try {
-                const json = JSON.parse(fileText)
-
-                value = json
-            } catch (e) {
-                alert(language.noData)
-            }
+            await pickImports(['json'], async (file, single) => {
+                const json = JSON.parse(new TextDecoder().decode(file.data))
+                if (!json || typeof json !== 'object' || Array.isArray(json)) throw Error(language.errors.noData)
+                value = single ? json : { ...value, ...json }
+                return true
+            })
         }}>
             <FileUpIcon />
         </button>

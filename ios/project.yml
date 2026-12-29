@@ -67,6 +67,7 @@ targets:
       - path: RisuPostUITests
       - path: RisuPost/IdleMemoryTrim.swift
       - path: RisuPost/ResumeHealthCheck.swift
+      - path: RisuPost/AppLockSession.swift
     dependencies:
       - target: RisuPost
     settings:

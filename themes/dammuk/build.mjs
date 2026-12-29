@@ -4,14 +4,9 @@
 //   rpack( gzip( msgpack({ presetVersion: 1, type: 'theme', preset: AES-GCM(msgpack(preset), key=SHA-256("risutheme"), iv=0) }) ) )
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
-import { webcrypto } from 'node:crypto';
+import { packTheme } from '../pack.mjs';
 
 const here = import.meta.dirname;
-const appRoot = path.resolve(here, '..', '..');
-const require = createRequire(path.join(appRoot, 'package.json'));
-const { pack } = require('msgpackr');
-const fflate = require('fflate');
 
 const css = fs.readFileSync(path.join(here, 'dammuk.css'), 'utf8');
 const html = fs.readFileSync(path.join(here, 'dammuk.html'), 'utf8');
@@ -89,20 +84,9 @@ function preset(kind) {
   };
 }
 
-const rpackMap = fs.readFileSync(path.join(appRoot, 'src', 'ts', 'rpack', 'rpack_map.bin'));
-const encodeMap = rpackMap.subarray(0, 256);
-
-async function risutheme(p) {
-  const keyBytes = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode('risutheme'));
-  const key = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
-  const enc = new Uint8Array(await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, pack(p)));
-  const gz = fflate.compressSync(pack({ presetVersion: 1, type: 'theme', preset: enc }));
-  return Buffer.from(gz.map((b) => encodeMap[b]));
-}
-
 for (const kind of ['night', 'day']) {
   const p = preset(kind);
-  fs.writeFileSync(path.join(here, `dammuk-${kind}.risutheme`), await risutheme(p));
+  fs.writeFileSync(path.join(here, `dammuk-${kind}.risutheme`), await packTheme(p));
   fs.writeFileSync(path.join(here, `dammuk-${kind}.colorScheme.json`), JSON.stringify(schemes[kind], null, 2) + '\n');
 }
 console.log('built', fs.readdirSync(here).filter((f) => /risutheme|colorScheme/.test(f)).join(', '));

@@ -142,22 +142,22 @@
             : (folderFilter ? `Saved "${folderFilter}" collection JSON.` : 'Saved bookmarks JSON.'))
     }
     async function importCollectionFromInput(el?: HTMLInputElement) {
-        const file = el?.files?.[0]
-        if (!file) return
+        const files = Array.from(el?.files ?? [])
+        if (!files.length) return
         el.value = ''
-        try {
-            if (file.size > 5 * 1024 * 1024) throw Error('Too large')
-            const raw = await file.text()
-            const before = library.bookmarks.length + library.saved.length
-            const merged = mergeCollection(library, raw, !!host)
-            const count = merged.bookmarks.length + merged.saved.length - before
-            library = merged
-            status = ko ? `${count}개를 추가했어요.` : `Added ${count} items.`
-            notify?.(status)
-        } catch {
-            status = ko ? '5MB 이하의 RisuRegion JSON 파일을 선택해 주세요.' : 'Choose a RisuRegion JSON file up to 5 MB.'
-            notify?.(status)
+        const before = library.bookmarks.length + library.saved.length
+        let failed = 0
+        for (const file of files) {
+            try {
+                if (file.size > 5 * 1024 * 1024) throw Error('Too large')
+                library = mergeCollection(library, await file.text(), !!host)
+            } catch { failed++ }
         }
+        const count = library.bookmarks.length + library.saved.length - before
+        status = failed === files.length
+            ? (ko ? '5MB 이하의 RisuRegion JSON 파일을 선택해 주세요.' : 'Choose RisuRegion JSON files up to 5 MB each.')
+            : (ko ? `${count}개 추가` : `Added ${count} items`) + (failed ? (ko ? ` · ${failed}개 파일 실패` : ` · ${failed} files failed`) : '')
+        notify?.(status)
     }
     async function importCollection() {
         await importCollectionFromInput(fileInput)
@@ -227,7 +227,7 @@
         <small>{ko ? '북마크, 폴더, 메모와 저장한 검색만 옮겨요. 가져올 때 기존 항목은 유지해요.' : 'Includes bookmarks, folders, notes and saved searches. Existing entries are kept.'}</small>
         <div class="rr-row">
             <button class="rr-button" onclick={() => downloadCollection()}><Download size={15}/>{ko ? '내보내기' : 'Export'}</button>
-            <input type="file" accept=".json,application/json" bind:this={fileInput} hidden onchange={importCollection} />
+            <input type="file" multiple accept=".json,application/json" bind:this={fileInput} hidden onchange={importCollection} />
             <button class="rr-button" onclick={() => fileInput.click()}>{ko ? '가져오기' : 'Import'}</button>
             {#if status}<small role="status">{status}</small>{/if}
         </div>
@@ -283,7 +283,7 @@
                 {/if}
             {/if}
             {#if !history}
-                <input type="file" accept=".json,application/json" bind:this={quickImportInput} hidden onchange={() => importCollectionFromInput(quickImportInput)} />
+                <input type="file" multiple accept=".json,application/json" bind:this={quickImportInput} hidden onchange={() => importCollectionFromInput(quickImportInput)} />
                 <button class="rr-button" onclick={() => quickImportInput?.click()}>{ko ? '컬렉션 가져오기' : 'Import JSON'}</button>
             {/if}
             <div class="rr-spacer"></div>

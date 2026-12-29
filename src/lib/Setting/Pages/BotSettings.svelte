@@ -43,7 +43,7 @@
     import AuxModelSelectors from './Model/AuxModelSelectors.svelte'
     import CustomModelsSettings from './Model/CustomModelsSettings.svelte'
     import { downloadFile } from "src/ts/globalApi.svelte";
-    import { selectSingleFile } from "src/ts/util";
+    import { pickImports } from "src/ts/importFiles";
     import { alertError } from "src/ts/alert";
     import { RefreshCwIcon } from "@lucide/svelte";
     import ModelRotationSection from "src/lib/NewUI/ModelRotationSection.svelte";
@@ -791,15 +791,14 @@
                 downloadFile('bias.json', JSON.stringify(DBState.db.bias ?? [], null, 2))
             }}><DownloadIcon /></button>
             <button class="font-medium cursor-pointer hover:text-textcolor" aria-label="import" onclick={async () => {
-                const sel = await selectSingleFile(['json'])
-                if (!sel) return
-                try {
-                    const parsed = JSON.parse(new TextDecoder().decode(sel.data))
-                    if (!isBiasList(parsed)) throw new Error('invalid bias list')
-                    DBState.db.bias = parsed
-                } catch {
-                    alertError(language.errors.noData)
-                }
+                let first = true
+                await pickImports(['json'], async file => {
+                    const parsed = JSON.parse(new TextDecoder().decode(file.data))
+                    if (!isBiasList(parsed)) throw Error(language.errors.noData)
+                    DBState.db.bias = first ? parsed : [...DBState.db.bias, ...parsed]
+                    first = false
+                    return true
+                })
             }}><HardDriveUploadIcon /></button>
         </div>
     </ShAccordion>

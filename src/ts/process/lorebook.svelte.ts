@@ -6,7 +6,7 @@ import type { Message, loreBook } from "../storage/database.svelte";
 import { DBState } from '../stores.svelte';
 import { tokenize } from "../tokenizer";
 import { risuChatParser } from "../parser/parser.svelte";
-import { findCharacterbyId, pickHashRand, selectSingleFile } from "../util";
+import { findCharacterbyId, pickHashRand } from "../util";
 import { alertError, notifySuccess } from "../alert";
 import { language } from "../../lang";
 import { downloadFile } from "../globalApi.svelte";
@@ -931,19 +931,14 @@ export async function importLoreBook(mode:'global'|'local'|'sglobal'){
         return
     }
 
-    const lorebook = (await selectSingleFile(['json', 'lorebook']))?.data
-    if(!lorebook){
-        return
-    }
-
-    try {
+    const { pickImports } = await import('../importFiles')
+    await pickImports(['json','lorebook'], async ({ data: lorebook }) => {
         const targetStillExists =
             mode === 'sglobal' ? DBState.db.loreBook.includes(globalPage) :
             mode === 'global' ? DBState.db.characters.includes(character) :
             DBState.db.characters.includes(character) && character.chats.includes(chat)
         if(!targetStillExists){
-            alertError('The import target was removed while the file dialog was open. Please try again.')
-            return
+            throw Error('The import target was removed while the file dialog was open. Please try again.')
         }
         const lore =
             mode === 'sglobal' ? globalPage.data :
@@ -951,7 +946,7 @@ export async function importLoreBook(mode:'global'|'local'|'sglobal'){
             (chat.localLore ??= [])
 
         const importedlore = JSON.parse(Buffer.from(lorebook).toString('utf-8'))
-        if(importedlore.type === 'risu' && importedlore.data){
+        if(importedlore.type === 'risu' && Array.isArray(importedlore.data)){
             const datas:loreBook[] = importedlore.data
             for(const data of datas){
                 lore.push(data)
@@ -960,10 +955,9 @@ export async function importLoreBook(mode:'global'|'local'|'sglobal'){
         else if(importedlore.entries){
             const entries:{[key:string]:CCLorebook} = importedlore.entries
             lore.push(...convertExternalLorebook(entries))
-        }
-    } catch (error) {
-        alertError(error)
-    }
+        } else throw Error(language.errors.noData)
+        return true
+    })
 }
 
 export interface CCLorebook{

@@ -21,7 +21,7 @@
     import { alertConfirm, alertError, notifyError, notifySuccess } from "src/ts/alert";
     import { DBState, selectedCharID } from 'src/ts/stores.svelte';
     import { downloadFile, requestImmediateSave } from "src/ts/globalApi.svelte";
-    import { selectSingleFile } from "src/ts/util";
+    import { pickImports } from "src/ts/importFiles";
     import { tokenizePreset } from "src/ts/process/prompt";
     import { getCharToken } from "src/ts/tokenizer";
     import { MEMORY_PRESET_OFF, createMemoryPreset, syncMemoryMirror } from "src/ts/process/memory/memoryPresets";
@@ -117,11 +117,9 @@
     }
 
     async function importPreset() {
-        try {
-            const bytesImport = (await selectSingleFile(['json']))?.data
-            if (!bytesImport) return
+        await pickImports(['json'], async ({ data: bytesImport }, single) => {
             const objImport = JSON.parse(Buffer.from(bytesImport).toString('utf-8'))
-            if (objImport.type !== 'risu' || !objImport.data) return
+            if (objImport.type !== 'risu' || !objImport.data) throw Error(language.unsupportedFileType)
             const data = objImport.data
             const settings = data.settings ?? data.canon?.settings
             // Older hybrid presets may still contain usable HypaV3 settings.
@@ -130,10 +128,9 @@
             const preset = createMemoryPreset(data.name || 'Imported Preset', v4(), settings)
             DBState.db.memoryPresets = [...presets, preset]
             save()
-            notifySuccess(language.successImport)
-        } catch (error) {
-            alertError(`${error}`)
-        }
+            if (single) notifySuccess(language.successImport)
+            return true
+        })
     }
 
     // HypaV3 ratio guards: the two ratios share a 0..1 budget.

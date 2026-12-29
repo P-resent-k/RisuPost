@@ -5,6 +5,7 @@ import type { RisuPlugin } from '../plugins/plugins.svelte';
 import type {triggerscript as triggerscriptMain} from '../process/triggers';
 import type { NAISettings } from '../process/models/nai';
 import type { ColorScheme } from '../gui/colorscheme';
+import type { NewUiLayout } from '../gui/newUiLayouts';
 import type { PromptItem, PromptSettings } from '../process/prompt';
 import type { OobaChatCompletionRequestParams } from '../model/ooba';
 import type { HypaV3Settings, HypaV3Preset } from '../process/memory/hypav3Preset'
@@ -61,6 +62,11 @@ export interface PromptPresetFolder {
 }
 
 export interface Database{
+    /** Private opt-ins keyed by character/chat. Never enable paid draws from an imported chat. */
+    illustrationAuto?: string[]
+    illustrationTagPresets?: import('../postTools/artTags').TagPreset[]
+    illustrationReferences?: import('../postTools/artReference').StoredReference[]
+    illustrationCast?: import('../postTools/artCast').CastMember[]
     characters: character[],
     apiType: string
     openAIKey: string
@@ -124,6 +130,7 @@ export interface Database{
     iconsize:number
     theme: string
     nodeOnlyStandardChatWidth: 'standard' | 'wide' | 'full'
+    newUiNavigation?: NewUiLayout
     subModel:string
     emotionPrompt: string,
     formatversion:number
@@ -766,6 +773,7 @@ export interface ChatBranchMeta{
 }
 
 export interface character{
+    illustrationCast?: import('../postTools/artCast').CastMember[]
     type?:"character"
     name:string
     image?:string
@@ -1057,6 +1065,7 @@ export interface themePreset{
     // Theme tab (submenu 0)
     theme: string
     nodeOnlyStandardChatWidth?: 'standard' | 'wide' | 'full'
+    newUiNavigation?: Database['newUiNavigation']
     guiHTML: string
     customCSS: string
     waifuWidth: number

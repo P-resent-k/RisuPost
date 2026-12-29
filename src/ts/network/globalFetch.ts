@@ -1,4 +1,5 @@
 import { standaloneWeb, directHint } from '../web/standalone'
+import { omitImagePayload } from './imageLog'
 // globalFetch: JSON requests to other hosts (plain fetch, userscript fetch or
 // the server's /proxy2), with the request log. Moved out of globalApi.svelte.ts
 // (0.9.0 R1), which re-exports it.
@@ -156,7 +157,7 @@ function addFetchLogInGlobalFetch(response: any, success: boolean, url: string, 
             // writes one key per byte, turning 1MB into tens of MB of text.
             if (value instanceof ArrayBuffer) return `[ArrayBuffer: ${value.byteLength} bytes]`
             if (ArrayBuffer.isView(value)) return `[${value.constructor.name}: ${value.byteLength} bytes]`
-            return JSON.stringify(value, null, 2)
+            return JSON.stringify(value, arg.logCategory === 'image' ? omitImagePayload : undefined, 2)
         } catch {
             return `${value}`
         }

@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">Open in browser</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">Download</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.0">1.7.0 notes</a> ·
+  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.1">1.7.1 notes</a> ·
   <a href="docs/en/post-tools.md">Guide</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">Issues</a><br />
   <a href="README.md">한국어</a> · <strong>English</strong>
@@ -27,6 +27,12 @@
 Installed apps store your library on their built-in server. The browser edition saves it in your browser on this device. You choose the models for replies and images. External providers process what you send them and may charge for requests.
 
 [Install](#install-and-start-a-chat) · [Sync](#switch-devices) · [Long chats](#long-chats-and-large-characters) · [Backups](#backups-and-updates) · [Build](#building-from-source)
+
+## What's new in 1.7.1
+
+- **[40 New UI presets](themes/new-ui/README.md)** pair 20 standard layouts with 20 dedicated designs. Drop a file or theme ZIP to apply the first theme and keep the rest. Import buttons accept multiple files for collections.
+- **[Illustrate chat messages](docs/en/post-tools.md#illustrations)** with optional automation, lore-based character tags, reusable styles, four prompt fields and comic layouts. NovelAI V5 Full and Curated support individual prompts and reference images.
+- **[Mobile app lock](docs/en/post-tools.md#mobile-app-lock)** uses your device passcode or biometrics when you open or return to the app on Android, iPhone or iPad.
 
 ## What's new in 1.7.0
 
@@ -58,7 +64,7 @@ Installed apps store your library on their built-in server. The browser edition 
 - **Take your chat with you.** Start the phone server and open its address in the desktop app or a browser. A green indicator shows which screen is active. A warning helps you avoid editing an inactive copy.
 - **Reply from anywhere in the conversation.** The composer stays at the bottom as you scroll. The mobile app can show progress and play a completion sound in the background, subject to notification permissions and OS limits.
 - **Find settings as you go.** Open the [assistant](docs/en/post-tools.md) from Home, a chat or settings. Search locally for free, or review model suggestions before applying them. Find the Prompt shortcut between Home and Persona.
-- **Give recurring characters a consistent look.** Save cast and outfits, choose lighting and framing, and use reference images on supported providers. Compare up to four variants or queue up to six scenes in the [illustration workspace](docs/en/post-tools.md#cast-looks-and-references).
+- **Give recurring characters a consistent look.** Save cast and outfits, choose lighting and framing, and use reference images on supported providers. Compare up to four variations or set a range of one to six comic panels, let the app choose the framing and [edit the lettering](docs/en/post-tools.md#comics-and-gallery).
 - **Choose your screen.** Install the Mac or Linux desktop app or run [RisuPost Web](docs/en/web.md) on Windows or Linux. On iPhone you can use Safari without signing an IPA.
 
 <details>
@@ -66,12 +72,12 @@ Installed apps store your library on their built-in server. The browser edition 
 
 <p align="center">
   <img src="assets/readme/assistant-en.png" width="46%" alt="Assistant proposing to show 20 messages instead of 40" />
-  <img src="assets/readme/storyboard-en.png" width="46%" alt="Storyboard with two scenes, a lighthouse and two cups of tea" />
-  <br /><sub>Tap to enlarge. Screens from 1.0 with a sample conversation and a scripted Echo response.</sub>
+  <img src="assets/readme/illustrations-en.jpg" width="46%" alt="Illustration settings with automation, saved style tags and prompt fields" />
+  <br /><sub>Tap to enlarge. Sample assistant in 1.0 and illustration settings in 1.7.1.</sub>
 </p>
 
 - **[AI assistant](docs/en/post-tools.md)** searches settings and [CBS syntax](docs/en/bot-writing.md) locally. Choose the data a model can see. Review suggested changes and undo them before closing the panel.
-- **[Illustrations](docs/en/post-tools.md#illustrations)** start from a prompt or a conversation excerpt. Attach an image below a message while keeping the original text intact.
+- **[Illustrations](docs/en/post-tools.md#illustrations)** start from the picture icon on each message. The result appears below the message and leaves its text intact.
 
 </details>
 
@@ -103,7 +109,7 @@ The Mac app uses an ad hoc signature. It has no Developer ID signature or Apple 
 3. **Create a character or drop in a card** in PNG or `.charx` format. You can also drop in `.risum` modules and `.risup` presets. Windows can open associated files with a double-click.
 4. **Send a message.** You can visit another chat or the home screen during generation. The floating card shows progress and a word count. Move it, collapse it, or use it to stop generation.
 
-New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.7.0_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
+New installations start with the **New UI**. Each device remembers your choice. On Linux, run `sudo apt install ./RisuPost_1.7.1_linux_amd64.deb` in your downloads folder or allow the AppImage to run as a program in its file properties.
 
 <details>
 <summary>See the home and chat screens on PC and phone</summary>
@@ -118,6 +124,8 @@ New installations start with the **New UI**. Each device remembers your choice. 
 </p>
 
 These New UI examples are in Korean. To switch to the classic layout, turn off **Settings → Display → Use New RisuPost UI**.
+
+Choose **Settings → Display → Current Theme Preset → New UI themes** to compare [20 designs and 40 presets](themes/new-ui/README.md). **Standard New UI** keeps the original layout. **Themed layout** gives each design its own navigation and chat controls. Both versions save independently.
 
 </details>
 

@@ -1,0 +1,51 @@
+import XCTest
+
+final class AppLockSessionTests: XCTestCase {
+    func testBackgroundAlwaysLocksAndCancelsPendingAuthentication() throws {
+        var state = AppLockSession(enabled: true)
+        XCTAssertTrue(state.covered)
+        XCTAssertTrue(state.activate())
+        XCTAssertNil(state.begin(.disable))
+        let first = try XCTUnwrap(state.begin(.unlock))
+        state.resign()
+        state.background()
+        XCTAssertTrue(state.activate())
+        let current = try XCTUnwrap(state.begin(.unlock))
+        XCTAssertFalse(state.finish(first, verified: true))
+        XCTAssertTrue(state.covered)
+        XCTAssertTrue(state.finish(current, verified: true))
+        XCTAssertFalse(state.covered)
+        state.resign()
+        XCTAssertTrue(state.covered)
+        state.background()
+        XCTAssertTrue(state.activate())
+        XCTAssertTrue(state.covered)
+    }
+
+    func testUserMustConfirmChangesAndCancellationNeverReopensThePrompt() throws {
+        var state = AppLockSession(enabled: false)
+        XCTAssertFalse(state.activate())
+        let start = try XCTUnwrap(state.begin(.enable))
+        XCTAssertNil(state.begin(.enable))
+        XCTAssertTrue(state.finish(start, verified: true))
+        XCTAssertTrue(state.enabled)
+        let change = try XCTUnwrap(state.begin(.disable))
+        XCTAssertFalse(state.finish(change, verified: false))
+        XCTAssertTrue(state.enabled)
+        state.lockNow()
+        let unlock = try XCTUnwrap(state.begin(.unlock))
+        state.resign()
+        XCTAssertFalse(state.finish(unlock, verified: false))
+        XCTAssertFalse(state.activate())
+        XCTAssertTrue(state.covered)
+        let retry = try XCTUnwrap(state.begin(.unlock))
+        state.resign()
+        XCTAssertTrue(state.finish(retry, verified: true))
+        XCTAssertTrue(state.covered)
+        XCTAssertFalse(state.activate())
+        XCTAssertFalse(state.covered)
+        let clear = try XCTUnwrap(state.begin(.disable))
+        XCTAssertTrue(state.finish(clear, verified: true))
+        XCTAssertFalse(state.enabled)
+    }
+}

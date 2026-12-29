@@ -571,6 +571,13 @@ async fn inlay_references(State(s): State<AppState>, req: Request) -> Resp {
         .with_db(|ctx, st| -> Result<Value, String> {
             ctx.ensure_chat_store(st).map_err(|e| e.to_string())?;
             let mut refs = RefCounts { order: Vec::new(), counts: HashMap::new() };
+            // Character reference photos are account settings. They can be
+            // the only remaining use of a gallery asset, even across chats.
+            if let Some(rows) = st.cache.as_ref().and_then(|db| db.get("illustrationReferences").as_arr()) {
+                for link in rows.iter().filter_map(|row| row.get("ref").as_str()) {
+                    archive::inlay_refs_in(link, |id| refs.add(id, 1.0));
+                }
+            }
             let (mut total, mut chats) = (0.0, 0.0);
             let empty = HashMap::new();
             let store = st.chat_store.as_ref().unwrap_or(&empty);

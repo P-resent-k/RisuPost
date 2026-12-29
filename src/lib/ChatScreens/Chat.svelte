@@ -94,11 +94,12 @@
 </script>
 
 <script lang="ts">
-    import { openPostPanel } from 'src/ts/postTools/panel'
+    import ArtButton from '../PostTools/ArtButton.svelte'
+    import { illustrationAction } from 'src/ts/postTools/artActivity'
     import { branchChat } from "src/ts/chatClone";
     import { recordBranchLink } from "src/ts/chatManage/branchTree";
     import { pushChatUndo } from "src/ts/chatManage/undoStack.svelte";
-    import { inlineIllustration } from "src/ts/postTools/illustrations"
+    import { inlineIllustrations } from "src/ts/postTools/illustrations"
     import { ArrowLeft, ArrowLeftRightIcon, ArrowRight, BookmarkIcon, BotIcon, CopyIcon, PowerOff, GitBranch, HamburgerIcon, LanguagesIcon, MenuIcon, PencilIcon, RefreshCcwIcon, SplitIcon, TrashIcon, UserIcon, Volume2Icon, Scissors, EyeOff } from "@lucide/svelte"
     import { aiLawApplies, changeChatTo, foldChatToMessage, getFileSrc, createChatCopyName } from "src/ts/globalApi.svelte"
     import { ColorSchemeTypeStore } from "src/ts/gui/colorscheme"
@@ -213,12 +214,31 @@
     const selectedChar = $derived(DBState.db.characters?.[selIdState.selId])
     const selectedChat = $derived(selectedChar?.chats?.[selectedChar.chatPage])
     const currentMsg = $derived(idx >= 0 ? selectedChat?.message?.[idx] : undefined)
+    const turnTime = $derived.by(() => {
+        if (!currentMsg?.time) return undefined
+        const date = new Date(currentMsg.time)
+        return Number.isFinite(date.getTime()) ? date.toTimeString().slice(0, 5) : undefined
+    })
     const inlineArt = $derived.by(() => {
         if (idx < 0 || DBState.db.hideAllImages) return
         const room = selectedChat
         if (!room?.postArt) return
-        return inlineIllustration(room, room.message[idx])
+        return inlineIllustrations(room, room.message[idx])
     })
+    const canDraw = $derived(idx >= 0 && !DBState.db.hideAllImages && !isStreaming && !isOptimizedStreamingMessage &&
+        !currentMsg?.disabled && !currentMsg?.isComment && !!currentMsg?.data?.trim() &&
+        (currentMsg.role === 'user' || currentMsg.role === 'char'))
+    async function drawIllustration() {
+        if (!canDraw) return
+        const room = selectedChat
+        const person = selectedChar
+        const turn = idx
+        const row = currentMsg
+        const data = row.data
+        const api = await import('src/ts/postTools/illustrationRun')
+        if (room.message[turn] !== row || row.data !== data) return
+        await api.requestIllustration(person, room, turn, row.chatId && room.postArt?.pending?.source?.id === row.chatId ? 'resume' : 'manual')
+    }
     const resolvedChatId = $derived(chatId || currentMsg?.chatId || '')
     const isPlayground = $derived(selectedChar?.chaId === '§playground')
     let translationViewControlsDisabled = $derived(editMode || editTranslationMode || loadingTranslationEdit)
@@ -654,9 +674,9 @@
             tts: () => { void speakMessage() },
             bookmark: () => { void toggleBookmark() },
             branch: () => { void branchMessage() },
-            tools: !disabled && !editMode ? {
-                ko: DBState.db.language === 'ko',
-                illustration: () => openPostPanel('illustration', idx),
+            illustration: canDraw && !editMode && !editTranslationMode ? {
+                ...illustrationAction(selectedChat, idx, currentMsg.chatId, DBState.db.sdProvider, DBState.db.language === 'ko'),
+                run: drawIllustration,
             } : undefined,
             toggleDisabled: () => { void toggleMessageDisabled() },
             toggleCutAbove: () => { void toggleCutAbove() },
@@ -1176,15 +1196,18 @@
                     {rawStreamingText} />
             {/key}
         </span>
-        {#if inlineArt && !editMode && !editTranslationMode}
-            <button type="button" class="post-inline-art" onclick={() => openPostPanel('illustration', idx)}
-                aria-label={DBState.db.language === 'ko' ? '삽화 크게 보기' : 'View illustration'}>
-                {#await import('../PostTools/ArtImage.svelte')}
+        {#if !editMode && !editTranslationMode}
+            {#if inlineArt?.length}
+                {#await import('../PostTools/InlineIllustrations.svelte')}
                     <span data-risu-art="pending"></span>
                 {:then art}
-                    <art.default item={inlineArt} ko={DBState.db.language === 'ko'} />
+                    <art.default items={inlineArt} ko={DBState.db.language === 'ko'} turn={idx} text={currentMsg.data}
+                        root={translated || translating ? undefined : bodyRoot} />
                 {/await}
-            </button>
+            {/if}
+            {#if canDraw && DBState.db.theme !== ''}
+                <ArtButton chat={selectedChat} at={idx} id={currentMsg.chatId} ko={DBState.db.language === 'ko'} draw={drawIllustration} />
+            {/if}
         {/if}
         {#if idx >= 0 && !editMode && !editTranslationMode && !isOptimizedStreamingMessage && partialEditEnabled && (DBState.db.enableBlockPartialEdit || DBState.db.enableDragPartialEdit)}
             <PartialEditController
@@ -1216,6 +1239,9 @@
         {:else}
             <span class="text-xs">{statusMessage}</span>
             <div class="flex items-center ml-2 gap-2 flex-wrap justify-end">
+                {#if canDraw && !editMode && !editTranslationMode && DBState.db.theme === ''}
+                    <ArtButton chat={selectedChat} at={idx} id={currentMsg.chatId} ko={DBState.db.language === 'ko'} draw={drawIllustration} />
+                {/if}
                 {@render translationButton()}
                 {#if wide640.current}
                     {@render majorIconButtonsBody(false)}
@@ -1645,15 +1671,17 @@
      use:contextMenu={{ items: messageMenu, label: language.contextMenu.messageMenu, native: MESSAGE_MENU_NATIVE, touchText: '.chattext' }}
      onclickcapture={handleButtonTriggerWithin}
      onsubmitcapture={handleFormTriggerWithin}>
-    <div class="text-textcolor grow max-w-full sm:px-4 py-4">
+    <div class="rp-turn-frame text-textcolor grow max-w-full sm:px-4 py-4"
+        data-rp-channel={idx === -1 && DBState.db.newUiNavigation === 'channels'
+            ? language.newUi.channelWelcome(selectedChat?.name || language.newUi.untitledChat) : undefined}>
         {#if !blankMessage}
             {@const nodeOnlyWidthClass =
                 DBState.db.nodeOnlyStandardChatWidth === 'full' ? 'max-w-full' :
                 DBState.db.nodeOnlyStandardChatWidth === 'wide' ? 'max-w-6xl' :
                 'max-w-3xl'}
-            <div class="flex flex-col w-full min-w-0 {nodeOnlyWidthClass} mx-auto py-6 px-4 sm:px-8 bg-bgcolor sm:rounded-lg">
+            <div class="rp-turn flex flex-col w-full min-w-0 {nodeOnlyWidthClass} mx-auto py-6 px-4 sm:px-8 bg-bgcolor sm:rounded-lg">
                 <!-- Header: icon + name -->
-                <div class="flex items-center gap-3 mb-4">
+                <div class="rp-turn-head flex items-center gap-3 mb-4">
                     {@render senderIcon({rounded: DBState.db.roundIcons})}
                     {#if isPlayground && currentMsg}
                         <span class="text-lg sm:text-xl text-textcolor flex items-center">
@@ -1667,19 +1695,19 @@
                             }}><ArrowLeftRightIcon size="18" /></button>
                         </span>
                     {:else if !$HideIconStore}
-                        <span class="text-lg sm:text-xl text-textcolor">{name}</span>
+                        <span class="text-lg sm:text-xl text-textcolor" title={name} data-rp-time={turnTime}>{name}</span>
                     {/if}
                 </div>
                 <!-- Body: message text -->
-                <div class="mb-3 leading-relaxed">
+                <div class="rp-turn-body mb-3 leading-relaxed">
                     {@render textBox()}
                 </div>
                 <!-- Footer: geninfo + buttons -->
-                <div class="flex flex-wrap items-center justify-between pt-2 border-t border-darkborderc border-opacity-30 text-textcolor2 gap-2">
-                    <div class="min-w-0">
+                <div class="rp-turn-foot flex flex-wrap items-center justify-between pt-2 border-t border-darkborderc border-opacity-30 text-textcolor2 gap-2">
+                    <div class="rp-turn-info min-w-0">
                         {@render genInfo()}
                     </div>
-                    <div class="w-full sm:w-auto ml-auto">
+                    <div class="rp-turn-tools w-full sm:w-auto ml-auto">
                         {@render iconButtons()}
                     </div>
                 </div>
@@ -1840,8 +1868,3 @@
     "border-amber-500": disabled === 'allBefore',
 }}></div>
 {/if}
-
-<style>
-    .post-inline-art { display: block; width: min(100%, 32rem); margin: 1rem auto 0; border-radius: 10px; cursor: zoom-in }
-    .post-inline-art:focus-visible { outline: 2px solid var(--risu-theme-primary); outline-offset: 3px }
-</style>

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RisuPost · New UI {{version}} · {{total}}개 프리셋</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #f8f8f5; color: #20201e; word-break: keep-all;
+    font: 15px/1.55 "Pretendard", "Apple SD Gothic Neo", system-ui, sans-serif;
+  }
+  main { max-width: 1440px; margin: auto; padding: 40px 4%; display: grid; grid-template-columns: 188px minmax(0,1fr); gap: 44px; }
+  a { color: inherit; text-decoration: none; }
+  a:focus-visible { outline: 3px solid #b52648; outline-offset: 3px; }
+  aside { align-self: start; position: sticky; top: 28px; overflow-y: auto; max-height: calc(100vh - 56px); }
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 800; margin-bottom: 24px; }
+  .brand::before { content: ""; width: 17px; height: 17px; background: #bf2e51; border-radius: 5px; transform: rotate(-10deg); }
+  nav { display: grid; font-size: 14px; color: #444442; }
+  nav a { font-variant-numeric: tabular-nums; padding: 7px 2px; border-bottom: 1px solid #deded9; }
+  nav a:hover, section header a:hover { color: #a52141; text-decoration: underline; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(30px, 4vw, 54px); letter-spacing: -.045em; line-height: 1.22; margin-bottom: 14px; }
+  h1 span { color: #a52243; font-weight: 500; }
+  h2 { font-size: clamp(19px, 2vw, 25px); letter-spacing: -.032em; }
+  p { color: #555550; }
+  section { padding: 26px 0 38px; margin-top: 14px; border-top: 1px solid #ccccc5; }
+  section:first-of-type { margin-top: 32px; }
+  section header { display: flex; align-items: baseline; gap: 6px 10px; flex-wrap: wrap; }
+  section span { color: #ad2345; font: 600 16px/1.4 ui-monospace, monospace; }
+  section p { margin: 4px 0 18px; }
+  article { min-width: 0; }
+  section { scroll-margin-top: 72px; }
+  h3 { margin: 0; font-size: 16px; }
+  [data-variant] { margin-top: 20px; }
+  [data-variant] + [data-variant] { margin-top: 32px; }
+  [data-variant="standard"] h3 { color: #0d6262; }
+  [data-variant="themed"] h3 { color: #982040; }
+  .drawer { width: min(100%, 320px); }
+  .pair { align-items: start; }
+  fieldset {
+    display: flex; width: fit-content; max-width: 100%; align-items: center; flex-wrap: wrap;
+    position: sticky; z-index: 1; top: 6px; gap: 4px; margin: 20px 0; padding: 4px;
+    background: #eeede8; border: 1px solid #d8d7d3; border-radius: 12px;
+  }
+  fieldset legend, fieldset input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  fieldset label { cursor: pointer; font-size: 14px; font-weight: 600; border-radius: 8px; padding: 8px 16px; }
+  fieldset label:has(:checked) { background: #282724; color: white; }
+  fieldset label:has(:focus-visible) { outline: 2px solid #a82243; }
+  article:has([value="standard"]:checked) [data-variant="themed"],
+  article:has([value="themed"]:checked) [data-variant="standard"] { display: none; }
+  details summary { color: #8c1834; font-weight: 600; cursor: pointer; margin: 16px 0 12px; }
+  section header a { margin-left: auto; font: 14px/1.5 ui-monospace, monospace; color: #8c1834; overflow-wrap: anywhere; }
+  section .pair { display: grid; grid-template-columns: minmax(0, 1fr) 23%; align-items: start; gap: 2%; }
+  img { display: block; width: 100%; height: auto; border-radius: 8px; box-shadow: 0 0 0 1px #25201e22; }
+  @media (max-width: 930px) {
+    main { display: block; padding: 20px; }
+    aside { position: static; max-height: none; margin-bottom: 22px; }
+    .brand { margin-bottom: 10px; }
+    nav { display: flex; overflow-x: auto; gap: 18px; }
+    nav a { white-space: nowrap; }
+    section header a { margin-left: 0; }
+  }
+  @media (max-width: 600px) {
+    fieldset label { font-size: 13px; padding-inline: 11px; }
+    section .pair { grid-template-columns: 1fr; gap: 17px; }
+    section .pair a:last-child { width: min(74%, 330px); margin: auto; }
+    section header a { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<main id="top">
+  <aside>
+    <a href="#top" class="brand">RisuPost</a>
+    <nav aria-label="테마 목록"><!-- navigation --></nav>
+  </aside>
+  <article>
+    <h1>New UI 테마 <span>{{count}}종</span></h1>
+    <p><strong>{{version}} · 프리셋 {{total}}개</strong></p>
+    <p>RisuPost 1.7.1 앱 창에 <strong>.risutheme 또는 테마 ZIP</strong>을 끌어다 놓으면 첫 번째 유효한 테마가 적용됩니다. 나머지도 목록에 저장됩니다.</p>
+    <p>설정 → 디스플레이 → 현재 테마 프리셋에서 <strong>가져오기</strong>를 누르면 여러 파일을 한꺼번에 추가할 수 있습니다.
+       기본형은 기존 New UI 배치를 유지하고 전용형은 테마별 화면 구성을 사용합니다.</p>
+    <!-- variant selector -->
+    <!-- themes -->
+  </article>
+</main>
+</body>
+</html>
