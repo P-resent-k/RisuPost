@@ -1,18 +1,19 @@
 import { describe, it, expect } from 'vitest'
 import { get } from 'svelte/store'
 import { beginTool, activeTools, toolsBusy, closeWarning } from './activity'
-import { openPostPanel, closePostPanel, requestPostClose, postPanel, memoryEditorDirty } from './panel'
+import { openPostPanel, closePostPanel, requestPostClose, postPanel } from './panel'
 
 describe('independent tool windows', () => {
-    it('keeps a changed memory mounted until save or explicit discard, including system back', () => {
-        openPostPanel('memory')
-        memoryEditorDirty.set(true)
+    it('prevents navigation away from a file transfer until completion or explicit close', () => {
+        openPostPanel('offline')
+        const complete = beginTool('offline')
         expect(requestPostClose()).toBe(true)
         expect(get(closeWarning)).toBe(true)
         openPostPanel('illustration')
-        expect(get(postPanel)?.tab).toBe('memory')
+        expect(get(postPanel)?.tab).toBe('offline')
         expect(closePostPanel(true)).toBe(true)
-        expect(get(memoryEditorDirty)).toBe(false)
+        expect(get(closeWarning)).toBe(false)
+        complete()
     })
     it('keeps a native work lease until all requests and their nested saves finish', () => {
         const controller = new AbortController()
@@ -27,12 +28,12 @@ describe('independent tool windows', () => {
         expect(get(activeTools)).toEqual(new Set(['illustration']))
         c()
         expect(get(toolsBusy)).toBe(false)
-        beginTool('memory', controller.signal)()
+        beginTool('assistant', controller.signal)()
         expect(get(toolsBusy)).toBe(false)
     })
     it('warns before closing a paid request and clears the warning on completion', () => {
-        openPostPanel('memory')
-        const complete = beginTool('memory')
+        openPostPanel('illustration')
+        const complete = beginTool('illustration')
         expect(requestPostClose()).toBe(true)
         expect(get(closeWarning)).toBe(true)
         expect(get(postPanel)).not.toBeNull()

@@ -2,7 +2,7 @@
 
 ## Character description and greeting
 
-Use the description for lasting details and the greeting to show a speaking style. For example, a greenhouse keeper who records every promise on paper could greet the visitor by folding an envelope and asking, “Have you come for the key?” Put conditional background in the lorebook and track recent promises in PostMemory.
+Use the description for lasting details and the greeting to show a speaking style. For example, a greenhouse keeper who records every promise on paper could greet the visitor by folding an envelope and asking, “Have you come for the key?” Put conditional background in the lorebook and track recent promises in your chat notes.
 
 ## CBS syntax and variables
 

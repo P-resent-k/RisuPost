@@ -368,7 +368,7 @@ export const helpEn = {
         claudeBatching:
             "Use Claude Batch API to process requests in batches. Cheaper, but responses are not immediate and may take minutes to hours. Best for background work.",
         useRapidCbs:
-            "Choose the built-in JavaScript parser, RapidCBS (Rust/WASM), or experimental RapidCBS 2.0. Version 2.0 reuses unchanged parts of templates and indexes repeated array and dictionary lookups. If a bot behaves differently, switch back here. A load failure uses the built-in parser.",
+            "RapidCBS 2.0 is the default. It reuses unchanged parts of templates and speeds up repeated list and dictionary lookups. If a bot behaves differently, switch to the previous RapidCBS or choose JavaScript. Your choice survives a restart. If the engine cannot load, JavaScript runs until you retry or reconnect.",
         rememberToolUsage:
             "Keep tool-use results in chat so later responses can refer to them. When off, tool results are treated as one-off data.",
         bookmark:

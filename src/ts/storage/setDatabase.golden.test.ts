@@ -156,6 +156,23 @@ function frozenBackupDb() {
 }
 
 describe('G14 setDatabase golden', () => {
+    // 1.7 adds useRapidCbs and rapidCbsVersion to all four fixtures so a
+    // versionless 1.6.x database picks up the new default exactly once.
+    test('RapidCBS 2.0 is the default for new and pre-1.7 databases', () => {
+        for (const input of [{}, { useRapidCbs: false }, { useRapidCbs: true }]) {
+            expect(run(input).db).toMatchObject({ useRapidCbs: true, rapidCbsVersion: 2 })
+        }
+    })
+    test('retains explicit 1.7 engine choices across reloads and imports', () => {
+        for (const useRapidCbs of [false, true]) {
+            for (const rapidCbsVersion of [1, 2]) {
+                const choice = { useRapidCbs, rapidCbsVersion }
+                const restored = run({ ...legacy, ...choice }).db
+                expect(restored).toMatchObject(choice)
+                expect(run(restored).db).toMatchObject(choice)
+            }
+        }
+    })
     test('empty database {}', async () => {
         await expect(pretty(run({}))).toMatchFileSnapshot(SNAP + 'empty.json')
     })

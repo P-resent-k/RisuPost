@@ -1,6 +1,5 @@
 // @vitest-environment node
 import { describe, test, expect } from 'vitest'
-import { sourceOf, sourcesCurrent, locateSources } from '../process/memory/memoryBook'
 import type { Chat } from '../storage/databaseTypes'
 import { packChatCopy, openChatCopy } from './offlineChat'
 
@@ -10,15 +9,23 @@ function sample(): Chat {
     const row = {role, chatId:'m-1', time:111, data:'private 🎈\nline two\n', swipes: ['다른 대사'], swipeId:0}
     return {
         id:'source', name:'private name', note:'메모', message:[row, {role:'char', chatId:'m-2', data:'안녕', disabled:'allBefore'}],
-        localLore:[], bookmarks:['m-1'], bookmarkNames:{'m-1':'첫 대사'},
-        postMemory:{ cards:[{kind:'person', id:'c1', sources:[sourceOf(row)], keywords:['나'], updated:1,
-            state:'pinned', title:'제목', text:'기억'}], reviewed:{...sourceOf(row),offset:0}, excluded:['m-2'] },
+        localLore:[], bookmarks:['m-1'], bookmarkNames:{'m-1':'첫 대사'}, memoryPresetId:'hypa', supaMemory:true,
+        postMemory:{ cards:[{sources:[{id:'m-1'}], text:'not-for-copy'}], excluded:['m-2'] },
         scriptstate:{ secret: 'not-for-copy' },
         modules:['untrusted module'],
     }
 }
 
 describe('encrypted offline copy', () => {
+    test('a chat loaded after migration stays off on a device without retired preset IDs', async () => {
+        const chat = sample()
+        chat.memoryPresetId = 'retired'
+        const packet = await packChatCopy(bot, chat, undefined, undefined, { retiredMemoryPresetIds: ['retired'] })
+        const copy = await openChatCopy(await packet.file.arrayBuffer(), packet.code)
+        expect(copy.chat).toMatchObject({ memoryPresetId: 'off', supaMemory: false })
+        expect(chat).toMatchObject({ memoryPresetId: 'retired', supaMemory: true })
+    })
+
     test('preserves independent references, disabled turns and optional draft without executable or request state', async () => {
         const chat = sample()
         const row = chat.message[0]
@@ -37,13 +44,13 @@ describe('encrypted offline copy', () => {
         expect(copy.message[0].chatId).not.toBe(row.chatId)
         expect(copy.bookmarkNames[copy.message[0].chatId]).toBe('첫 대사')
         expect(copy.bookmarks).toEqual([copy.message[0].chatId])
-        expect(copy.postMemory.excluded).toEqual([copy.message[1].chatId])
-        expect(copy.postMemory.reviewed.id).toBe(copy.message[0].chatId)
-        const isCurrent = () => sourcesCurrent(copy.postMemory.cards[0],
-            locateSources(copy.message,copy.postMemory.cards,copy.postMemory.excluded))
-        expect(isCurrent()).toBe(false) // still hidden by allBefore
-        copy.message[1].disabled = false
-        expect(isCurrent()).toBe(true)
+        expect(copy).toMatchObject({ memoryPresetId:'hypa', supaMemory:true })
+        expect(copy.toolHiddenTurns).toEqual([copy.message[1].chatId])
+        expect(copy).not.toHaveProperty('postMemory')
+        expect(chat.postMemory).toMatchObject({ excluded:['m-2'] })
+        const next = await packChatCopy(bot,copy)
+        const replay = (await openChatCopy(await next.file.arrayBuffer(),next.code)).chat
+        expect(replay.toolHiddenTurns).toEqual([replay.message[1].chatId])
         expect(row.chatId).toBe('m-1')
         expect(JSON.stringify(copy)).not.toMatch(/secret|untrusted module|not-for-copy/)
         const again = await openChatCopy(bytes, packed.code)

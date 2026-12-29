@@ -2,7 +2,7 @@ import { it, expect, describe } from 'vitest'
 import { artId, artPrompt, artSupport, gallery, imageSeed, inlineIllustration, normalizeLook,
     removeIllustration, saveIllustration, imageExtension, type Illustration } from './illustrations'
 import { reissueMessageIds } from '../chatClone'
-import { sourceOf } from '../process/memory/memoryBook'
+import { sourceOf } from './sceneSources'
 import type { Chat } from '../storage/databaseTypes'
 
 const room = (): Chat => ({name:'A',note:'',localLore:[],message:[
@@ -36,28 +36,21 @@ describe('illustration storage', () => {
         expect(inlineIllustration(chat,chat.message[0])).toBeUndefined()
         expect(JSON.stringify(chat.message)).toBe(before)
     })
-    it('remaps memory and art on branch and removes material from the discarded future', () => {
+    it('remaps art and hidden turns on a branch and removes material from the discarded future', () => {
         const chat = room()
         const first = sample(chat)
         saveIllustration(chat, first)
         saveIllustration(chat, sample(chat,1,2))
-        chat.postMemory = {
-            excluded:['m1','m2'],
-            cards:chat.message.map((m,i) => ({
-                id:'fact-'+i, kind:'fact', title:'Fact', text:m.data, sources:[sourceOf(m)], state:'related', keywords:[], updated:4
-            }))
-        }
+        chat.toolHiddenTurns = ['m1','m2']
         const clone = structuredClone(chat)
         clone.message.pop()
         reissueMessageIds(clone, ['m1','m2'])
         const next = clone.message[0].chatId
         expect(next).not.toBe('m1')
-        expect(clone.postMemory.cards).toHaveLength(1)
-        expect(clone.postMemory.cards[0].sources[0].id).toBe(next)
-        expect(clone.postMemory.excluded).toEqual([next])
+        expect(clone.toolHiddenTurns).toEqual([next])
         expect(gallery(clone)).toHaveLength(1)
         expect(inlineIllustration(clone,clone.message[0]).ref).toBe(first.ref)
-        expect(chat.postMemory.cards[0].sources[0].id).toBe('m1')
+        expect(chat.toolHiddenTurns).toEqual(['m1','m2'])
     })
     it('validates refs, formats, seeds and styles without evaluating templates', () => {
         expect(artId('https://bad.invalid/a')).toBeUndefined()

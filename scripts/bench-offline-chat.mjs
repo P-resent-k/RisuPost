@@ -13,7 +13,6 @@ const hook = registerHooks({
     }
 })
 const { packChatCopy, openChatCopy } = await import('../src/ts/sync/offlineChat.ts')
-const { sourceOf } = await import('../src/ts/process/memory/memoryBook.ts')
 hook.deregister()
 
 const pairs = Array.from({length: turns}, (_, i) => ({
@@ -22,7 +21,7 @@ const pairs = Array.from({length: turns}, (_, i) => ({
 const bot = { chaId: 'fixture', name: 'test' }
 const chat = {
     id: 'original', name: 'fixture-chat', message: pairs, note: 'offline',
-    bookmarks: [pairs.at(-1).chatId], postMemory: { cards: [], reviewed: { ...sourceOf(pairs[0]), offset: 0 } },
+    bookmarks: [pairs.at(-1).chatId], toolHiddenTurns: [pairs[0].chatId],
 }
 async function timed(task) {
     const start = performance.now()
@@ -48,7 +47,7 @@ const open = await timed(() => openChatCopy(bytes, pack.value.code))
 const copy = open.value.chat
 assert.equal(copy.message.length, turns)
 assert.notEqual(copy.id, chat.id)
-assert.equal(copy.postMemory.reviewed.id, copy.message[0].chatId)
+assert.equal(copy.toolHiddenTurns[0], copy.message[0].chatId)
 assert.equal(copy.bookmarks[0], copy.message.at(-1).chatId)
 assert.equal(new Set(copy.message.map(m => m.chatId)).size, turns)
 for (let i = 0; i < turns; i++) {

@@ -33,7 +33,7 @@ export function summarizeLoad(db: Database, char?: character, chat?: Chat, selec
         })).sort((a,b) => b.characters - a.characters).slice(0, 8) : undefined,
         currentBot: char ? { assets: char.additionalAssetManifest?.count ?? count(char.additionalAssets),
             lore: count(char.globalLore), scripts: count(char.customscript), triggers: count(char.triggerscript) } : undefined,
-        currentChat: chat && !chat._placeholder ? { turns: count(chat.message), cards: count(chat.postMemory?.cards),
+        currentChat: chat && !chat._placeholder ? { turns: count(chat.message),
             lore: count(chat.localLore), images: count(chat.postArt?.items) } : undefined,
     }
 }

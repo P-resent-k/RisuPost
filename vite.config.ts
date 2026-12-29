@@ -4,7 +4,6 @@ import wasm from "vite-plugin-wasm";
 import strip from '@rollup/plugin-strip';
 import tailwindcss from '@tailwindcss/vite'
 import { readFileSync } from 'fs';
-import { fileURLToPath } from 'node:url';
 
 const pkg = JSON.parse(readFileSync('./package.json', 'utf-8'));
 // RisuPost's own version (the installers' version); package.json stays PocketRisu's.
@@ -39,11 +38,14 @@ export default defineConfig(({command, mode}) => {
           })
           const tags = [meta('risupost-version', risupostVersion)]
           // Retrying a failed import needs a new ES module URL. Publish just
-          // the build's own hashed filenames. This fetches no language data.
+          // the build's own hashed filenames without fetching optional code.
           for (const chunk of Object.values(bundle ?? {})) {
             if (chunk.type !== 'chunk' || !chunk.facadeModuleId) continue
             const code = /[/\\]src[/\\]lang[/\\](de|ja|cn|es|vi|zh-Hant)\.ts$/.exec(chunk.facadeModuleId)?.[1]
             if (code) tags.push(meta('risupost-pack-' + code, chunk.fileName))
+            if (/[/\\]src[/\\]ts[/\\]parser[/\\]rapid[/\\]rapidEngine\.ts$/.test(chunk.facadeModuleId)) {
+              tags.push(meta('risupost-rapid-engine', chunk.fileName))
+            }
           }
           return tags
         },
@@ -99,9 +101,6 @@ export default defineConfig(({command, mode}) => {
       alias:{
         'src':'/src',
         '$lib':'/src/lib',
-        // ORT's WASM-only entry resolves these two files by name at runtime.
-        // Let Vite fingerprint them and serve them from this build's own base.
-        'ort-dist': fileURLToPath(new URL('.', import.meta.resolve('onnxruntime-web/wasm'))),
       }
     },
     worker: {

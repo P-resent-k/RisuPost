@@ -1,7 +1,9 @@
 import { standaloneWeb } from '../web/standalone'
 import type { SettingItem } from './types';
 import { loadPlugins } from '../plugins/plugins.svelte';
-import { rapidCbsMode, selectRapidCbs } from '../parser/rapidCbs';
+import { rapidCbsLoadFailed, rapidCbsMode, retryRapidCbs, selectRapidCbs } from '../parser/rapidCbs';
+import { DBState } from '../stores.svelte';
+import { language } from '../../lang';
 
 // Advanced settings, split into four tabs (AdvancedSettings.svelte). Items
 // that belong to another page moved there with their ids unchanged:
@@ -28,6 +30,32 @@ export const advancedPromptLorebookItems: SettingItem[] = [
 
 /** Prompt & generation tab — Prompt section */
 export const advancedPromptTextItems: SettingItem[] = [
+    {
+        id: 'adv.useRapidCbs', type: 'select', labelKey: 'useRapidCbs',
+        helpKey: 'useRapidCbs', keywords: ['RapidCBS', 'JavaScript', 'WASM'],
+        getValue: rapidCbsMode,
+        setValue: (db, val) => { void selectRapidCbs(db, val) },
+        options: { selectOptions: [
+            { value: 'rapid2', labelKey: 'rapidCbsDefault' },
+            { value: 'rapid', labelKey: 'rapidCbsLegacy' },
+            { value: 'js', label: 'JavaScript' },
+        ] },
+    },
+    {
+        id: 'adv.rapidCbsPrevious', type: 'button', labelKey: 'rapidCbsCompatibility',
+        keywords: ['RapidCBS', '이전 RapidCBS로 돌아가기'],
+        getValue: db => rapidCbsMode(db) === 'rapid' ? language.rapidCbsRestore : language.rapidCbsPrevious,
+        options: { onClick: () => {
+            const db = DBState.db
+            void selectRapidCbs(db, rapidCbsMode(db) === 'rapid' ? 'rapid2' : 'rapid')
+        } },
+    },
+    {
+        id: 'adv.rapidCbsRetry', type: 'button', labelKey: 'rapidCbsFallback',
+        condition: ctx => !!ctx.db.useRapidCbs && rapidCbsLoadFailed(),
+        getValue: () => language.renderGuard.retry,
+        options: { onClick: retryRapidCbs },
+    },
     {
         id: 'adv.addPrompt', type: 'textarea', labelKey: 'additionalPrompt', bindKey: 'additionalPrompt',
         helpKey: 'additionalPrompt'
@@ -165,17 +193,6 @@ export const advancedDevToolItems: SettingItem[] = [
 
 /** Developer & experimental tab — Experimental section (flask-marked items; most show only with "show experimental") */
 export const advancedExperimentalItems: SettingItem[] = [
-    {
-        id: 'adv.useRapidCbs', type: 'select', labelKey: 'useRapidCbs',
-        helpKey: 'useRapidCbs', showExperimental: true, classes: 'mt-4',
-        getValue: rapidCbsMode,
-        setValue: (db, val) => { void selectRapidCbs(db, val) },
-        options: { selectOptions: [
-            { value: 'js', labelKey: 'rapidCbsBuiltin' },
-            { value: 'rapid', label: 'RapidCBS' },
-            { value: 'rapid2', labelKey: 'rapidCbsExperimental' },
-        ] },
-    },
     { id: 'adv.claudeBatch', type: 'check', labelKey: 'claudeBatching', bindKey: 'claudeBatching', helpKey: 'claudeBatching', showExperimental: true, classes: 'mt-4' },
     {
         id: 'adv.exp.googleToken', type: 'check', labelKey: 'googleCloudTokenization', bindKey: 'googleClaudeTokenizing',

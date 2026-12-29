@@ -1,6 +1,6 @@
 import type { Chat, Message } from '../storage/databaseTypes'
 import type { ImageOrientation } from '../process/stableDiff'
-import { sourceOf, type Source } from '../process/memory/memoryBook'
+import { sourceOf, type Source } from './sceneSources'
 import { getImageType } from '../media/imageType'
 
 import { direction, directionPrompt, replaceTags, type Direction } from './artDirection'

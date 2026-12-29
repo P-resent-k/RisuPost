@@ -24,8 +24,6 @@
     import { selectSingleFile } from "src/ts/util";
     import { tokenizePreset } from "src/ts/process/prompt";
     import { getCharToken } from "src/ts/tokenizer";
-    import PostMemory from './PostMemory.svelte'
-    import { ceilings, historyLimits, recallBlock, recallLabel, recallMode, recallModes, type RecallMode } from "src/ts/process/memory/recallProfiles";
     import { MEMORY_PRESET_OFF, createMemoryPreset, syncMemoryMirror } from "src/ts/process/memory/memoryPresets";
     import { onDestroy, untrack } from "svelte";
     import { v4 } from "uuid";
@@ -34,7 +32,7 @@
     // editor in place. Editing and "default" are separate: the default preset
     // is what chats on 'Default' run with, the edited one is just open.
     let editingId = $state<string | null>(null)
-    // 0 = presets, 1 = embedding, 2 = PostMemory
+    // 0 = presets, 1 = embedding
     let tab = $state(0)
 
     const presets = $derived(DBState.db.memoryPresets ?? [])
@@ -59,19 +57,6 @@
         void requestImmediateSave()
     }
 
-    const ko = $derived(DBState.db.language === 'ko')
-    function memoryName(mode: RecallMode) {
-        return 'PostMemory · ' + recallLabel(mode, ko)
-    }
-    function addRecall(mode: RecallMode) {
-        const preset = createMemoryPreset(memoryName(mode), v4())
-        if (mode !== 'hybrid') delete preset.canon
-        tab = 0
-        preset.blocks = [recallBlock(mode)]
-        DBState.db.memoryPresets = [...presets, preset]
-        save()
-        editingId = preset.id
-    }
 
     function createPreset() {
         const preset = createMemoryPreset('New Preset', v4())
@@ -117,15 +102,14 @@
     // between PocketRisu and upstream RisuAI in both directions.
     async function exportPreset(index: number) {
         const preset = presets[index]
-        const mode = recallMode(preset)
-        if (!preset?.canon && !mode) return
+        if (!preset?.canon) return
         try {
             const bytesExport = Buffer.from(JSON.stringify({
                 type: 'risu',
                 ver: 1,
-                data: { name: preset.name, settings: preset.canon?.settings, localRecall: mode }
+                data: { name: preset.name, settings: preset.canon.settings }
             }), 'utf-8')
-            await downloadFile(`${mode ? 'risupost_memory' : 'hypaV3_export'}_${preset.name}.json`, bytesExport)
+            await downloadFile(`hypaV3_export_${preset.name}.json`, bytesExport)
             notifySuccess(language.successExport)
         } catch (error) {
             alertError(`${error}`)
@@ -139,12 +123,11 @@
             const objImport = JSON.parse(Buffer.from(bytesImport).toString('utf-8'))
             if (objImport.type !== 'risu' || !objImport.data) return
             const data = objImport.data
-            if (data.localRecall !== undefined && !recallModes.includes(data.localRecall)) throw Error('Unsupported memory preset')
-            const preset = createMemoryPreset(data.name || 'Imported Preset', v4(), data.settings ?? data.canon?.settings ?? {})
-            if (data.localRecall) {
-                if (data.localRecall !== 'hybrid') delete preset.canon
-                preset.blocks = [recallBlock(data.localRecall)]
-            }
+            const settings = data.settings ?? data.canon?.settings
+            // Older hybrid presets may still contain usable HypaV3 settings.
+            // Do not turn excerpt-only files into blank model presets.
+            if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw Error(language.unsupportedFileType)
+            const preset = createMemoryPreset(data.name || 'Imported Preset', v4(), settings)
             DBState.db.memoryPresets = [...presets, preset]
             save()
             notifySuccess(language.successImport)
@@ -288,11 +271,6 @@
         {/snippet}
     </SettingRowLayout>
     </div>
-    <div class="mb-4">
-        <ShButton variant="outline" onclick={() => tab = 2}>
-            <PlusIcon />PostMemory · {ko ? '기억 프리셋' : 'Memory preset'}
-        </ShButton>
-    </div>
     <FolderedList
         {folders}
         itemFolderIds={presets.map(p => p.folderId)}
@@ -315,9 +293,7 @@
             {@const preset = presets[index]}
             <div class="min-w-0 grow truncate flex items-center gap-2">
                 <span class="truncate">{preset.name}</span>
-                {#if recallMode(preset)}
-                    <ShBadge variant="secondary">PostMemory · {recallLabel(recallMode(preset)!, ko)}</ShBadge>
-                {:else if preset.canon?.source === 'hypaV3'}
+                {#if preset.canon?.source === 'hypaV3'}
                     <ShBadge variant="secondary">Hypa V3</ShBadge>
                 {/if}
                 {#if preset.id === DBState.db.memoryPresetId}
@@ -345,9 +321,7 @@
     <div class="flex items-center justify-between gap-3 py-3 border-t border-darkborderc flex-wrap">
         <div class="flex items-center gap-2 min-w-0">
             <span class="text-sm text-textcolor">{language.memoryPresetMethod}</span>
-            {#if recallMode(editingPreset)}
-                <ShBadge variant="secondary">PostMemory · {recallLabel(recallMode(editingPreset)!, ko)}</ShBadge>
-            {:else if editingPreset.canon?.source === 'hypaV3'}
+            {#if editingPreset.canon?.source === 'hypaV3'}
                 <ShBadge variant="secondary">Hypa V3</ShBadge>
             {/if}
         </div>
@@ -358,25 +332,6 @@
         {/if}
     </div>
 
-    {#if recallMode(editingPreset)}
-        <p class="py-2 text-sm text-textcolor2">
-            {ko ? '채팅 메뉴에서 PostMemory를 열고 이 프리셋을 선택하세요. 고정한 기억, 관련 카드와 과거 대사가 모델과 남은 문맥에 맞게 들어갑니다. 직전 회상에서 출처와 실제 사용량을 확인할 수 있습니다.' : 'Open PostMemory from the chat menu and choose this preset. Pinned notes, related cards and dialogue share the available budget. Last recall shows the sources and tokens used.'}
-        </p>
-    {/if}
-    {#if !editingPreset.canon && recallMode(editingPreset)}
-        <div class="flex flex-wrap gap-2 py-2">
-            {#each recallModes.slice(0, 3) as mode}
-                <ShButton size="sm" variant={recallMode(editingPreset) === mode ? 'primary' : 'outline'}
-                    onclick={() => {
-                        if (!editingPreset) return
-                        const prev = recallMode(editingPreset)
-                        if (prev && [memoryName(prev), recallLabel(prev, ko)].includes(editingPreset.name)) editingPreset.name = memoryName(mode)
-                        editingPreset.blocks = [recallBlock(mode)]
-                        save()
-                    }}>{recallLabel(mode, ko)} · {mode === 'hybrid' ? '' : (historyLimits[mode] / 1024) + 'K + '}≤{ceilings[mode]}</ShButton>
-            {/each}
-        </div>
-    {/if}
     {#if editingPreset.canon?.source === 'hypaV3'}
         {@const settings = editingPreset.canon.settings}
 

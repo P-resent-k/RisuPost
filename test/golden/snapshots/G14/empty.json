@@ -580,6 +580,8 @@
     },
     "customFlags": [],
     "enableCustomFlags": false,
+    "useRapidCbs": true,
+    "rapidCbsVersion": 2,
     "assetMaxDifference": 4,
     "showSavingIcon": false,
     "banCharacterset": [],

@@ -656,7 +656,6 @@
             branch: () => { void branchMessage() },
             tools: !disabled && !editMode ? {
                 ko: DBState.db.language === 'ko',
-                memory: () => openPostPanel('memory', idx),
                 illustration: () => openPostPanel('illustration', idx),
             } : undefined,
             toggleDisabled: () => { void toggleMessageDisabled() },

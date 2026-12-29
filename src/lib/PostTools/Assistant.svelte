@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onDestroy, onMount, tick } from 'svelte'
-    import { GaugeIcon, BotIcon, ArrowUpIcon, BookOpenIcon, CornerUpRightIcon, ImageIcon, Undo2Icon, SearchIcon,
+    import { GaugeIcon, BotIcon, ArrowUpIcon, CornerUpRightIcon, ImageIcon, Undo2Icon, SearchIcon,
         CheckIcon, ChevronLeftIcon, ChevronRightIcon, SlidersHorizontalIcon, SquareIcon, CopyIcon, RefreshCwIcon, XIcon, SparklesIcon } from '@lucide/svelte'
     import { DBState } from 'src/ts/stores.svelte'
     import type { Chat, character } from 'src/ts/storage/databaseTypes'
@@ -16,7 +16,7 @@
     import { beginTool } from 'src/ts/postTools/activity'
     import { askStudio, isShown, studioModel } from 'src/ts/postTools/model'
     import { runAssistant, type AssistantAnswer } from 'src/ts/postTools/assistant'
-    import { assistantSnapshot, prepareChanges, commitChanges, conflictingSource, noAccess,
+    import { assistantSnapshot, prepareChanges, commitChanges, noAccess,
         type Access, type AssistantSnapshot, type AssistantChange } from 'src/ts/postTools/assistantActions'
     import { updateAnimationSpeed } from 'src/ts/gui/animation'
     import { getModules } from 'src/ts/process/modules'
@@ -62,7 +62,6 @@
     let answer = $state.raw<AssistantAnswer>()
     let plan = $state.raw<Batch>()
     let chosen = $state<string[]>([])
-    const conflict = $derived(plan && conflictingSource(plan.ops.filter(op => chosen.includes(op.key))))
     let undoStack = $state.raw<Batch[]>([])
     let skipped = $state(0)
     let waiting = $state.raw<AbortController>()
@@ -96,14 +95,14 @@
         { key: 'settings', label: t('화면·모델 설정값과 동기화 상태', 'Display, model parameters and sync status') },
         ...(chat ? [
             { key: 'character', label: t('캐릭터 설정·인사말·로어북', 'Character profile, greetings and lore') },
-            { key: 'history', label: t('현재 대화·노트·기억·채팅 로어', 'Current messages, note, memories and chat lore') },
+            { key: 'history', label: t('현재 대화·노트·채팅 로어', 'Current messages, note and chat lore') },
         ] : []),
         { key: 'library', label: t('봇·모듈·플러그인·페르소나 목록과 개수', 'Bot, module, plugin and persona lists and counts') },
     ] as { key: keyof Access, label: string }[])
     const samples = $derived([
         t('긴 대화가 더 부드럽게 보이도록 설정해 줘', 'Tune my settings for long chats'),
         t('폰으로 이어 하려면 어떻게 해?', 'How can I continue on my phone?'),
-        chat ? t('최근 대화에서 중요한 약속을 찾아 기억으로 제안해 줘', 'Find promises in this conversation to remember') :
+        chat ? t('최근 대화에서 중요한 약속을 찾아 정리해 줘', 'Summarize important promises in this conversation') :
             t('비밀을 간직한 도서관 사서 캐릭터를 만들어 줘', 'Create a librarian character with a secret'),
         ...(chat ? [t('다음에 보낼 답장을 써 줘', 'Draft my next reply')] : []),
     ])
@@ -250,7 +249,7 @@
                 guide: t('사용 설명서', 'Guides'), findSetting: t('설정 검색', 'Setting search'),
                 messages: t('대화', 'Messages'), settings: t('설정값', 'Preferences'),
                 character: t('캐릭터', 'Character'), lore: t('로어북', 'Lore'),
-                memories: t('기억', 'Memories'), library: t('내 목록', 'Library'),
+                library: t('내 목록', 'Library'),
                 load: t('사용량', 'Usage'), chat: t('채팅 노트', 'Note'), localLore: t('채팅 로어', 'Chat lore'), greetings: t('추가 인사말', 'Greetings'),
             }
             if (!isReroll) input = ''
@@ -476,9 +475,6 @@
                 </div>
             </div>
         {/if}
-        {#if answer?.open === 'memory'}
-            <button onclick={() => pick('memory')}><BookOpenIcon size={16} />{t('PostMemory 열기', 'Open PostMemory')}</button>
-        {/if}
         {#if answer?.illustration || answer?.open === 'illustration'}
             <button onclick={() => pick('illustration', answer.illustration)}><ImageIcon size={16} />{t('삽화 편집기로', 'Open illustration editor')}</button>
         {/if}
@@ -494,12 +490,8 @@
                         </div>
                     </div>
                 {/each}
-                {#if conflict}
-                    <p role="alert">{t('#' + conflict + ' 메시지를 고치면 기억의 근거가 바뀝니다. 메시지 수정과 기억 추가 중 하나만 선택해 주세요.',
-                        'Editing message #' + conflict + ' would change a memory source. Choose either the edit or the memory.')}</p>
-                {/if}
                 <div class="rp-row actions">
-                    <button class="rp-primary" disabled={!chosen.length || !!conflict || busy || unavailable} onclick={() => apply()}>
+                    <button class="rp-primary" disabled={!chosen.length || busy || unavailable} onclick={() => apply()}>
                         <CheckIcon size={16}/>{t(chosen.length + '건 적용', 'Apply ' + chosen.length)}
                     </button>
                     <button disabled={busy} onclick={() => {
@@ -583,7 +575,7 @@
         <div class="input">
             <textarea bind:this={typing} rows="2" maxlength="4000" bind:value={input}
                 aria-label={t('질문', 'Question')} disabled={!!waiting}
-                placeholder={local ? t('동기화, 글자 크기, 기억…', 'Sync, font, memory…') : t('질문하거나 원하는 작업을 적어 주세요.', 'Ask a question or describe a task.')}
+                placeholder={local ? t('동기화, 글자 크기, 삽화…', 'Sync, font, illustration…') : t('질문하거나 원하는 작업을 적어 주세요.', 'Ask a question or describe a task.')}
                 onkeydown={e => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send() } }}></textarea>
             {#if waiting}
                 <button aria-label={t('중지', 'Stop')} onclick={() => { waiting.abort(); progress = ''; if (!rerolling) input = previous }}><SquareIcon size={16} /></button>

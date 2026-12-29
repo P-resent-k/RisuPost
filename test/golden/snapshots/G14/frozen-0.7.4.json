@@ -2425,6 +2425,8 @@
     ],
     "formatversion": 5,
     "editConfirmWithEnter": true,
+    "useRapidCbs": true,
+    "rapidCbsVersion": 2,
     "useTokenizerCaching": true
   }
 }

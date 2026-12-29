@@ -1,7 +1,7 @@
 // Only published user guides ship here. Keep development notes, local logs
 // and arbitrary Markdown in the checkout out of the assistant's context.
 const guides = import.meta.glob<string>([
-    '../../../docs/ko/{bot-writing,deactivate-characters,long-memory,migration,mobile-handoff,phone-server,plugin-storage,remote,post-tools,web}.md',
+    '../../../docs/ko/{bot-writing,deactivate-characters,migration,mobile-handoff,phone-server,plugin-storage,remote,post-tools,web}.md',
     '../../../docs/en/{bot-writing,deactivate-characters,migration,plugin-storage,remote,post-tools,web}.md',
 ], { query: '?raw', import: 'default' })
 
@@ -49,9 +49,8 @@ function indexPassages(rows: Passage[]): IndexedPassage[] {
     }))
 }
 const topics: Passage[] = [
-    { title: 'RisuPost', section: 'PostMemory', en: true, text: 'Use the chat tools → PostMemory to choose a memory mode, manage cards, pin important facts, mute a turn or check what was recalled. Open any message menu to start from that turn. Memory cards need a PostMemory preset. AI extraction is optional and uses the auxiliary model. Balanced is a good start.' },
     { title: 'RisuPost', section: 'Illustrations · 삽화', en: true, text: 'Chat menu or message menu → Illustrate. Configure an image provider in settings. Enter a prompt or ask the auxiliary model to describe the scene, review, then generate. Chat illustrations are stored separately from dialogue.' },
-    { title: 'RisuPost', section: 'Assistant · AI 도우미', en: true, text: 'Open the assistant from Home or the chat menu. Turn on only the data needed under context. You can search settings, explain the app, draft a reply, plan changes, create a character or persona, add lore, bookmarks and memories. Review changes and apply selected proposals. Undo is available in this panel until you leave. No access to credentials, script execution or file deletion.' },
+    { title: 'RisuPost', section: 'Assistant · AI 도우미', en: true, text: 'Open the assistant from Home or the chat menu. Turn on only the data needed under context. You can search settings, explain the app, draft a reply, plan changes, create a character or persona, add lore and bookmark messages. Review changes and apply selected proposals. Undo is available in this panel until you leave. No access to credentials, script execution or file deletion.' },
     { title: 'RisuPost', section: '긴 대화 · 성능 · Performance', en: false, text: '긴 채팅에서 화면이 느릴 때 처음 표시할 메시지 수와 추가 로딩 개수를 줄이고 스트리밍 표시 최적화를 사용하세요. 성능은 메모리 모드, 채팅 렌더링, 플러그인, 모듈의 스크립트와 에셋에도 영향을 받습니다. 대화 기록을 지울 필요는 없습니다.' },
 ]
 let loaded: Promise<IndexedPassage[]> | undefined

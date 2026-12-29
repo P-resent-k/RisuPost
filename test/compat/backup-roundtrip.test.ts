@@ -12,7 +12,7 @@ import path from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient } from './helpers/client.js'
-import { createSeedBackup } from './helpers/seed.js'
+import { createSeedBackup, encodeRisuSaveLegacy } from './helpers/seed.js'
 import { normalizeBackup, fingerprintAssets } from './helpers/normalize.js'
 import { encodeBackup } from './helpers/encode.js'
 import { decodeBackup } from './helpers/decode.js'
@@ -213,6 +213,30 @@ describe('upstream-compatible backup export', () => {
     const upstreamDb = normalizeBackup(upstreamBackup).normalized
     expect(upstreamDb).toEqual(regularDb)
   })
+})
+
+test('full and upstream backups keep an unloaded retired preset off across devices', async () => {
+  const srv = await spawnServer()
+  servers.push(srv)
+  const client = await createClient(srv.port, srv.password)
+  const { raw } = normalizeBackup(createSeedBackup({ chatsPerCharacter: 2 }))
+  raw.memoryPresetId = 'hypa'
+  raw.memoryPresets = [{ id: 'hypa', name: 'Global', canon: { source: 'hypaV3' } }]
+  raw.retiredMemoryPresetIds = ['local']
+  const chatsOf = (db: typeof raw) => (db.characters as { chats: Record<string, unknown>[] }[])[0].chats
+  const archive = { excluded: ['original'], cards: [{ text: 'retained' }] }
+  Object.assign(chatsOf(raw)[0], { memoryPresetId: 'hypa', supaMemory: true })
+  Object.assign(chatsOf(raw)[1], { memoryPresetId: 'local', supaMemory: true, postMemory: archive })
+  const seed = encodeBackup([{ name: 'database.risudat', data: encodeRisuSaveLegacy(raw) }])
+  expect((await client.importBackup(seed)).ok).toBe(true)
+  for (const suffix of ['', '?target=upstream']) {
+    const response = await client.fetch('/api/backup/export' + suffix)
+    expect(response.ok).toBe(true)
+    const db = normalizeBackup(Buffer.from(await response.arrayBuffer())).raw
+    expect(db.memoryPresetId).toBe('hypa')
+    expect(chatsOf(db)[0]).toMatchObject({ memoryPresetId: 'hypa', supaMemory: true })
+    expect(chatsOf(db)[1]).toMatchObject({ memoryPresetId: 'off', supaMemory: false, postMemory: archive })
+  }
 })
 
 // ─── Content-type compatibility ────────────────────────────────────────────

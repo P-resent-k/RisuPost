@@ -46,7 +46,7 @@ describe('illustration studio', () => {
     it('looks back at most 12 turns, skipping comments, excluded and disabled text, and links one frame per turn', () => {
         const chat = {message: Array.from({length: 16}, (_,i) => ({
             chatId: 'm'+i, data: i === 9 ? 'no tags' : '{{image_prompt::image '+i+'}}', role: 'char', disabled: i === 10, isComment: i===11,
-        })), postMemory: { cards: [], excluded: ['m12'] }} as Chat
+        })), toolHiddenTurns: ['m12'] } as Chat
         chat.message[13].data = '<illustration>sun</illustration> {{asset_prompt::moon}} {{asset_prompt::moon}}'
         let id = 0
         const rows = embeddedScenes(chat,13,() => String(++id))

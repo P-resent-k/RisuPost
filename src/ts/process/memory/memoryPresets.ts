@@ -1,10 +1,5 @@
-// Long-term memory presets — the composition container that decides which
-// memory source runs for a chat and with what settings.
-//
-// Shape (kept from day one so later stages add blocks without a re-migration):
-//   { id, name, folderId?, canon?: { source: 'hypaV3', budget, settings }, blocks: [] }
-// `canon` is the single source allowed to trim old messages (HypaV3 today);
-// Blocks can add local verbatim recall, alone or alongside a HypaV3 canon.
+// Long-term memory presets. HypaV3 can summarize and trim old messages.
+// Preserve unrecognized blocks when round-tripping imported presets.
 //
 // `db.memoryPresets` is the truth. The legacy fields `hypaV3Presets`,
 // `hypaV3PresetId`, `hypaV3` and `chat.supaMemory` are kept only as a mirror so
@@ -43,6 +38,8 @@ export interface MemoryPreset {
 export interface MemoryPresetDb {
     memoryPresets?: MemoryPreset[]
     memoryPresetId?: string
+    retiredMemoryPresetIds?: string[]
+    characters?: (MemoryPresetHolder & { chats?: MemoryPresetHolder[] })[]
     memoryPresetFolders?: { id: string, name: string }[]
     hypaV3?: boolean
     hypaV3Presets?: HypaV3Preset[]
@@ -54,7 +51,6 @@ export interface MemoryPresetDb {
 export interface MemoryPresetHolder {
     memoryPresetId?: string
     supaMemory?: boolean
-    postMemory?: { collectLocal?: boolean }
 }
 
 function clone<T>(value: T): T {
@@ -91,8 +87,16 @@ export function migrateMemoryPresets(data: MemoryPresetDb, uuid: () => string): 
         data.memoryPresetId = active?.id ?? MEMORY_PRESET_OFF
     }
 
+    const retired = new Set<string>(Array.isArray(data.retiredMemoryPresetIds)
+        ? data.retiredMemoryPresetIds.filter(id => typeof id === 'string' && id.length > 0)
+        : [])
     data.memoryPresets = data.memoryPresets
         .filter(preset => preset && typeof preset === 'object')
+        .filter(preset => {
+            if (!retiredPreset(preset)) return true
+            if (typeof preset.id === 'string' && preset.id) retired.add(preset.id)
+            return false
+        })
         .map((preset, i) => {
             const canon = preset.canon && typeof preset.canon === 'object' && preset.canon.source === 'hypaV3'
                 ? { source: 'hypaV3' as const, budget: 1, settings: createHypaV3Preset(preset.name, preset.canon.settings ?? {}).settings }
@@ -102,10 +106,11 @@ export function migrateMemoryPresets(data: MemoryPresetDb, uuid: () => string): 
                 id: typeof preset.id === 'string' && preset.id ? preset.id : uuid(),
                 name: typeof preset.name === 'string' ? preset.name : `Preset ${i + 1}`,
                 canon,
-                blocks: Array.isArray(preset.blocks) ? preset.blocks : [],
+                blocks: Array.isArray(preset.blocks) ? preset.blocks.filter(block => block?.source !== 'localRecall') : [],
             }
         })
 
+    if (retired.size || data.retiredMemoryPresetIds !== undefined) retireBindings(data, retired)
     if (typeof data.memoryPresetId !== 'string') data.memoryPresetId = MEMORY_PRESET_OFF
     if (data.memoryPresetId !== MEMORY_PRESET_OFF && !getMemoryPreset(data, data.memoryPresetId)) {
         data.memoryPresetId = MEMORY_PRESET_OFF
@@ -113,6 +118,47 @@ export function migrateMemoryPresets(data: MemoryPresetDb, uuid: () => string): 
     if (!Array.isArray(data.memoryPresetFolders)) data.memoryPresetFolders = []
 
     syncMemoryMirror(data)
+}
+
+function retiredPreset(preset: MemoryPreset): boolean {
+    return preset.canon?.source !== 'hypaV3' && Array.isArray(preset.blocks)
+        && preset.blocks.some(block => block?.source === 'localRecall')
+        && !preset.blocks.some(block => block?.source && block.source !== 'localRecall')
+}
+
+// Chat stubs omit their bindings. Keep retired IDs across reloads so later
+// hydration cannot start paid summaries via the normal deleted-preset fallback.
+function retireBindings(data: MemoryPresetDb, retired: Set<string>) {
+    retired.delete(MEMORY_PRESET_DEFAULT)
+    retired.delete(MEMORY_PRESET_OFF)
+    for (const preset of data.memoryPresets) retired.delete(preset.id)
+    if (!retired.size) {
+        delete data.retiredMemoryPresetIds
+        return
+    }
+
+    data.retiredMemoryPresetIds = [...retired]
+    const wasDefault = retired.has(data.memoryPresetId)
+    const disabled = (id: string) => retired.has(id) || (wasDefault && id === MEMORY_PRESET_DEFAULT)
+    for (const char of Array.isArray(data.characters) ? data.characters : []) {
+        if (!char) continue
+        // Resolve inheritance before changing the character itself.
+        for (const chat of Array.isArray(char.chats) ? char.chats : []) {
+            if (!chat) continue
+            if (retired.has(chat.memoryPresetId)) {
+                chat.memoryPresetId = MEMORY_PRESET_OFF
+                chat.supaMemory = false
+            } else if (chat.supaMemory && disabled(getMemoryBinding(char, chat))) {
+                chat.supaMemory = false
+            }
+        }
+        if (retired.has(char.memoryPresetId)) {
+            char.memoryPresetId = MEMORY_PRESET_OFF
+            char.supaMemory = false
+        } else if (char.supaMemory && disabled(getMemoryBinding(char, undefined))) {
+            char.supaMemory = false
+        }
+    }
 }
 
 export function getMemoryPreset(db: MemoryPresetDb, id: string | undefined): MemoryPreset | null {
@@ -128,13 +174,58 @@ export function getMemoryPreset(db: MemoryPresetDb, id: string | undefined): Mem
  * stay off — turning memory on for every existing chat would start
  * summarization requests the user never asked for.
  */
-export function getMemoryBinding(char: MemoryPresetHolder | undefined, chat: MemoryPresetHolder | undefined): string {
+export function getMemoryBinding(
+    char: MemoryPresetHolder | undefined,
+    chat: MemoryPresetHolder | undefined,
+    db?: MemoryPresetDb,
+): string {
     const chatValue = chat?.memoryPresetId
-    if (chatValue !== undefined && chatValue !== MEMORY_PRESET_DEFAULT) return chatValue
-    const charValue = char?.memoryPresetId
-    if (charValue !== undefined) return charValue
+    const binding = chatValue !== undefined && chatValue !== MEMORY_PRESET_DEFAULT ? chatValue : char?.memoryPresetId
+    if (binding !== undefined) return db?.retiredMemoryPresetIds?.includes(binding) ? MEMORY_PRESET_OFF : binding
     if (chatValue === MEMORY_PRESET_DEFAULT) return MEMORY_PRESET_DEFAULT
     return (chat?.supaMemory ?? char?.supaMemory) ? MEMORY_PRESET_DEFAULT : MEMORY_PRESET_OFF
+}
+
+function needsExplicitOff(retired: string[] | undefined, char: MemoryPresetHolder | undefined, chat: MemoryPresetHolder) {
+    if (!retired?.length || !chat) return false
+    const id = getMemoryBinding(char, chat)
+    return retired.includes(id) || (id === MEMORY_PRESET_OFF && chat.supaMemory === true)
+}
+
+// A stub may load after migration. A detached chat will no longer have the
+// source database's retired IDs, and an unknown preset normally inherits the
+// destination's default. Materialize "off" before crossing that boundary.
+export function portableMemoryBinding<T extends MemoryPresetHolder>(
+    db: Pick<MemoryPresetDb, 'retiredMemoryPresetIds'>,
+    char: MemoryPresetHolder | undefined,
+    chat: T,
+): T {
+    if (!chat || !db.retiredMemoryPresetIds?.length) return chat
+    // The parent may already have been migrated to "off". Do not export its
+    // child's "default" as a request to inherit from a different character.
+    const inheritedOff = char?.memoryPresetId === MEMORY_PRESET_OFF
+        && (chat.memoryPresetId === MEMORY_PRESET_DEFAULT || chat.memoryPresetId === undefined)
+    if (!inheritedOff && !needsExplicitOff(db.retiredMemoryPresetIds, char, chat)) return chat
+    return { ...chat, memoryPresetId: MEMORY_PRESET_OFF, supaMemory: false }
+}
+
+/** Call after assembling a detached export, including any archived characters. */
+export function normalizeExportedMemoryBindings(db: MemoryPresetDb) {
+    const retired = db.retiredMemoryPresetIds
+    if (!retired?.length) return
+    for (const char of db.characters ?? []) {
+        if (!char) continue
+        for (const chat of char.chats ?? []) {
+            if (needsExplicitOff(retired, char, chat)) {
+                chat.memoryPresetId = MEMORY_PRESET_OFF
+                chat.supaMemory = false
+            }
+        }
+        if (needsExplicitOff(retired, undefined, char)) {
+            char.memoryPresetId = MEMORY_PRESET_OFF
+            char.supaMemory = false
+        }
+    }
 }
 
 /**
@@ -146,12 +237,13 @@ export function resolveMemoryPresetId(
     char: MemoryPresetHolder | undefined,
     chat: MemoryPresetHolder | undefined,
 ): string {
-    let id = getMemoryBinding(char, chat)
+    let id = getMemoryBinding(char, chat, db)
     if (id === MEMORY_PRESET_DEFAULT) id = db.memoryPresetId ?? MEMORY_PRESET_OFF
-    if (id === MEMORY_PRESET_OFF) return MEMORY_PRESET_OFF
-    if (getMemoryPreset(db, id)) return id
-    const fallback = db.memoryPresetId
-    return fallback && getMemoryPreset(db, fallback) ? fallback : MEMORY_PRESET_OFF
+    if (id === MEMORY_PRESET_OFF || db.retiredMemoryPresetIds?.includes(id)) return MEMORY_PRESET_OFF
+    const preset = getMemoryPreset(db, id) ?? getMemoryPreset(db, db.memoryPresetId)
+    // A plugin can replace the database without running the migration first.
+    if (!preset || retiredPreset(preset)) return MEMORY_PRESET_OFF
+    return preset.id
 }
 
 export function getResolvedMemoryPreset(
@@ -185,9 +277,6 @@ export function setChatMemoryPreset(
 ): void {
     chat.memoryPresetId = value
     chat.supaMemory = resolveMemoryPresetId(db, char, chat) !== MEMORY_PRESET_OFF
-    if (value === MEMORY_PRESET_OFF && chat.postMemory?.collectLocal) {
-        delete chat.postMemory.collectLocal
-    }
 }
 
 /**

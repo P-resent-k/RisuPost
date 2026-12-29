@@ -57,7 +57,7 @@
             list.push({ label: (bound ?? db.personas[db.selectedPersona])?.name ?? 'User', bound: !!bound })
         }
         {
-            const binding = getMemoryBinding(char, chat)
+            const binding = getMemoryBinding(char, chat, DBState.db)
             const label = binding === MEMORY_PRESET_OFF ? language.memoryPresetOff
                 : (binding !== MEMORY_PRESET_DEFAULT ? getMemoryPreset(db, binding)?.name : undefined)
                     ?? getMemoryPreset(db, db.memoryPresetId)?.name ?? language.memoryPresetOff

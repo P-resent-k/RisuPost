@@ -16,7 +16,7 @@
     const metrics = $derived([
         ...(report.currentChat ? [
             { name: t('대화 메시지', 'Messages'), value: report.currentChat.turns },
-            { name: t('기억 카드', 'Memory cards'), value: report.currentChat.cards }
+            { name: t('저장한 삽화', 'Saved illustrations'), value: report.currentChat.images }
         ] : []),
         { name: t('사용 중인 모듈', 'Active modules'), value: report.activeModules },
         { name: t('켜진 플러그인', 'Enabled plugins'), value: report.enabledPlugins },

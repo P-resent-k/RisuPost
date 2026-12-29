@@ -414,9 +414,9 @@ export interface Database{
     presetChain: string
     legacyMediaFindings?:boolean
     geminiStream?:boolean
-    /** Opt-in Rust/WASM CBS template engine (@panpka/rapidcbs). */
+    /** False selects JavaScript. Defaults to RapidCBS 2.0 from 1.7 onward. */
     useRapidCbs?:boolean
-    /** Absent on older databases, which keep the original opt-in engine. */
+    /** Absent on pre-1.7 databases. Keep this even for an explicit JS selection. */
     rapidCbsVersion?: 1 | 2
     assetMaxDifference:number
     auxModelUnderModelSettings:boolean
@@ -437,6 +437,8 @@ export interface Database{
     hypaV3PresetId: number
     /** Long-term memory presets (truth). `hypaV3*` above are a mirror for upstream compatibility — see memoryPresets.ts. */
     memoryPresets: MemoryPreset[]
+    /** Removed preset IDs must stay off, including on chats that have not loaded yet. */
+    retiredMemoryPresetIds?: string[]
     /** Global default preset id, or 'off'. Chats without a binding inherit this. */
     memoryPresetId: string
     memoryPresetFolders?: PromptPresetFolder[]
@@ -1248,8 +1250,10 @@ interface ComfyConfig{
 export type FormatingOrderItem = 'main'|'jailbreak'|'chats'|'lorebook'|'globalNote'|'authorNote'|'lastChat'|'description'|'postEverything'|'personaPrompt'
 
 export interface Chat{
-    /** User-authored notes and recall controls travel with this chat branch. */
-    postMemory?: import('../process/memory/memoryBook').MemoryBook
+    /** Opaque legacy data retained when an existing library is opened or backed up. */
+    postMemory?: unknown
+    /** Turns excluded from assistant and illustration requests on copied chats. */
+    toolHiddenTurns?: string[]
     /** Illustration metadata only. Full-size artwork lives in inlay storage. */
     postArt?: import('../postTools/illustrations').ArtBook
     message: Message[]

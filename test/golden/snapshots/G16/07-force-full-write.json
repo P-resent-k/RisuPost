@@ -26,11 +26,11 @@
         "content-type": "application/octet-stream"
       },
       "body": {
-        "bytes": 21872,
-        "sha": "fb93d6b5221c99cf",
-        "dbSha": "8515f6ac86ae45a1",
+        "bytes": 21911,
+        "sha": "8bf013fb2bbb74da",
+        "dbSha": "17a8e9acf647a431",
         "db": {
-          "rootKeys": 300,
+          "rootKeys": 302,
           "username": "Carol",
           "characters": [
             {

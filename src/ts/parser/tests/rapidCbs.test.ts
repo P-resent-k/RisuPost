@@ -158,8 +158,8 @@ beforeEach(() => {
     pin.resetGenerationPins()
 })
 
-describe('RapidCBS opt-in engine & #each optimization', () => {
-    test('opt-in starts unloaded and falls back cleanly to built-in parser when disabled', async () => {
+describe('RapidCBS engines & #each optimization', () => {
+    test('uses the built-in parser without loading WASM when disabled', async () => {
         await syncRapidCbsState(false)
         expect(isRapidCbsReady()).toBe(false)
         h.db = makeDb(false)
@@ -218,7 +218,7 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
 
     test('honors generationPin character scoping and arg.var declarations cleanly', async () => {
         expect(await ensureRapidCbsReady(wasmBytes, 1)).toBe(true)
-        h.db = makeDb(true)
+        h.db = { ...makeDb(true), rapidCbsVersion: 1 }
 
         // Pin generation on char-a: rendering char-a sees pinned toggles, while
         // rendering char-b scopes to char-b's own name/vars and ignores char-a's pin.
@@ -239,8 +239,8 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
     })
 
     test('does not mangle minified CSS {#id selectors under RapidCBS and caches defaultVariables accurately', async () => {
-        expect(await ensureRapidCbsReady(wasmBytes)).toBe(true)
-        h.db = makeDb(true)
+        expect(await ensureRapidCbsReady(wasmBytes, 1)).toBe(true)
+        h.db = { ...makeDb(true), rapidCbsVersion: 1 }
 
         const minifiedCss = '<style>@media(max-width:600px){#panel{color:red}}.card{#title{font-weight:bold}}</style>'
         expect(hasPotentialCbs(minifiedCss)).toBe(false)
@@ -256,7 +256,7 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
     })
 
     test('unloads WASM cleanly when toggled off', async () => {
-        expect(await ensureRapidCbsReady(wasmBytes)).toBe(true)
+        expect(await ensureRapidCbsReady(wasmBytes, 1)).toBe(true)
         expect(isRapidCbsReady()).toBe(true)
         await syncRapidCbsState(false)
         expect(isRapidCbsReady()).toBe(false)
@@ -264,7 +264,8 @@ describe('RapidCBS opt-in engine & #each optimization', () => {
 })
 
 const nextBytes = readFileSync(path.join(process.cwd(), 'src/ts/parser/rapid/rcbs2.wasm'))
-const { tryRenderRapidCbs, rapidCbsStats, rapidCbsMode } = await import('../rapidCbs')
+const { tryRenderRapidCbs, rapidCbsStats, rapidCbsMode, rapidCbsLoadFailed,
+    selectRapidCbs, reconcileRapidCbs, retryRapidCbs } = await import('../rapidCbs')
 const { runMemoryTrim } = await import('../../memoryTrim')
 
 async function useNext() {
@@ -342,9 +343,10 @@ describe('RapidCBS 2.0', () => {
         expect(parse('{{risu}}|{{getvar::logo}}')).toBe(original.replace('/logo2.png', '/legacy-logo.png') + '|' + original)
     })
 
-    test('retains old opt-ins and serializes in-flight switches and cancellation', async () => {
+    test('defaults unversioned RapidCBS to 2.0 and serializes switches and cancellation', async () => {
         expect(rapidCbsMode(makeDb(false) as any)).toBe('js')
-        expect(rapidCbsMode(makeDb(true) as any)).toBe('rapid')
+        expect(rapidCbsMode(makeDb(true) as any)).toBe('rapid2')
+        expect(rapidCbsMode({ ...makeDb(true), rapidCbsVersion: 1 } as any)).toBe('rapid')
         await syncRapidCbsState(false)
         const loading = ensureRapidCbsReady(nextBytes, 2)
         await syncRapidCbsState(false)
@@ -357,6 +359,43 @@ describe('RapidCBS 2.0', () => {
         expect(rapidCbsStats()).toBeDefined()
         expect(await ensureRapidCbsReady(wasmBytes, 1)).toBe(true)
         expect(rapidCbsStats()).toBeUndefined()
+    })
+
+    test('load failure uses JS temporarily, keeps the preference and allows a retry or explicit opt-out', async () => {
+        await syncRapidCbsState(false)
+        h.db = makeDb(true)
+        const fetchEngine = vi.fn()
+            .mockResolvedValueOnce(new Response(null, { status: 503 }))
+            .mockResolvedValueOnce(new Response(new Uint8Array(nextBytes)))
+            .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        vi.stubGlobal('fetch', fetchEngine)
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        try {
+            expect(await selectRapidCbs(h.db, 'rapid2')).toBe(false)
+            expect(rapidCbsLoadFailed()).toBe(true)
+            expect(rapidCbsMode(h.db)).toBe('rapid2')
+            expect(isRapidCbsReady()).toBe(false)
+            expect(risuChatParser('{{calc::21*2}}', { chara: h.db.characters[0] })).toBe('42')
+            reconcileRapidCbs('rapid2')
+            expect(fetchEngine).toHaveBeenCalledTimes(1)
+            retryRapidCbs()
+            expect(await ensureRapidCbsReady()).toBe(true)
+            expect(rapidCbsLoadFailed()).toBe(false)
+            expect(rapidCbsStats()).toBeDefined()
+            expect(await selectRapidCbs(h.db, 'rapid')).toBe(false)
+            expect(rapidCbsLoadFailed()).toBe(true)
+            expect(rapidCbsMode(h.db)).toBe('rapid')
+            await selectRapidCbs(h.db, 'js')
+            expect(h.db).toMatchObject({ useRapidCbs: false, rapidCbsVersion: 2 })
+            expect(rapidCbsLoadFailed()).toBe(false)
+            retryRapidCbs()
+            expect(fetchEngine).toHaveBeenCalledTimes(3)
+            expect(isRapidCbsReady()).toBe(false)
+        } finally {
+            warning.mockRestore()
+            vi.unstubAllGlobals()
+            await syncRapidCbsState(false)
+        }
     })
 
     test('indexes collections within a render and invalidates them at every kind of write', async () => {

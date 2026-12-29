@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { canIllustrate, compactBoard, completeScene, sceneTarget, suggestScenes } from './storyboard'
-import { recentScenes } from '../process/memory/memoryBook'
+import { recentScenes } from './sceneSources'
 import { normalizeLook } from './illustrations'
 import type { Chat } from '../storage/databaseTypes'
 
@@ -9,7 +9,7 @@ function setup() {
         message: ['a','b','c','d','e'].map((data, i) => ({
             role: 'char', data, chatId: data, isComment: i === 1
         })),
-        postMemory: { cards: [], excluded: ['c'] },
+        toolHiddenTurns: ['c'],
     } as Chat
     const lines = recentScenes(chat)
     let n = 0

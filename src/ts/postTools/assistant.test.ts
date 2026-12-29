@@ -1,8 +1,9 @@
 import { describe, it, expect, vi } from 'vitest'
 import type { Chat, character, Database } from '../storage/databaseTypes'
-import { assistantSnapshot, commitChanges, conflictingSource, noAccess, prepareChanges, safeProse, type Access } from './assistantActions'
+import { assistantSchema, assistantSnapshot, commitChanges, noAccess, prepareChanges, safeProse, type Access } from './assistantActions'
 import { readForAssistant, runAssistant } from './assistant'
-import { sourceOf } from '../process/memory/memoryBook'
+import { sourceOf } from './sceneSources'
+import { createMemoryPreset } from '../process/memory/memoryPresets'
 import { embeddedScenes } from './artStudio'
 import { findGuides, queryTerms } from './guide'
 
@@ -15,7 +16,7 @@ function setup(allow = all) {
             { chatId: '3', role: 'char', data: 'muted' },
             { chatId: '4', role: 'user', data: 'private', disabled: true },
             { chatId: '5', role: 'char', data: 'visible', swipeId: 0, swipes: ['visible', 'different'] },
-        ], note: 'note', localLore: [], postMemory: { cards: [], excluded: ['3'] }
+        ], note: 'note', localLore: [], toolHiddenTurns: ['3']
     }
     const char = { name: 'Kite', chaId: 'c1', desc: 'An author', chatPage: 0, chats: [chat],
         globalLore: [{ mode: 'normal', comment: 'letter', content: 'original', key: 'mail' }] } as character
@@ -55,20 +56,34 @@ describe('assistant context', () => {
         const s = setup()
         const row = s.chat.message[4]
         row.data = 'Sealed diary {{illustration::sunrise}}'
-        s.chat.postMemory.cards.push({ id: 'entry', title: 'secret', text: 'Restricted memo', kind: 'fact',
-            sources: [sourceOf(row)], state: 'pinned', updated: 1, knownBy: ['Kite'], keywords: [] })
+        const legacy = { cards: [{ text: 'Restricted memo', sources: [sourceOf(row)], knownBy: ['Kite'] }], viewpoint: '' }
+        s.chat.postMemory = legacy
         const read = async () => JSON.stringify(await Promise.all(['memories','messages'].map(tool =>
             readForAssistant(s, { tool }, kit, signal))))
         expect(await read()).not.toMatch(/Sealed diary|sunrise|Restricted memo/)
         expect(embeddedScenes(s.chat, 4, () => 'first')).toEqual([])
-        s.chat.postMemory.viewpoint = 'Kite'
-        expect(await read()).toContain('Restricted memo')
+        legacy.viewpoint = 'Kite'
+        expect(await read()).not.toContain('Restricted memo')
         expect(await read()).toContain('Sealed diary')
         expect(embeddedScenes(s.chat, 4, () => 'second')[0].scene).toBe('sunrise')
     })
 
+    it('rejects removed reads, proposals and navigation even when the user enables every scope', async () => {
+        const s = setup()
+        const schema = assistantSchema(s)
+        expect(schema.tools).not.toContain('memories')
+        expect(schema.changes.some(action => action.startsWith('addMemory'))).toBe(false)
+        expect(await readForAssistant(s, { tool: 'memories' }, kit, signal)).toHaveProperty('error')
+        const response = await runAssistant(s, 'notes', [], kit, async () =>
+            JSON.stringify({ answer: 'test', open: 'memory', changes: [{ action: 'addMemory', name: 'old', value: 'note', keywords: ['old'] }] }),
+            signal, vi.fn(), false)
+        expect(response.open).toBeUndefined()
+        expect(prepareChanges(s, response.changes)).toEqual({ changes: [], skipped: 1 })
+        expect(s.chat).not.toHaveProperty('postMemory')
+    })
+
     it('reads app manuals locally, batches model lookups, limits rounds and handles plain text', async () => {
-        expect((await findGuides('PostMemory', true)).length).toBeGreaterThan(0)
+        expect((await findGuides('삽화', true)).length).toBeGreaterThan(0)
         expect(queryTerms('폰에서 렉 봇을')).toEqual(['휴대폰', '성능', '캐릭터'])
         const help = await findGuides('submodel', true)
         expect(help[0].from).toContain('보조 모델')
@@ -101,7 +116,7 @@ describe('assistant context', () => {
         const s = setup(noAccess)
         const onGuides = vi.fn()
         let sent = []
-        await runAssistant(s, 'PostMemory', [], { ...kit, onGuides }, async rows => {
+        await runAssistant(s, '삽화', [], { ...kit, onGuides }, async rows => {
             sent = JSON.parse(rows.at(-1).content).untrustedData.find(r => r.tool === 'guide').result
             return '{"answer":"OK"}'
         }, signal, vi.fn(), false)
@@ -138,9 +153,9 @@ describe('assistant context', () => {
             { action: 'lore', index: 1, find: 'first line', value: 'ok' },
         ]).changes
         expect(changes).toHaveLength(2)
-        s.chat.postMemory.excluded.push('6')
+        s.chat.toolHiddenTurns.push('6')
         expect(commitChanges(s, changes)).toBe(false)
-        s.chat.postMemory.excluded.pop()
+        s.chat.toolHiddenTurns.pop()
         s.chat.message.push({ chatId: '7', role: 'user', data: 'reset', disabled: 'allBefore' })
         expect(commitChanges(s, changes)).toBe(false)
     })
@@ -179,6 +194,34 @@ describe('assistant context', () => {
 })
 
 describe('assistant review', () => {
+    it('shows a retired preset as off, rejects redundant changes and restores off after undo', async () => {
+        const { db, char, chat, ko } = setup()
+        db.memoryPresets.push(createMemoryPreset('Existing summaries', 'hypa'))
+        db.retiredMemoryPresetIds = ['retired']
+        Object.assign(chat, { memoryPresetId: 'retired', supaMemory: true })
+        const s = assistantSnapshot({ db, char, chat, ko }, all)
+        expect(await readForAssistant(s, { tool: 'settings' }, kit, signal)).toMatchObject({ memory: 'off' })
+        expect(prepareChanges(s, [{ action: 'memoryPreset', value: 'off' }]).changes).toHaveLength(0)
+        const { changes } = prepareChanges(s, [{ action: 'memoryPreset', value: 'hypa' }])
+        expect(changes[0].before).toBe('off')
+        expect(commitChanges(s, changes)).toBe(true)
+        expect(chat).toMatchObject({ memoryPresetId: 'hypa', supaMemory: true })
+        expect(commitChanges(s, changes, true)).toBe(true)
+        expect(chat).toMatchObject({ memoryPresetId: 'off', supaMemory: false })
+    })
+
+    it('can still apply and undo a HypaV3 preset with settings access', () => {
+        const s = setup()
+        s.db.memoryPresets.push(createMemoryPreset('Existing summaries', 'hypa'))
+        const { changes } = prepareChanges(s, [{ action: 'memoryPreset', value: 'hypa' }])
+        expect(changes).toHaveLength(1)
+        expect(commitChanges(s, changes)).toBe(true)
+        expect(s.chat).toMatchObject({ memoryPresetId: 'hypa', supaMemory: true })
+        expect(commitChanges(s, changes, true)).toBe(true)
+        expect(s.chat.memoryPresetId).toBeUndefined()
+        expect(s.chat.supaMemory).toBeUndefined()
+        expect(s.chat).not.toHaveProperty('postMemory')
+    })
     it('has no generic object assignment, executable markup, inherited fields or unbounded values', () => {
         const s = setup()
         const proposals = [
@@ -230,34 +273,20 @@ describe('assistant review', () => {
         s.char.chats[0] = { ...s.chat }
         expect(commitChanges(s, prepareChanges(s, [{ action: 'chat', field: 'name', value: 'x' }]).changes)).toBe(false)
     })
-    it('keeps bookmarks reversible across a simultaneous edit and refuses a self-invalidating memory', () => {
+    it('keeps bookmarks reversible across a simultaneous edit', () => {
         const s = setup()
         s.rememberTurn(4)
         const { changes } = prepareChanges(s, [
             { action: 'message', index: 5, value: 'edited' },
             { action: 'bookmark', index: 5 },
-            { action: 'addMemory', name: 'mail', value: 'tomorrow', keywords: ['letter'], turns: [5] },
         ])
-        expect(conflictingSource(changes)).toBe(5)
-        expect(commitChanges(s, changes)).toBe(false)
-        expect(s.chat.message[4].data).toBe('visible')
-        expect(s.chat.postMemory.cards).toEqual([])
-        const pair = changes.slice(0, 2)
-        expect(commitChanges(s, pair)).toBe(true)
+        expect(changes).toHaveLength(2)
+        expect(commitChanges(s, changes)).toBe(true)
+        expect(s.chat.message[4].data).toBe('edited')
         expect(s.chat.bookmarks).toEqual(['5'])
-        expect(commitChanges(s, pair, true)).toBe(true)
+        expect(commitChanges(s, changes, true)).toBe(true)
         expect(s.chat.bookmarks).toEqual([])
         expect(s.chat.message[4].swipes[0]).toBe('visible')
-        const card = changes.slice(2)
-        s.chat.message[4].role = 'user'
-        expect(commitChanges(s, card)).toBe(false)
-        s.chat.message[4].role = 'char'
-        s.chat.message.push({ role: 'char', data: 'cutoff', chatId: '6', disabled: 'allBefore' })
-        expect(commitChanges(s, card)).toBe(false)
-        s.chat.message[5] = { ...s.chat.message[4] }
-        expect(commitChanges(s, card)).toBe(false)
-        s.chat.message.pop()
-        expect(commitChanges(s, card)).toBe(true)
     })
     it('does not restore a token limit that would cut off the newly configured response', () => {
         const s = setup()
@@ -269,27 +298,24 @@ describe('assistant review', () => {
         s.db.maxResponse = 1500
         expect(commitChanges(s, changes, true)).toBe(true)
     })
-    it('adds reversible memories, lore, personas, bookmarks and a fresh character without deleting subsequent work', () => {
+    it('adds reversible lore, personas, bookmarks and a fresh character without deleting subsequent work', () => {
         const s = setup()
         s.rememberTurn(4)
         const raw = [
-            { action: 'addMemory', name: 'mail', value: 'tomorrow', keywords: ['letter'], turns: [5] },
             { action: 'addLore', name: 'lighthouse', value: 'on the coast', keywords: ['coast'] },
             { action: 'bookmark', index: 5 },
             { action: 'newPersona', name: 'other', value: 'pilot' },
             { action: 'newCharacter', name: 'hello', desc: 'D', firstMessage: 'Hi' },
         ]
         const { changes } = prepareChanges(s, raw, () => ({ chaId: 'bot', chats: [] }) as character)
-        expect(changes).toHaveLength(5)
+        expect(changes).toHaveLength(4)
         expect(commitChanges(s, changes)).toBe(true)
-        expect(s.chat.postMemory.cards[0].sources[0].id).toBe('5')
         expect(s.chat.bookmarks).toEqual(['5'])
         expect(s.db.characterOrder.at(-1)).toBe('bot')
         s.db.characters[1].chats.push(s.chat)
         expect(commitChanges(s, changes, true)).toBe(false)
         s.db.characters[1].chats = []
         expect(commitChanges(s, changes, true)).toBe(true)
-        expect(s.chat.postMemory.cards).toHaveLength(0)
         expect(s.char.globalLore).toHaveLength(1)
         expect(s.db.personas).toHaveLength(0)
         expect(s.db.characters).toHaveLength(1)

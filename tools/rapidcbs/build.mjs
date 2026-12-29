@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Rebuild the opt-in engine. Normal app builds use the checked-in artifact.
+// Rebuild the default engine. Normal app builds use the checked-in artifact.
 // An existing upstream git mirror may be provided for offline builds.
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'

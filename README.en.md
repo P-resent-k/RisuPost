@@ -22,7 +22,7 @@
   <a href="README.md">한국어</a> · <strong>English</strong>
 </p>
 
-**Open a character card, connect a model and start chatting.** Find settings with the assistant, keep important details in PostMemory, and turn a favorite scene into an illustration.
+**Open a character card, connect a model and start chatting.** Find settings with the assistant and turn a favorite scene into an illustration.
 
 Installed apps store your library on their built-in server. The browser edition saves it in your browser on this device. You choose the models for replies and images. External providers process what you send them and may charge for requests.
 
@@ -32,7 +32,8 @@ Installed apps store your library on their built-in server. The browser edition 
 
 - **Prepare the next message faster in long chats.** RisuPost reuses token counts for unchanged messages and skips loading full images that fall outside the prompt when possible. Chained lorebook entries can also skip text they have already searched.
 - **Spend less time rendering and saving.** Streaming keeps earlier messages ready to display and reuses matches for misspelled image names. Reopening a chat skips checks on unused copies. Update your server to 1.7.0 as well to send just the edited messages when possible.
-- **Try RapidCBS 2.0.** Select **RapidCBS 2.0 · Experimental** at the top of Settings for templates that repeatedly read lists or variables, such as inventories and status panels. Updating keeps your existing engine selection.
+- **RapidCBS 2.0 is now the default.** It speeds up templates that read the same lists and variables repeatedly, such as inventories and status panels. If an older character renders differently, open **Settings → More settings → Advanced Settings → Prompt & Generation → Switch to previous RapidCBS**. You can also select JavaScript on that page.
+- **PostMemory has been removed.** Existing chats retain their original data. This version no longer manages memory cards or includes them in prompts. Hypa V3 summaries remain available. Make a full backup before updating.
 - **Load fewer translations at startup.** Six languages now load on demand alongside built-in Korean and English. The browser edition saves all eight for offline use. [Benchmarks and limitations in Korean](docs/ko/performance-implementation-1.6.4.md)
 
 ## What's new in 1.6.4
@@ -49,8 +50,7 @@ Installed apps store your library on their built-in server. The browser edition 
 
 ## Continue your story
 
-- **Decide what still applies.** Choose [PostMemory](docs/en/post-tools.md#postmemory) → **Use Balanced**. Review older promises and mark them as historical, open or closed. Other sentences in the same reply stay searchable.
-- **Check the source before saving.** Compare reworded suggestions with the original dialogue. Turning off long-term memory stops new suggestions and keeps your existing notes and review queue.
+- **Bookmark key messages.** Use chat notes to keep track of details you want to revisit.
 - **Open your phone in the desktop app.** Enter the [phone server](docs/en/web.md) address and choose **Open in app**. The dedicated window on Windows or Linux saves changes directly on the phone.
 
 ## Everyday features
@@ -62,17 +62,15 @@ Installed apps store your library on their built-in server. The browser edition 
 - **Choose your screen.** Install the Mac or Linux desktop app or run [RisuPost Web](docs/en/web.md) on Windows or Linux. On iPhone you can use Safari without signing an IPA.
 
 <details>
-<summary>See the assistant, PostMemory and illustrations</summary>
+<summary>See the assistant and illustrations</summary>
 
 <p align="center">
-  <img src="assets/readme/assistant-en.png" width="32%" alt="Assistant proposing to show 20 messages instead of 40" />
-  <img src="assets/readme/memory-en.png" width="32%" alt="PostMemory note about meeting at dawn with links to messages 6, 7 and 8" />
-  <img src="assets/readme/storyboard-en.png" width="32%" alt="Storyboard with two scenes, a lighthouse and two cups of tea" />
+  <img src="assets/readme/assistant-en.png" width="46%" alt="Assistant proposing to show 20 messages instead of 40" />
+  <img src="assets/readme/storyboard-en.png" width="46%" alt="Storyboard with two scenes, a lighthouse and two cups of tea" />
   <br /><sub>Tap to enlarge. Screens from 1.0 with a sample conversation and a scripted Echo response.</sub>
 </p>
 
 - **[AI assistant](docs/en/post-tools.md)** searches settings and [CBS syntax](docs/en/bot-writing.md) locally. Choose the data a model can see. Review suggested changes and undo them before closing the panel.
-- **[PostMemory](docs/en/post-tools.md#postmemory)** links facts to the messages behind them. Pin details and preview recall before sending a reply. If a linked source changes, the memory is held for review.
 - **[Illustrations](docs/en/post-tools.md#illustrations)** start from a prompt or a conversation excerpt. Attach an image below a message while keeping the original text intact.
 
 </details>
@@ -161,7 +159,7 @@ These tests used synthetic data. Eight plugins still took about 1.24 seconds to 
 <summary>Character creation, customization and storage</summary>
 
 - **Write a world.** Combine personas, lorebooks, alternate greetings, prompt and model presets, and [CBS expressions](docs/en/bot-writing.md).
-- **Follow a story.** Keep per-chat notes and bookmarks, branch a conversation, and review the history of a memory.
+- **Follow a story.** Keep per-chat notes and bookmarks and branch a conversation at a message you choose.
 - **Customize the experience.** Configure modules, regex scripts, triggers, plugins, translation, text-to-speech, inlay images and themes. Only install extensions you trust.
 - **Manage storage.** [Deactivate characters](docs/en/deactivate-characters.md) you rarely use, or check [plugin storage](docs/en/plugin-storage.md), backups, request logs and disk usage in **Settings → System**.
 

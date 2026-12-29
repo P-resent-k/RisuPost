@@ -1,9 +1,8 @@
-import { maskedSources } from '../process/memory/memoryStory'
+import { hiddenTurns } from './hiddenTurns'
 import { v4 } from 'uuid'
 import type { RisuModule } from '../process/modules'
 import type { Database, character, Chat, loreBook, Message } from '../storage/databaseTypes'
-import { locateSources, normalizeCard, type MemoryCard, sourceOf, sourcesCurrent } from '../process/memory/memoryBook'
-import { setChatMemoryPreset } from '../process/memory/memoryPresets'
+import { portableMemoryBinding, setChatMemoryPreset } from '../process/memory/memoryPresets'
 
 type Value = string | boolean | number
 type Range = { min: number, max: number, step?: number }
@@ -87,7 +86,6 @@ export interface AssistantChange {
     current: (undo: boolean) => boolean
     write: (undo: boolean) => void
     addedCharacter?: character
-    memory?: { card: MemoryCard, turns: number[] }
 }
 
 // Captured at request time, including the identity of every editable target.
@@ -99,11 +97,11 @@ export function assistantSnapshot(scope: AssistantScope, allow: Access) {
     }
     const settings = values(db, Object.keys(options) as (keyof typeof options)[])
     const profile = char && values(char, Object.keys(characterFields) as (keyof typeof characterFields)[])
-    const room = chat && values(chat, ['name', 'note', 'memoryPresetId', 'supaMemory'])
+    const room = chat && portableMemoryBinding(db, char, values(chat, ['name', 'note', 'memoryPresetId', 'supaMemory']))
     return {
         ...scope, allow: { ...allow }, settings, profile, room,
         seen: new Map<string, Set<string>>(),
-        turns: new Map<number, { row: Message, text: string, hash: string, id: string }>(),
+        turns: new Map<number, { row: Message, text: string, id: string }>(),
         lore: new Map<string, { row: loreBook, text: string, name: string, keys: string }>(),
         greetings: char?.alternateGreetings?.slice() ?? [],
         observe(key: string, value: unknown) {
@@ -115,7 +113,7 @@ export function assistantSnapshot(scope: AssistantScope, allow: Access) {
             const row = chat.message[index]
             if (!row || typeof shown !== 'string') return
             this.observe('message.' + (index + 1), shown)
-            if (!this.turns.has(index + 1)) this.turns.set(index + 1, { row, text: row.data, hash: sourceOf(row).hash, id: row.chatId })
+            if (!this.turns.has(index + 1)) this.turns.set(index + 1, { row, text: row.data, id: row.chatId })
         },
         rememberLore(index: number, shown: string, tool: 'lore' | 'localLore' = 'lore') {
             const row = (tool === 'localLore' ? chat.localLore : char.globalLore)?.[index]
@@ -142,13 +140,13 @@ export function assistantSchema(s: AssistantSnapshot) {
     changes.push('setting {field,value} ' + rules + ' (temperature 100=1.0)')
     if (s.allow.library) tools.push('library', 'load')
     if (s.char && s.chat) {
-        changes.push('addLore or addLocalLore {name,keywords:string[],value}', 'addGreeting {value}', 'addMemory {name,value,keywords:string[],turns?:number[]}')
+        changes.push('addLore or addLocalLore {name,keywords:string[],value}', 'addGreeting {value}')
         if (s.allow.character) {
             tools.push('character', 'lore', 'greetings')
             changes.push('character {field,value} ' + Object.keys(characterFields).join('|'), 'lore or greeting {index,value} (edit a read entry)')
         }
         if (s.allow.history) {
-            tools.push('messages', 'memories', 'chat', 'localLore')
+            tools.push('messages', 'chat', 'localLore')
             changes.push('chat {field:name|note,value}', 'message or localLore {index,value} (edit a read entry)', 'bookmark {index} (read turn)')
         }
         if (s.allow.settings) changes.push('memoryPreset {value:"off"|"default"|preset id}')
@@ -316,8 +314,11 @@ function proposal(s: AssistantSnapshot, p: Proposal, blank?: () => character): A
             key: 'preset', label: t('채팅 기억 프리셋', 'Chat memory preset'),
             before: db.memoryPresets?.find(row => row.id === before)?.name ?? before ?? t('상속', 'Inherit'),
             after: preset?.name ?? value,
-            current: undo => chat.memoryPresetId === (undo ? value : before) && chat.supaMemory === (undo ? next : old) &&
-                (!preset || db.memoryPresets.includes(preset)),
+            current: undo => {
+                const current = portableMemoryBinding(db, char, chat)
+                return current.memoryPresetId === (undo ? value : before) && current.supaMemory === (undo ? next : old) &&
+                    (!preset || db.memoryPresets.includes(preset))
+            },
             write: undo => {
                 if (undo) { chat.memoryPresetId = before; chat.supaMemory = old }
                 else { setChatMemoryPreset(db, char, chat, value); next = chat.supaMemory }
@@ -340,7 +341,7 @@ function proposal(s: AssistantSnapshot, p: Proposal, blank?: () => character): A
         if (!target?.id) return null
         const { row, text, id } = target
         const valid = () => chat.message[index - 1] === row && row.chatId === id && !row.disabled && !row.isComment &&
-            !maskedSources(chat.postMemory).has(id) && !chat.message.some((m, i) => i >= index && m.disabled === 'allBefore')
+            !hiddenTurns(chat).has(id) && !chat.message.some((m, i) => i >= index && m.disabled === 'allBefore')
         if (action === 'bookmark') {
             return {
                 key: 'bookmark.' + index, label: t('북마크 추가', 'Add bookmark'), before: '', after: '#' + index + ' ' + text.slice(0, 160),
@@ -366,62 +367,16 @@ function proposal(s: AssistantSnapshot, p: Proposal, blank?: () => character): A
         }
         return change
     }
-    if ((action === 'addLore' || action === 'addLocalLore' || action === 'addMemory') && safeProse(name, 100) && safeProse(value) &&
-        Array.isArray(p.keywords) && p.keywords.length <= 16 && p.keywords.every(k => safeProse(k, 64))) {
-        const key = p.keywords.join(', ')
-        const description = [name, key, value].filter(Boolean).join('\n')
-        if (action === 'addLore' || action === 'addLocalLore') {
-            const entry = loreEntry(p)
-            const local = action === 'addLocalLore'
-            const list = () => local ? chat.localLore : char.globalLore
-            if (!entry || !Array.isArray(list())) return null
-            return appendChange(action + '.' + name, local ? t('채팅 로어 추가', 'New chat lore') : t('캐릭터 로어 추가', 'New character lore'),
-                description, list, entry, row => row.id === entry.id || row.comment === name)
-        }
-        if (action === 'addMemory') {
-            if (p.turns != null && (!Array.isArray(p.turns) || p.turns.length > 12)) return null
-            const turns = Array.isArray(p.turns) ? p.turns : []
-            if (turns.some(i => !allow.history || !s.turns.get(i)?.id)) return null
-            const sources = turns.map(i => ({ id: s.turns.get(i).id, hash: s.turns.get(i).hash }))
-            const card = normalizeCard({ id: v4(), title: name, text: value, kind: 'fact',
-                state: 'related', keywords: p.keywords, sources, updated: Date.now() })
-            if (!card) return null
-            const items = (): MemoryCard[] => chat.postMemory?.cards ?? []
-            const c = appendChange('addMemory.' + name, t('기억 추가', 'New memory'),
-                [description, turns.map(i => '#' + i).join(', ')].filter(Boolean).join('\n'), items, card,
-                r => r.id === card.id || r.title === name)
-            c.memory = { card, turns: [...turns] }
-            const check = c.current
-            c.current = undo => check(undo) && (undo || turns.every(i => {
-                const turn = s.turns.get(i)
-                return chat.message[i - 1] === turn.row && turn.text === turn.row.data &&
-                    turn.id === turn.row.chatId && !turn.row.disabled && !maskedSources(chat.postMemory).has(turn.id)
-            }))
-            c.write = undo => {
-                const cards = undo ? items().filter(m => m.id !== card.id) : [...items(), card]
-                chat.postMemory = { ...chat.postMemory, cards }
-            }
-            return c
-        }
+    if (action === 'addLore' || action === 'addLocalLore') {
+        const entry = loreEntry(p)
+        const local = action === 'addLocalLore'
+        const list = () => local ? chat.localLore : char.globalLore
+        if (!entry || !Array.isArray(list())) return null
+        const description = [entry.comment, entry.key, entry.content].join('\n')
+        return appendChange(action + '.' + entry.comment, local ? t('채팅 로어 추가', 'New chat lore') : t('캐릭터 로어 추가', 'New character lore'),
+            description, list, entry, row => row.id === entry.id || row.comment === entry.comment)
     }
     return null
-}
-
-// Verify all cited messages in one history pass. An intervening cutoff,
-// duplicated id or speaker edit invalidates evidence, even with identical text.
-function currentSources(s: AssistantSnapshot, changes: AssistantChange[]) {
-    const cards = changes.flatMap(c => c.memory?.turns.length ? [c.memory.card] : [])
-    if (!cards.length) return changes
-    const found = locateSources(s.chat.message, cards, [...maskedSources(s.chat.postMemory)])
-    return changes.filter(c => !c.memory || sourcesCurrent(c.memory.card, found))
-}
-
-export function conflictingSource(selected: AssistantChange[]) {
-    const keys = new Set(selected.map(c => c.key))
-    for (const c of selected) {
-        const turn = c.memory?.turns.find(i => keys.has('message.' + i))
-        if (turn) return turn
-    }
 }
 
 export function prepareChanges(s: AssistantSnapshot, raw: unknown, blank?: () => character) {
@@ -432,8 +387,7 @@ export function prepareChanges(s: AssistantSnapshot, raw: unknown, blank?: () =>
         const op = proposal(s, item, blank)
         if (op && !changes.some(c => c.key === op.key) && op.current(false)) changes.push(op)
     }
-    const valid = currentSources(s, changes)
-    return { changes: valid, skipped: raw.length - valid.length }
+    return { changes, skipped: raw.length - changes.length }
 }
 
 /** All comparisons precede any write. A stale batched plan is never partly
@@ -442,7 +396,6 @@ export function commitChanges(s: AssistantSnapshot, selected: AssistantChange[],
     if (!selected.length || s.chat?.isStreaming || s.chat?._placeholder ||
         (s.char && (!s.db.characters.includes(s.char) || s.char.chats[s.char.chatPage] !== s.chat)) ||
         !selected.every(c => c.current(undo))) return false
-    if (!undo && (conflictingSource(selected) || currentSources(s, selected).length !== selected.length)) return false
     const context = selected.find(c => c.key === 'setting.maxContext')
     const reply = selected.find(c => c.key === 'setting.maxResponse')
     const target = undo ? 'before' : 'after'

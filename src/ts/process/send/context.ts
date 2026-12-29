@@ -106,7 +106,6 @@ export interface SendContext {
     chats: OpenAIChat[]
     historyCosts?: number[]
     historyInlays?: import('./historyInlays').HistoryInlays
-    historyOrigins?: import('../memory/historyOrigins').HistoryOrigins
     triggerResult: Awaited<ReturnType<typeof runTrigger>>
     depthPrompts: LorebookPrompt['actives']
 

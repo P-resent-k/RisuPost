@@ -103,19 +103,19 @@ try {
         const page = await ctx.newPage()
         page.setDefaultTimeout(16000)
         const checkRapid = async () => {
+            // Observe the startup choice without warming or selecting an engine.
+            await page.waitForFunction(async () => {
+                const { rapid } = await window.__risupostTest.performanceModules()
+                return rapid.isRapidCbsReady() || rapid.rapidCbsLoadFailed()
+            })
             const result = await page.evaluate(async () => {
                 const test = window.__risupostTest
                 const { rapid } = await test.performanceModules()
                 const db = test.DBState.db
-                const original = rapid.rapidCbsMode(db)
-                try {
-                    if (!await rapid.selectRapidCbs(db, 'rapid2')) return null
-                    return rapid.tryRenderRapidCbs('{{calc::21*2}}', { db, chara: null, chatID: -1 })
-                } finally {
-                    await rapid.selectRapidCbs(db, original)
-                }
+                return [rapid.rapidCbsMode(db), !!rapid.rapidCbsStats(),
+                    rapid.tryRenderRapidCbs('{{calc::21*2}}', { db, chara: null, chatID: -1 })]
             })
-            assert.equal(result, '42')
+            assert.deepEqual(result, ['rapid2', true, '42'])
         }
         const shot = name => process.env.RP_SHOTS ? page.screenshot({ path: path.join(process.env.RP_SHOTS, engine + '-' + name + '.png') }) : Promise.resolve()
         ctx.on('request', r => {
@@ -127,6 +127,34 @@ try {
         page.on('console', m => { if (flag('debug') && m.type() !== 'debug') console.log(m.type(),m.text().slice(0,200)) })
         page.on('dialog', d => d.accept())
         try {
+            if (!prod && flag('rapid')) {
+                // Keep this cold-start failure separate from the normal
+                // install below so neither the module nor the SW is warm.
+                const cold = await browser.newContext({ serviceWorkers: 'block', locale: 'ko-KR' })
+                try {
+                    const probe = await cold.newPage()
+                    const dialogs = []
+                    probe.on('dialog', d => { dialogs.push(d.message()); return d.dismiss() })
+                    const loader = /\/assets\/rapidEngine-[\w-]+\.js(?:[?#].*)?$/
+                    await probe.route(loader, r => r.abort('internetdisconnected'))
+                    await probe.goto(url, { waitUntil: 'domcontentloaded' })
+                    await probe.locator('[data-testid="first-run-choices"] button, [data-testid="web-start"]').first().click()
+                    await probe.waitForFunction(async () => {
+                        const { rapid } = await window.__risupostTest.performanceModules()
+                        return rapid.rapidCbsLoadFailed() && !rapid.isRapidCbsReady()
+                    })
+                    await probe.unroute(loader)
+                    await probe.evaluate(() => window.dispatchEvent(new Event('online')))
+                    await probe.waitForFunction(async () => {
+                        const { rapid } = await window.__risupostTest.performanceModules()
+                        return rapid.isRapidCbsReady() && !!rapid.rapidCbsStats() && !rapid.rapidCbsLoadFailed()
+                    })
+                    assert.deepEqual(dialogs, [])
+                    console.log(engine, 'cold RapidCBS JS recovery OK')
+                } finally {
+                    await cold.close()
+                }
+            }
             await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 })
             await page.waitForSelector('[data-testid="first-run-choices"], [data-testid="web-start"]', { timeout: 40000 })
             assert.equal(await page.evaluate(() => !!window.__risupostTest || false), !prod)
@@ -149,7 +177,10 @@ try {
             })
             console.log(engine,'cached',count)
             await page.locator('[data-testid=web-status][data-state=ready]').first().waitFor({ state:'attached', timeout:20000 })
-            // WASM is optional. Prime it only after the worker controls the page.
+            const installed = await page.evaluate(async () => (await (await caches.open((await caches.keys())[0])).keys())
+                .map(request => new URL(request.url).pathname.split('/').pop()))
+            assert.ok(installed.some(name => /^rcbs2-[\w-]+\.wasm$/.test(name)))
+            assert.ok(installed.some(name => /^display\.worker-[\w-]+\.js$/.test(name)))
             if (!prod && flag('rapid')) await checkRapid()
             if (!live && flag('broken-pack')) assert.ok(damaged > 0, 'Damaged pack was never exercised')
             if (!live && flag('update')) {
@@ -368,7 +399,7 @@ try {
             }
             if (!prod && flag('rapid')) {
                 await checkRapid()
-                console.log(engine, 'offline RapidCBS 2.0 reactivation OK')
+                console.log(engine, 'offline default RapidCBS 2.0 startup OK')
             }
             await shot('offline')
             console.log(engine, live && engine === 'webkit' ? 'reload' : 'offline',(await page.locator('body').innerText()).slice(0,380))

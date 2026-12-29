@@ -1,9 +1,9 @@
 <script lang="ts">
     import { Dialog } from 'bits-ui'
-    import { BotIcon, BookOpenIcon, FileLock2Icon, ImageIcon, XIcon } from '@lucide/svelte'
+    import { BotIcon, FileLock2Icon, ImageIcon, XIcon } from '@lucide/svelte'
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
     import { closeWarning, toolsBusy } from 'src/ts/postTools/activity'
-    import { memoryEditorDirty, openPostPanel, requestPostClose, closePostPanel, type PostPanel, type PostTab } from 'src/ts/postTools/panel'
+    import { openPostPanel, requestPostClose, closePostPanel, type PostPanel, type PostTab } from 'src/ts/postTools/panel'
     import RenderBoundary from '../UI/RenderGuard/RenderBoundary.svelte'
     import './postTools.css'
 
@@ -15,7 +15,6 @@
     const tab = $derived(initial.tab)
     const tool = $derived({
         assistant: { icon: BotIcon, label: ko ? 'AI 도우미' : 'AI assistant' },
-        memory: { icon: BookOpenIcon, label: 'PostMemory' },
         illustration: { icon: ImageIcon, label: ko ? '삽화 스튜디오' : 'Illustration studio' },
         offline: { icon: FileLock2Icon, label: ko ? '파일로 이어가기' : 'Transfer by file' },
     }[tab])
@@ -45,7 +44,6 @@
             <div class="flex items-center gap-1 px-3 py-1.5 border-b border-darkborderc/60 bg-darkbg/50 overflow-x-auto text-xs" role="tablist" aria-label="PostTools">
                 {#each ([
                     { id: 'assistant', icon: BotIcon, label: ko ? 'AI 도우미' : 'Assistant' },
-                    { id: 'memory', icon: BookOpenIcon, label: 'PostMemory' },
                     { id: 'illustration', icon: ImageIcon, label: ko ? '삽화' : 'Illustration' },
                     { id: 'offline', icon: FileLock2Icon, label: ko ? '이어가기' : 'Transfer' },
                 ] as const) as item}
@@ -65,19 +63,13 @@
             </div>
             {#if $closeWarning}
                 <div class="rp-hint rp-row" role="alert">
-                    {#if $memoryEditorDirty && tab === 'memory' && !$toolsBusy}
-                        <span class="rp-grow">{ko ? '저장하지 않은 기억이 있어요. 닫으면 작성한 내용이 사라집니다.' : 'There are unsaved edits to this note. Closing will discard them.'}</span>
-                        <button class="rp-primary" onclick={() => closeWarning.set(false)}>{ko ? '계속 쓰기' : 'Keep editing'}</button>
-                        <button onclick={() => closePostPanel(true)}>{ko ? '버리고 닫기' : 'Discard and close'}</button>
-                    {:else}
                     {#if tab === 'offline'}
                         <span class="rp-grow">{ko ? '대화를 옮기고 있습니다. 창을 닫으면 결과를 확인할 수 없습니다.' : 'A transfer is in progress. Closing will dismiss its result.'}</span>
                     {:else}
-                    <span class="rp-grow">{ko ? '처리 중인 요청이 있습니다. 창을 닫으면 결과를 받지 못하며 이미 보낸 요청은 과금될 수 있습니다.' : 'A request is running. Closing discards its result. Submitted requests may still incur charges.'}</span>
+                        <span class="rp-grow">{ko ? '처리 중인 요청이 있습니다. 창을 닫으면 결과를 받지 못하며 이미 보낸 요청은 과금될 수 있습니다.' : 'A request is running. Closing discards its result. Submitted requests may still incur charges.'}</span>
                     {/if}
                     <button class="rp-primary" onclick={() => closeWarning.set(false)}>{ko ? '계속 기다리기' : 'Keep open'}</button>
                     <button onclick={() => closePostPanel(true)}>{ko ? '중지하고 닫기' : 'Stop and close'}</button>
-                    {/if}
                 </div>
             {/if}
             {#key JSON.stringify([tab, char?.chaId, chat?.id])}
@@ -100,16 +92,6 @@
                                 <p class="rp-muted" role="status">{ko ? '도우미 여는 중…' : 'Opening assistant…'}</p>
                             {:then m}
                                 <m.default {char} {chat} {ko} {pick} prompt={initial.prompt} />
-                            {:catch}<p role="alert">{error}</p>{/await}
-                        </RenderBoundary>
-                    </section>
-                {:else if tab === 'memory'}
-                    <section class="rp-panel pm-panel">
-                        <RenderBoundary where="dialog">
-                            {#await import('./MemoryNotebook.svelte')}
-                                <p class="rp-muted" role="status">{ko ? '기억 여는 중…' : 'Opening memories…'}</p>
-                            {:then m}
-                                <m.default {char} {chat} {ko} visible={true} turn={initial.turn} showReceipt={initial.receipt} />
                             {:catch}<p role="alert">{error}</p>{/await}
                         </RenderBoundary>
                     </section>

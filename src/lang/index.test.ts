@@ -541,6 +541,10 @@ describe('scripts/web/bundle-policy.mjs offline & lazy-language split rules', ()
         expect(isCoreOfflineAsset('assets/de-chunk.js', mandatory, lazyLangFiles)).toBe(true);
         expect(isCoreOfflineAsset('assets/zh-Hant-chunk.js', mandatory, lazyLangFiles)).toBe(true);
         expect(isCoreOfflineAsset('assets/transformers-big.js', mandatory, lazyLangFiles)).toBe(false);
+        expect(isCoreOfflineAsset('assets/rcbs2-A12-Z.wasm', mandatory, lazyLangFiles)).toBe(true);
+        expect(isCoreOfflineAsset('assets/display.worker-A_1Z.js', mandatory, lazyLangFiles)).toBe(true);
+        expect(isCoreOfflineAsset('assets/rcbs-optional.wasm', mandatory, lazyLangFiles)).toBe(false);
+        expect(isCoreOfflineAsset('assets/translator.worker-optional.js', mandatory, lazyLangFiles)).toBe(false);
     });
 
     it('throws if a lazy language accidentally leaks into a mandatory startup chunk', () => {

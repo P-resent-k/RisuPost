@@ -13,7 +13,7 @@
     import { closePostPanel } from 'src/ts/postTools/panel'
     import { generateAIImage, applyImageOrientation } from 'src/ts/process/stableDiff'
     import { getInlayAssetBlob, setInlayAsset } from 'src/ts/process/files/inlays'
-    import { recentScenes, sourceOf } from 'src/ts/process/memory/memoryBook'
+    import { recentScenes, sourceOf } from 'src/ts/postTools/sceneSources'
     import { StarIcon, ChevronDownIcon, ArrowUpIcon, ArrowDownIcon, LayersIcon, SlidersHorizontalIcon, UploadIcon, XIcon } from '@lucide/svelte'
     import ArtDirection from './ArtDirection.svelte'
     import { artPresets, findArt, variationSeed, embeddedScenes, referencePng, type ArtPreset } from 'src/ts/postTools/artStudio'

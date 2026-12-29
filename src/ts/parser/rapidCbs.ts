@@ -1,8 +1,9 @@
-// Opt-in Rust/WASM CBS template engine (@panpka/rapidcbs) adapter for RisuPost.
+// Rust/WASM CBS template engine (@panpka/rapidcbs) adapter for RisuPost.
 // Loaded lazily only when `DBState.db.useRapidCbs` is enabled; falls back cleanly
 // to the built-in JS parser while loading, when disabled, or on any runtime error.
 import type { RCBSArgs, RCBSHost } from '@panpka/rapidcbs'
 import { get } from 'svelte/store'
+import { createSubscriber } from 'svelte/reactivity'
 import { publicResource } from '../web/standalone'
 import { appVer, type Chat, type Database, type character } from '../storage/database.svelte'
 import { CurrentTriggerIdStore, DBState } from '../stores.svelte'
@@ -429,7 +430,7 @@ const host: RCBSHost<RapidCbsRenderArgs> = {
 export type RapidCbsMode = 'js' | 'rapid' | 'rapid2'
 
 export function rapidCbsMode(db: Database): RapidCbsMode {
-    return !db?.useRapidCbs ? 'js' : db.rapidCbsVersion === 2 ? 'rapid2' : 'rapid'
+    return !db?.useRapidCbs ? 'js' : db.rapidCbsVersion === 1 ? 'rapid' : 'rapid2'
 }
 
 export function isRapidCbsEnabled(db?: Database): boolean {
@@ -438,6 +439,35 @@ export function isRapidCbsEnabled(db?: Database): boolean {
 
 export function isRapidCbsReady(): boolean {
     return ready && rcbsModule !== null
+}
+
+// Keep an unavailable engine selected across reloads. A temporary outage
+// must not overwrite the user's preference with an explicit JS selection.
+let loadFailed = false
+let invalidateLoadStatus: (() => void) | undefined
+const trackLoadStatus = createSubscriber(update => {
+    invalidateLoadStatus = update
+    return () => { invalidateLoadStatus = undefined }
+})
+
+export function rapidCbsLoadFailed() {
+    trackLoadStatus()
+    return loadFailed
+}
+
+export function retryRapidCbs() {
+    const db = DBState.db
+    if (loadFailed && db?.useRapidCbs) void syncRapidCbsState(true, db.rapidCbsVersion)
+}
+
+function setLoadFailed(failed: boolean) {
+    if (loadFailed === failed) return
+    loadFailed = failed
+    if (typeof window !== 'undefined') {
+        if (failed) window.addEventListener('online', retryRapidCbs)
+        else window.removeEventListener('online', retryRapidCbs)
+    }
+    invalidateLoadStatus?.()
 }
 
 export function rapidCbsStats() {
@@ -470,16 +500,44 @@ async function downloadEngine(src: string | URL) {
     }
 }
 
+let engine: typeof import('./rapid/rapidEngine') | undefined
+let importFailures = 0
+
+// Browsers remember a failed import for the lifetime of a module URL. Retry
+// only this build's own entry with a new fragment, keeping the HTTP cache key.
+// Use one import so Vite cannot emit sibling failures outside our catch.
+async function loadEngine() {
+    if (engine) return engine
+    try {
+        if (importFailures && typeof document !== 'undefined') {
+            const asset = document.head.querySelector<HTMLMetaElement>('meta[name="risupost-rapid-engine"]')?.content
+            if (asset && /^assets\/rapidEngine-[\w-]+\.js$/.test(asset)) {
+                const url = new URL(import.meta.env.BASE_URL + asset, location.href)
+                url.hash = 'retry-' + importFailures
+                engine = await import(/* @vite-ignore */ url.href)
+                return engine
+            }
+        }
+        engine = await import('./rapid/rapidEngine')
+        return engine
+    } catch (error) {
+        importFailures++
+        handleOptionalChunkError(error)
+        throw error
+    }
+}
+
 // The SDK owns one instance per JS realm. Never initialize a replacement
 // while a previous fetch is still in flight. The last selection wins.
 export function ensureRapidCbsReady(
     wasmOverride?: string | URL | BufferSource | WebAssembly.Module,
-    requested: Version = DBState.db?.rapidCbsVersion === 2 ? 2 : 1,
+    requested: Version = DBState.db?.rapidCbsVersion === 1 ? 1 : 2,
 ): Promise<boolean> {
     if (ready && version === requested) return Promise.resolve(true)
     if (initPromise && target === requested) return initPromise
     const previous = initPromise
     const id = ++revision
+    setLoadFailed(false)
     activeDownload?.abort()
     target = requested
     ready = false
@@ -491,14 +549,11 @@ export function ensureRapidCbsReady(
             runtime = undefined
             version = undefined
             if (rcbsModule && !rcbsModule.dropPanpkaRcbs()) return false
-            const [mod, built, compiled] = await Promise.all([
-                import('@panpka/rapidcbs'),
-                wasmOverride !== undefined ? undefined : requested === 2
-                    ? import('./rapid/rcbs2.wasm?url') : import('@panpka/rapidcbs/rcbs.wasm?url'),
-                requested === 2 ? import('./rapid/compiled') : undefined,
-            ])
+            const loader = await loadEngine()
             if (revision !== id) return false
-            const src = wasmOverride ?? built!.default
+            const mod = loader.sdk
+            const compiled = requested === 2 ? loader : undefined
+            const src = wasmOverride ?? (requested === 2 ? loader.v2 : loader.v1)
             const wasm = typeof src === 'string' || src instanceof URL ? await downloadEngine(src) : src
             if (revision !== id) return false
             await mod.initPanpkaRcbs(wasm, compiled ? compiled.observingHost(host) : host)
@@ -513,7 +568,6 @@ export function ensureRapidCbsReady(
             warnedLoadFailure = false
             return true
         } catch (err) {
-            handleOptionalChunkError(err)
             if (id === revision && !warnedLoadFailure) {
                 warnedLoadFailure = true
                 console.warn('[RapidCBS] Initialization failed, using built-in parser:', err)
@@ -521,7 +575,10 @@ export function ensureRapidCbsReady(
             return false
         }
     })().finally(() => {
-        if (id === revision) initPromise = null
+        if (id === revision) {
+            initPromise = null
+            setLoadFailed(!ready)
+        }
     })
     return initPromise
 }
@@ -530,6 +587,7 @@ export async function syncRapidCbsState(enabled: boolean, requested?: Version): 
     consecutiveErrors = pausedUntilMs = failureWindow = 0
     if (enabled) return ensureRapidCbsReady(undefined, requested)
     const id = ++revision
+    setLoadFailed(false)
     activeDownload?.abort()
     target = version = undefined
     ready = false
@@ -543,14 +601,10 @@ export async function syncRapidCbsState(enabled: boolean, requested?: Version): 
     return false
 }
 
-export async function selectRapidCbs(db: Database, mode: RapidCbsMode) {
+export function selectRapidCbs(db: Database, mode: RapidCbsMode) {
     db.useRapidCbs = mode !== 'js'
-    if (mode !== 'js') db.rapidCbsVersion = mode === 'rapid2' ? 2 : 1
-    const task = syncRapidCbsState(db.useRapidCbs, db.rapidCbsVersion)
-    const id = revision
-    const ok = await task
-    if (!ok && mode !== 'js' && id === revision && rapidCbsMode(db) === mode) db.useRapidCbs = false
-    return ok
+    db.rapidCbsVersion = mode === 'rapid' ? 1 : 2
+    return syncRapidCbsState(db.useRapidCbs, db.rapidCbsVersion)
 }
 
 /** Follow external changes without restarting the selected engine or
@@ -561,7 +615,7 @@ export function reconcileRapidCbs(mode: RapidCbsMode) {
         return
     }
     const requested = mode === 'rapid2' ? 2 : 1
-    if (target === requested && (ready || initPromise)) return
+    if (target === requested && (ready || initPromise || loadFailed)) return
     void syncRapidCbsState(true, requested)
 }
 
@@ -617,7 +671,7 @@ function rawHistoryLength(text: string, args: RapidCbsRenderArgs): string | unde
 
 /** null delegates to JS. Budget failures stop here and cannot leak writes. */
 export function tryRenderRapidCbs(text: string, input: RapidCbsRenderArgs): string | null {
-    if (!ready || !rcbsModule || version !== (input.db.rapidCbsVersion === 2 ? 2 : 1)) return null
+    if (!ready || !rcbsModule || version !== (input.db.rapidCbsVersion === 1 ? 1 : 2)) return null
     if (pausedUntilMs && Date.now() < pausedUntilMs) return null
     const args: RapidCbsRenderArgs = { ...input, compat: 'compat' }
     let out: string

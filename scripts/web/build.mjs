@@ -50,7 +50,8 @@ for (const rel of (await readdir(out, { recursive: true })).sort()) {
         lazyLangBytes += bytes.length
         lazyLangGzip += gzipSync(bytes).length
     }
-    // Keep the app and reading UI available on the first offline launch.
+    // Keep the app, the default CBS engine and its display worker available
+    // on the first offline launch.
     // Tokenizers, ML runtimes and advanced editors are cached on first use.
     // On-demand language packs stay out of `mandatory` (deferred at boot)
     // while remaining in `core` so offline relaunch and language switching work.
@@ -65,6 +66,14 @@ for (const rel of (await readdir(out, { recursive: true })).sort()) {
             lengths[name] = bytes.length
         }
     }
+}
+const engine = core.find(name => /^assets\/rapidEngine-[\w-]+\.js$/.test(name))
+if (!engine || !(await readFile(path.join(out, 'index.html'), 'utf8')).includes(`name="risupost-rapid-engine" content="${engine}"`)) {
+    throw Error('Missing RapidCBS loader or recovery URL in offline install')
+}
+if (!core.some(name => /^assets\/rcbs2-[\w-]+\.wasm$/.test(name)) ||
+    !core.some(name => /^assets\/display\.worker-[\w-]+\.js$/.test(name))) {
+    throw Error('Missing default RapidCBS engine or display worker in offline install')
 }
 const packed = gzipSync(Buffer.concat(fragments), { level: 9 })
 const fingerprint = digest(packed)

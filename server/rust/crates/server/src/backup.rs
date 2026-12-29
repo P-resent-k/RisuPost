@@ -588,7 +588,7 @@ pub fn full_export_db_value(ctx: &DbCtx, st: &DbState) -> Result<Option<Bytes>, 
 }
 
 /// [`full_export_db_value`] plus the value it encoded, when it had to decode
-/// the blob (plugin rows or archived characters to inline); `None` = the
+/// the blob (plugin rows, archived characters or retired presets); `None` = the
 /// stored blob is exported as is (not decoded here).
 pub fn full_export_db_parts(ctx: &DbCtx, st: &DbState) -> Result<Option<(Bytes, Option<Value>)>, String> {
     let Some(raw) = ctx.doc.read_encoded().map_err(|e| e.to_string())? else { return Ok(None) };
@@ -596,10 +596,23 @@ pub fn full_export_db_parts(ctx: &DbCtx, st: &DbState) -> Result<Option<(Bytes, 
     let has_archive = !ctx.kv.list(Some(crate::archive::META_PREFIX)).map_err(|e| e.to_string())?.is_empty()
         || !ctx.kv.list(Some(crate::archive::PREFIX)).map_err(|e| e.to_string())?.is_empty()
         || st.cache.as_ref().map(|c| !crate::archive::archived_stubs(c).is_empty()).unwrap_or(false);
-    if plugin_rows.is_empty() && !has_archive {
+    // A late-loaded chat may still have a retired preset and supaMemory=true.
+    // A legacy reader only sees the latter. Preserve the raw-byte fast path
+    // for unaffected saves, including exports made before the view is loaded.
+    let check_presets = st.cache.as_ref().map_or_else(
+        || !raw.starts_with(&risusave::MAGIC) || memchr::memmem::find(&raw, b"retiredMemoryPresetIds").is_some(),
+        |db| db.get("retiredMemoryPresetIds").as_arr().is_some_and(|ids| !ids.is_empty()),
+    );
+    let untouched = plugin_rows.is_empty() && !has_archive;
+    if untouched && !check_presets {
         return Ok(Some((Bytes::from(raw), None)));
     }
-    let mut db = risusave::decode(&Bytes::from(raw), &DecodeOptions::default()).map_err(|e| e.0)?;
+    let raw = Bytes::from(raw);
+    let mut db = match risusave::decode(&raw, &DecodeOptions::default()) {
+        Ok(db) => db,
+        Err(_) if untouched => return Ok(Some((raw, None))),
+        Err(e) => return Err(e.0),
+    };
     if !plugin_rows.is_empty() {
         let mut merged = Obj::new();
         for (k, text) in ctx.kv.tx(|c| plugin_storage::entries_raw(c)).map_err(|e| e.to_string())? {
@@ -613,8 +626,56 @@ pub fn full_export_db_parts(ctx: &DbCtx, st: &DbState) -> Result<Option<(Bytes, 
         db.set("pluginCustomStorage", Value::from(merged));
     }
     inline_archived(&ctx.kv, &mut db)?;
+    if !disable_retired_presets(&mut db) && untouched {
+        return Ok(Some((raw, None)));
+    }
+    drop(raw);
     let enc = Bytes::from(risusave::encode_legacy(&db));
     Ok(Some((enc, Some(db))))
+}
+
+// Only the detached backup is modified. Keep opaque chat data and explicit
+// choices of live presets intact, even on a deactivated character.
+fn disable_retired_presets(db: &mut Value) -> bool {
+    let Some(ids) = db.get("retiredMemoryPresetIds").as_arr() else { return false };
+    let mut retired: HashSet<String> = ids.iter().filter_map(Value::as_str)
+        .filter(|id| !matches!(*id, "" | "off" | "default")).map(str::to_owned).collect();
+    if let Some(active) = db.get("memoryPresets").as_arr() {
+        for preset in active {
+            if let Some(id) = preset.get("id").as_str() {
+                retired.remove(id);
+            }
+        }
+    }
+    if retired.is_empty() { return false; }
+    let Some(chars) = db.obj_mut().and_then(|o| o.get_mut("characters")).and_then(Value::arr_mut) else { return false };
+    let mut changed = false;
+    let disable = |row: &mut Value| {
+        row.set("memoryPresetId", Value::from("off"));
+        row.set("supaMemory", Value::from(false));
+    };
+    for character in chars {
+        let parent = character.get("memoryPresetId").as_str();
+        let removed = parent.is_some_and(|id| retired.contains(id));
+        let parent_off = removed || parent == Some("off");
+        if let Some(chats) = character.obj_mut().and_then(|o| o.get_mut("chats")).and_then(Value::arr_mut) {
+            for chat in chats {
+                let id = chat.get("memoryPresetId").as_str();
+                let inherited = matches!(id, None | Some("default"));
+                let stale = chat.get("supaMemory").as_bool() == Some(true)
+                    && (id == Some("off") || (inherited && parent_off));
+                if id.is_some_and(|id| retired.contains(id)) || (inherited && removed) || stale {
+                    disable(chat);
+                    changed = true;
+                }
+            }
+        }
+        if removed || (parent_off && character.get("supaMemory").as_bool() == Some(true)) {
+            disable(character);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// inlineArchivedCharacters (export path).
@@ -1529,6 +1590,32 @@ pub fn after_import(ctx: &DbCtx, st: &mut DbState, result: &mut ImportResult) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_disables_retired_bindings_without_touching_active_presets_or_chat_data() {
+        let original = jsjson::parse(br#"{
+            "retiredMemoryPresetIds":["retired","live"],
+            "memoryPresets":[{"id":"live"}],
+            "characters":[{"memoryPresetId":"retired","chats":[
+                {"memoryPresetId":"retired","supaMemory":true,"postMemory":{"note":"keep"}},
+                {"memoryPresetId":"default","supaMemory":true},
+                {"memoryPresetId":"live","supaMemory":true}
+            ]},{"memoryPresetId":"off","chats":[{"supaMemory":true}]}]
+        }"#).unwrap();
+        let mut export = original.clone();
+        assert!(disable_retired_presets(&mut export));
+        assert!(!disable_retired_presets(&mut export));
+        let chars = export.get("characters");
+        let chats = chars.at(0).get("chats");
+        for row in [chars.at(0), chats.at(0), chats.at(1), chars.at(1).get("chats").at(0)] {
+            assert_eq!(row.get("memoryPresetId").as_str(), Some("off"));
+            assert_eq!(row.get("supaMemory").as_bool(), Some(false));
+        }
+        assert_eq!(chats.at(0).get("postMemory").get("note").as_str(), Some("keep"));
+        assert_eq!(chats.at(2).get("memoryPresetId").as_str(), Some("live"));
+        assert_eq!(chats.at(2).get("supaMemory").as_bool(), Some(true));
+        assert_eq!(original.get("characters").at(0).get("memoryPresetId").as_str(), Some("retired"));
+    }
+
     #[test]
     fn frames_roundtrip() {
         let mut all = encode_entry("a.png", b"1234");

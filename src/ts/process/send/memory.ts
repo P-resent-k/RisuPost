@@ -8,21 +8,14 @@ import { setGenerationStage } from "../generationState";
 import { hypaMemoryV3 } from "../memory/hypav3";
 import { clearPendingSend } from "../request/pendingSends";
 import { language } from "../../../lang";
-import { recallMode, recallStart } from '../memory/recallProfiles'
-import { semanticFor } from '../memory/semantic/client'
-import { recordRecall } from '../memory/recallTrace'
-import { getModelInfo } from '../../model/modellist'
-import type { OpenAIChat } from '../index.svelte'
 import type { SendContext } from "./context";
 
 export async function sendMemory(ctx: SendContext): Promise<boolean | undefined> {
     const preset = getResolvedMemoryPreset(DBState.db, ctx.nowChatroom, ctx.currentChat)
-    const mode = recallMode(preset)
     const original = ctx.chats
     const costs = ctx.historyCosts ?? []
     const offset = original.length - costs.length
     let dropped = 0
-    let keptPrefix = 0
     const inlays = ctx.historyInlays
     ctx.historyInlays = undefined
     // A preset may have been enabled while the plain history was collected.
@@ -56,16 +49,6 @@ export async function sendMemory(ctx: SendContext): Promise<boolean | undefined>
             return false
         }
         ctx.chats = sp.chats
-        if (mode) {
-            const first = ctx.chats.find(c => c.memo !== 'supaMemory' && c.memo !== 'hypaMemory')
-            if (first) {
-                let idx = original.indexOf(first)
-                if (idx < 0 && first.memo) idx = original.findIndex(c => c.memo === first.memo && c.role === first.role)
-                dropped = Math.max(0, idx)
-            } else {
-                dropped = 0
-            }
-        }
         ctx.currentTokens = sp.currentTokens
         ctx.currentChat.hypaV3Data = sp.memory ?? ctx.currentChat.hypaV3Data
         memoryTarget.chat.hypaV3Data = ctx.currentChat.hypaV3Data
@@ -108,51 +91,6 @@ export async function sendMemory(ctx: SendContext): Promise<boolean | undefined>
         }
         // Deferred reads are still part of preparation in the timing report.
         if (inlays) ctx.stageTimings.stage1Duration = Date.now() - ctx.stageTimings.stage1Start
-        const start = mode ? recallStart(costs, mode) : 0
-        if (start > Math.max(0, dropped - offset)) {
-            // A soft history limit must not discard examples or the greeting.
-            for (let i = Math.max(0, dropped - offset); i < start; i++) ctx.currentTokens -= costs[i]
-            const prefix = original.slice(dropped, offset)
-            keptPrefix = prefix.length
-            dropped = offset + start
-            ctx.chats = prefix.concat(original.slice(dropped))
-        } else if (dropped) ctx.chats = original.slice(dropped)
+        if (dropped) ctx.chats = original.slice(dropped)
     }
-    if (!mode || !preset) return
-    const { planRecall } = await ctx.owned(import('../memory/recallPlan'))
-    const history = original.slice(offset)
-    const db = DBState.db
-    const model = (ctx.mainModel === 'openrouter' ? db.openrouterRequestModel
-        : ctx.mainModel === 'reverse_proxy' ? (db.customProxyRequestModel || db.proxyRequestModel)
-        : getModelInfo(ctx.mainModel).internalID) || ctx.mainModel
-    const memory = (content: string): OpenAIChat => ({ role: 'user', memo: 'hypaMemory', content })
-    const started = performance.now()
-    const packet = await ctx.owned(planRecall({
-        history, costs, model, mode, origins: ctx.historyOrigins, semantic: semanticFor(ctx.currentChat),
-        cut: Math.max(0, dropped - offset),
-        remaining: ctx.maxContextTokens - ctx.currentTokens,
-        context: ctx.maxContextTokens, inputEstimate: ctx.currentTokens - ctx.maxResponseTokens, marks: ctx.currentChat,
-        summary: ctx.chats.find(c => c.memo === 'supaMemory')?.content,
-        alive: () => ctx.stillOwned(),
-        measure: content => ctx.owned(ctx.tokenizer.tokenizeChat(memory(ctx.supaMemoryCardUsed
-            ? content : '<Previous Conversation>' + content + '</Previous Conversation>')))
-    }))
-    if (packet.content) {
-        if (packet.extra) ctx.chats.splice(keptPrefix, packet.extra)
-        // Preserve the template's memory slot. Without a slot, keep the changing
-        // excerpt near the end for GPT prefix reuse; the latest turn stays last.
-        const pos = ctx.supaMemoryCardUsed || packet.profile.family !== 'gpt'
-            ? 0 : Math.max(0, ctx.chats.length - 2)
-        ctx.chats.splice(pos, 0, memory(packet.content))
-        ctx.currentTokens += packet.tokens - packet.freed
-    }
-    if (ctx.currentChat.id) recordRecall({
-        chatId: ctx.currentChat.id, presetId: preset.id, model: packet.profile.label,
-        tokens: packet.tokens, cap: packet.profile.cap, budget: packet.budget, intent: packet.intent,
-        meaning: packet.meaning, paused: packet.paused, outside: packet.outside, archived: packet.archived,
-        sources: packet.selected.filter(r => !r.cardId).map(row => history[row.at].memo!),
-        cards: packet.selected.flatMap(r => r.cardId ? [r.cardId] : []),
-        candidates: packet.candidates, extra: packet.extra, elapsed: Math.round(performance.now() - started),
-        hits: packet.hits,
-    })
 }

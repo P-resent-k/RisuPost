@@ -1,5 +1,6 @@
 import { get, writable } from "svelte/store";
 import { saveImage, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getShownChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
+import { portableMemoryBinding } from "./process/memory/memoryPresets";
 import { ensureChatHydrated } from "./storage/chatStorage";
 import { beforeOpeningChat } from "./sync/editorEntry";
 import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertWait, notifySuccess, notifyInfo, notifyWarning } from "./alert";
@@ -150,7 +151,7 @@ export async function exportChat(page:number){
             alertError('Failed to load chat data. Export aborted.')
             return
         }
-        const chat = char.chats[page]
+        const chat = portableMemoryBinding(db, char, char.chats[page])
         const date = new Date().toJSON();
         const htmlChatParse = async (v:string) => {
             v = parseMarkdownSafe(v)
@@ -477,7 +478,7 @@ export async function exportAllChats() {
             }
         }
 
-        const allChats = char.chats
+        const allChats = char.chats.map(chat => portableMemoryBinding(db, char, chat))
         const allFolders = char.chatFolders
         const stringl = Buffer.from(JSON.stringify({
             type: 'risuAllChats',

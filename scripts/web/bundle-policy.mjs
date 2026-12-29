@@ -58,6 +58,9 @@ export function collectBundleChunkSets(output) {
 export function isCoreOfflineAsset(name, mandatory, lazyLangFiles) {
     return mandatory.has(name)
         || lazyLangFiles.has(name)
+        // Startup can request the default engine before the first service
+        // worker takes control. Include it and its display worker at install.
+        || /^assets\/(?:rcbs2-[\w-]+\.wasm|display\.worker-[\w-]+\.js)$/.test(name)
         || /\.(?:html|css|woff2|svg)$/i.test(name)
         || /^logo_\d+\.png$/.test(name)
         || ['manifest.json', 'none.webp', 'bg.webp', 'logo_typo_small.avif'].includes(name)

@@ -25,7 +25,7 @@
         "content-type": "application/json"
       },
       "body": {
-        "expectedHash": "d2af6d3a",
+        "expectedHash": "82d74aec",
         "patch": [
           {
             "op": "replace",
@@ -45,11 +45,11 @@
         "content-type": "application/octet-stream"
       },
       "body": {
-        "bytes": 21851,
-        "sha": "32fed891847815d6",
-        "dbSha": "d20e8c68a1dfc4bf",
+        "bytes": 21890,
+        "sha": "bdce2ee6f098788b",
+        "dbSha": "db17235680a81419",
         "db": {
-          "rootKeys": 300,
+          "rootKeys": 302,
           "username": "Carol",
           "characters": [
             {

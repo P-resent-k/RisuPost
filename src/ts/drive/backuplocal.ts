@@ -3,6 +3,7 @@ import { fetchArchivedCharactersInline } from "../characterArchive"
 import { LocalWriter, flushSaves, forageStorage, loadAssetManifestItems } from "../globalApi.svelte";
 import { encodeRisuSaveLegacy } from "../storage/risuSave";
 import { getDatabase, type Chat } from "../storage/database.svelte";
+import { normalizeExportedMemoryBindings } from "../process/memory/memoryPresets";
 import { fetchChatFromServer } from "../storage/chatStorage";
 import * as pluginStorageStore from "../plugins/pluginStorageStore";
 import { language } from "src/lang";
@@ -288,6 +289,7 @@ export async function SavePartialLocalBackup(){
         // the backup must carry every key or a restore wipes them.
         alertWait(`Saving partial local backup... (Assembling plugin data)`)
         dbCopy.pluginCustomStorage = await pluginStorageStore.snapshotAll()
+        normalizeExportedMemoryBindings(dbCopy)
         const dbData = encodeRisuSaveLegacy(dbCopy, 'compression')
 
         alertWait(`Saving partial local backup... (Saving database)`) 

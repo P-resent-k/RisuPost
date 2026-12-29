@@ -2,9 +2,7 @@
     import { standaloneWeb } from "src/ts/web/standalone"
     import { HardDriveIcon } from "@lucide/svelte"
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
-    import { AccessibilityIcon, ActivityIcon, BookOpenIcon, PackageIcon, PaletteIcon, BotIcon, CodeIcon, CogIcon, ContactIcon, FlaskConicalIcon, ImageIcon, LanguagesIcon, MonitorIcon, MonitorSmartphoneIcon, Sailboat, ScrollTextIcon, SearchIcon, UserIcon, CircleXIcon, KeyboardIcon, TruckIcon, FileBoxIcon, Volume2Icon, HeartIcon, BrainIcon, RefreshCwIcon, ZapIcon, LoaderCircleIcon, XIcon, SparklesIcon } from "@lucide/svelte";
-    import { rapidCbsMode, selectRapidCbs, type RapidCbsMode } from "src/ts/parser/rapidCbs";
-    import { notifyError, notifyInfo, notifySuccess } from "src/ts/alert";
+    import { AccessibilityIcon, ActivityIcon, PackageIcon, PaletteIcon, BotIcon, CodeIcon, CogIcon, ContactIcon, FlaskConicalIcon, ImageIcon, LanguagesIcon, MonitorIcon, MonitorSmartphoneIcon, Sailboat, ScrollTextIcon, SearchIcon, UserIcon, CircleXIcon, KeyboardIcon, TruckIcon, FileBoxIcon, Volume2Icon, HeartIcon, BrainIcon, RefreshCwIcon, XIcon, SparklesIcon } from "@lucide/svelte";
     import { uiMode } from '../NewUI/uiMode.svelte'
     import { language } from "src/lang";
     import { supportDialogOpen, supportEnabled } from "src/ts/support";
@@ -28,7 +26,6 @@
     import AccessibilitySettings from "./Pages/AccessibilitySettings.svelte";
     import PersonaSettings from "./Pages/PersonaSettings.svelte";
     import MemorySettings from "./Pages/MemorySettings.svelte";
-    import PostMemorySettingsPage from "./Pages/PostMemorySettingsPage.svelte";
     import IllustrationSettingsPage from "./Pages/IllustrationSettingsPage.svelte";
     import PromptSettings from "./Pages/PromptSettings.svelte";
     import ModuleSettings from "./Pages/Module/ModuleSettings.svelte";
@@ -55,17 +52,9 @@
 
     let openLoreList = $state(false)
     let searchOpen = $state(false)
-    let rapidCbsLoading = $state(false)
-    let rapidCbsBannerDismissed = $state((() => {
-        try { return localStorage.getItem('risupost:rapidCbsBannerDismissed') === '1' } catch { return false }
-    })())
     let onboardingDismissed = $state((() => {
         try { return localStorage.getItem('risupost:onboardingDismissed') === '1' } catch { return false }
     })())
-    function dismissRapidCbsBanner() {
-        rapidCbsBannerDismissed = true
-        try { localStorage.setItem('risupost:rapidCbsBannerDismissed', '1') } catch {}
-    }
     function dismissOnboarding() {
         onboardingDismissed = true
         try { localStorage.setItem('risupost:onboardingDismissed', '1') } catch {}
@@ -79,53 +68,6 @@
     const showQuickOnboarding = $derived(
         !$isLite && !onboardingDismissed && (!onboardingHasChars || !onboardingHasModel)
     )
-    const rapidCbsEnabled = $derived(!!DBState.db.useRapidCbs)
-    const rapidCbsCopy = $derived.by(() => {
-        const lang = DBState.db.language
-        if (lang === 'ko') {
-            return {
-                desc: '복잡한 CBS·정규식 봇 렌더링을 Rust/WASM으로 가속합니다.',
-                onToast: 'RapidCBS 엔진이 바로 적용되었습니다.',
-                offToast: '기본 JS CBS 파서로 전환되었습니다.',
-                failToast: 'RapidCBS WASM을 불러오지 못해 기본 파서를 유지합니다.',
-            }
-        }
-        if (lang === 'ja') {
-            return {
-                desc: '負荷の高い CBS 処理・表示を Rust/WASM で高速化します。',
-                onToast: 'RapidCBS エンジンを適用しました。',
-                offToast: '標準 JS CBS パーサーに戻しました。',
-                failToast: 'RapidCBS WASM の読み込みに失敗したため標準パーサーを維持します。',
-            }
-        }
-        if (lang === 'cn' || lang === 'zh-Hant') {
-            return {
-                desc: '使用 Rust/WASM 引擎加速复杂 CBS 模板渲染。',
-                onToast: '已立即启用 RapidCBS 引擎。',
-                offToast: '已切回内置 JS CBS 解析器。',
-                failToast: 'RapidCBS WASM 加载失败，已继续使用内置解析器。',
-            }
-        }
-        return {
-            desc: 'Accelerate compute-heavy CBS rendering with Rust/WASM.',
-            onToast: 'RapidCBS engine is now active.',
-            offToast: 'Switched back to the built-in JS CBS parser.',
-            failToast: 'Failed to load RapidCBS WASM; keeping the built-in parser.',
-        }
-    })
-
-    async function changeRapidCbsQuick(mode: RapidCbsMode) {
-        if (rapidCbsLoading) return
-        rapidCbsLoading = true
-        try {
-            const ok = await selectRapidCbs(DBState.db, mode)
-            if (mode === 'js') notifyInfo(rapidCbsCopy.offToast)
-            else if (ok) notifySuccess(rapidCbsCopy.onToast)
-            else notifyError(rapidCbsCopy.failToast)
-        } finally {
-            rapidCbsLoading = false
-        }
-    }
     // "App" page: only inside a native app shell whose server has the routes.
     const phone = appShellKind() === 'android' || appShellKind() === 'ios'
     let appShellAvailable = $state(false)
@@ -168,41 +110,6 @@
     <div class="text-xs text-textcolor2 px-1 font-semibold" class:mt-3={!first} class:mt-1={first}>{label}</div>
 {/snippet}
 <div class="h-full w-full flex flex-col items-center rs-setting-cont" class:bg-bgcolor={$MobileGUI} class:setting-bg={!$MobileGUI}>
-    {#if !$isLite && !rapidCbsBannerDismissed}
-        <div class="w-full max-w-4xl shrink-0 px-3 sm:px-4 py-2 border-b border-darkborderc bg-darkbg z-20">
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors {rapidCbsEnabled ? 'border-primary bg-primary/15' : 'border-darkborderc bg-bgcolor'}">
-                <div class="flex items-center gap-2 min-w-0">
-                    <ZapIcon size={16} class="shrink-0 {rapidCbsEnabled ? 'text-primary' : 'text-textcolor2'}" />
-                    <span class="text-xs text-textcolor2 truncate">{rapidCbsCopy.desc}</span>
-                </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                    {#if rapidCbsLoading}
-                        <LoaderCircleIcon size={14} class="animate-spin" />
-                    {/if}
-                    <select
-                        aria-label={language.useRapidCbs}
-                        class="max-w-[65vw] rounded-md border border-darkborderc bg-darkbg px-2 py-1.5 text-xs font-semibold text-textcolor disabled:opacity-60"
-                        disabled={rapidCbsLoading}
-                        value={rapidCbsMode(DBState.db)}
-                        onchange={(event) => changeRapidCbsQuick(event.currentTarget.value as RapidCbsMode)}
-                    >
-                        <option value="js">{language.rapidCbsBuiltin}</option>
-                        <option value="rapid">RapidCBS</option>
-                        <option value="rapid2">{language.rapidCbsExperimental}</option>
-                    </select>
-                    <button
-                        type="button"
-                        onclick={dismissRapidCbsBanner}
-                        title={language.close}
-                        aria-label={language.close}
-                        class="p-1 rounded-md text-textcolor2 hover:text-textcolor hover:bg-darkbg cursor-pointer transition-colors"
-                    >
-                        <XIcon size={14} />
-                    </button>
-                </div>
-            </div>
-        </div>
-    {/if}
     {#if showQuickOnboarding}
         <div class="w-full max-w-4xl shrink-0 px-3 sm:px-4 py-2 border-b border-darkborderc bg-darkbg z-20">
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs">
@@ -282,15 +189,6 @@
                     }}>
                         <BrainIcon />
                         <span>Hypa</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 26}
-                        class:text-textcolor2={$SettingsMenuIndex !== 26}
-                        onclick={() => {
-                            $SettingsMenuIndex = 26
-                    }}>
-                        <BookOpenIcon />
-                        <span>PostMemory</span>
                     </button>
                     {@render groupTitle(language.uiPolish.settingsGroupCharacter)}
                     <button class="flex gap-2 items-center hover:text-textcolor"
@@ -562,8 +460,6 @@
                             <PersonaSettings/>
                         {:else if $SettingsMenuIndex === 24}
                             <MemorySettings/>
-                        {:else if $SettingsMenuIndex === 26}
-                            <PostMemorySettingsPage/>
                         {:else if $SettingsMenuIndex === 27}
                             <IllustrationSettingsPage/>
                         {:else if $SettingsMenuIndex === 25}

@@ -1,7 +1,7 @@
-import { maskedSources } from '../process/memory/memoryStory'
+import { hiddenTurns } from './hiddenTurns'
 import type { Illustration, IllustrationLook } from './illustrations'
 import { artId, imageSeed, normalizeLook } from './illustrations'
-import { sourceOf } from '../process/memory/memoryBook'
+import { sourceOf } from './sceneSources'
 import type { Chat } from '../storage/databaseTypes'
 import { maxScenes, type Scene } from './storyboard'
 
@@ -55,7 +55,7 @@ export function variationSeed(seed: string, offset: number, random: () => number
 export function embeddedScenes(chat: Chat, end: number, uuid: () => string): Scene[] {
     const found: Scene[] = []
     if (!Number.isInteger(end) || end < 0 || end >= chat.message.length) return found
-    const excluded = maskedSources(chat.postMemory)
+    const excluded = hiddenTurns(chat)
     for (let i = chat.message.length - 1; i > end; i--) {
         if (chat.message[i].disabled === 'allBefore') return found
     }

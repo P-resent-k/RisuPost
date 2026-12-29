@@ -34,7 +34,7 @@
     const defaultName = $derived(getMemoryPreset(DBState.db, DBState.db.memoryPresetId)?.name ?? language.memoryPresetOff);
     const current = $derived.by(() => {
         const char = DBState.db.characters[$selectedCharID];
-        return getMemoryBinding(char, char?.chats?.[char?.chatPage]);
+        return getMemoryBinding(char, char?.chats?.[char?.chatPage], DBState.db);
     });
 
     function matches(index: number) {

@@ -6,6 +6,7 @@ import { LocalWriter, readImage, VirtualWriter, checkCharOrder, flushSaves, trac
 import { language } from 'src/lang'
 import { type character, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
 import type { Chat } from './storage/database.svelte'
+import { normalizeExportedMemoryBindings } from './process/memory/memoryPresets'
 import { fetchChatFromServer } from './storage/chatStorage'
 import { selectSingleFile } from './util'
 import { createBlankChar } from './characters'
@@ -506,6 +507,8 @@ export async function exportCharacterPackage(
                 return
             }
         }
+
+        normalizeExportedMemoryBindings({ characters: [char], retiredMemoryPresetIds: db.retiredMemoryPresetIds })
 
         // Confirm
         let summary = `${language.characterPackage}\n\n`

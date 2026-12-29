@@ -15,6 +15,7 @@
     // - Mouse: custom dropdown with keyboard nav, click-outside, automatic
     //   above/below positioning.
     import { ChevronDownIcon, CheckIcon } from "@lucide/svelte";
+    import { languageVersion } from "src/lang";
     import { isTouchDevice } from "src/ts/stores.svelte";
     import Portal from "./Portal.svelte";
 
@@ -161,10 +162,11 @@
         extractedOptions.find(o => o.value === String(value))?.label ?? ''
     );
 
-    // Keep selectedLabel up-to-date even when dropdown is closed
+    // Read the updated option text after Svelte patches the DOM. A language
+    // pack can change these labels without changing the selected value.
     $effect(() => {
-        // Re-extract when value changes (to update label)
         void value;
+        void $languageVersion;
         if (selectEl) {
             extractOptions();
         }

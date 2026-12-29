@@ -49,14 +49,14 @@ export const RP_PRESETS: readonly RpPreset[] = [
         id: 'lore-check',
         label: (ko) => ko ? '로어·설정 모순 점검' : 'Lore & Continuity Check',
         description: (ko) => ko
-            ? '최근 대화에서 캐릭터 설정·로어북·기억과 충돌하는 부분이 있는지 점검합니다.'
-            : 'Check recent messages for conflicts with character profile, lorebook, or memories.',
+            ? '최근 대화에서 캐릭터 설정·로어북·채팅 노트와 충돌하는 부분이 있는지 점검합니다.'
+            : 'Check recent messages for conflicts with the character profile, lorebook or chat notes.',
         needsDraftInput: false,
         recommendedAccess: { character: true, history: true },
         draftTemplate: () => '',
         buildPrompt: (ko) => ko
-            ? '캐릭터 설정, 로어북, 채팅 노트/기억과 최근 대화를 대조해서 설정 충돌, 말투 흔들림, 잊힌 약속이나 소품·위치 모순이 있는지 점검해 줘. 문제가 있다면 해당 메시지 번호와 함께 간단한 수정 방향이나 채팅 노트에 추가할 문장을 제안해 줘.'
-            : 'Cross-check recent messages against the character profile, lorebook, and chat notes/memories for continuity errors, voice drift, or forgotten promises. List any issues with message numbers and suggest concise fixes or note updates.',
+            ? '캐릭터 설정, 로어북, 채팅 노트와 최근 대화를 대조해서 설정 충돌, 말투 흔들림, 잊힌 약속이나 소품·위치 모순이 있는지 점검해 줘. 문제가 있다면 해당 메시지 번호와 함께 간단한 수정 방향이나 채팅 노트에 추가할 문장을 제안해 줘.'
+            : 'Cross-check recent messages against the character profile, lorebook and chat notes for continuity errors, voice drift or forgotten promises. List any issues with message numbers and suggest concise fixes or note updates.',
     },
     {
         id: 'new-greeting',

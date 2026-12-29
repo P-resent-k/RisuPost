@@ -2,6 +2,7 @@
     import { onDestroy } from 'svelte'
     import { ArrowDownToLineIcon, ArrowUpFromLineIcon, CheckIcon, CopyIcon, FileLock2Icon, QrCodeIcon } from '@lucide/svelte'
     import type { character, Chat } from 'src/ts/storage/databaseTypes'
+    import { DBState } from 'src/ts/stores.svelte'
     import { changeChatTo, downloadFile, flushSaves, trackCharacterForSave, trackChatForSave } from 'src/ts/globalApi.svelte'
     import { checkpointChatDraft, flushChatDraft, loadChatDraft, removeChatDraft } from 'src/ts/storage/chatDraft'
     import { isAnyGenerating, preparingGenerations } from 'src/ts/process/generationState'
@@ -63,7 +64,7 @@
             }
             if (!shown()) return
             try {
-                packet = await packChatCopy(char, chat, draft, signal)
+                packet = await packChatCopy(char, chat, draft, signal, DBState.db)
             } catch (e) {
                 if (e instanceof RangeError) { error = tooLarge; return }
                 throw e
@@ -163,10 +164,10 @@
             {#if !packet}
                 <section>
                     <strong>{chat.name || char.name}</strong>
-                    <p>{ko ? '메시지 ' + chat.message.length.toLocaleString() + '개 · 기억 ' + (chat.postMemory?.cards?.length ?? 0) + '개' :
-                        chat.message.length.toLocaleString() + ' messages · ' + (chat.postMemory?.cards?.length ?? 0) + ' memories'}</p>
-                    <p class="rp-muted">{ko ? '다른 답변 후보, 노트, 북마크와 PostMemory 카드가 포함됩니다. 회상에서 제외한 메시지도 파일에는 남습니다.' :
-                        'Includes alternative replies, notes, bookmarks and PostMemory cards. Messages excluded from recall remain in the file.'}</p>
+                    <p>{ko ? '메시지 ' + chat.message.length.toLocaleString() + '개' :
+                        chat.message.length.toLocaleString() + ' messages'}</p>
+                    <p class="rp-muted">{ko ? '대화 전문과 다른 답변 후보, 노트, 북마크가 포함됩니다. 숨긴 메시지도 파일에 남습니다.' :
+                        'Includes the full conversation, alternative replies, notes and bookmarks. Hidden messages remain in the file.'}</p>
                     <label class="rp-row"><input type="checkbox" bind:checked={includeDraft} disabled={pending} />
                         {ko ? '보내지 않은 초안과 번역 입력문도 포함' : 'Include draft and translation input text'}
                     </label>

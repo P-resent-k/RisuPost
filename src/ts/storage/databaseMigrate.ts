@@ -679,6 +679,14 @@ function fillRequestDefaults(data:Database){
     data.seperateParameters.overrides ??= {}
     data.customFlags ??= []
     data.enableCustomFlags ??= false
+    // 1.6.x only stored the old on/off switch. The version also marks a
+    // completed 1.7 migration, including when the user later chooses JS.
+    if (data.rapidCbsVersion !== 1 && data.rapidCbsVersion !== 2) {
+        data.useRapidCbs = true
+        data.rapidCbsVersion = 2
+    } else {
+        data.useRapidCbs ??= true
+    }
     data.assetMaxDifference ??= 4
     data.showSavingIcon ??= false
     data.banCharacterset ??= []

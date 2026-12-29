@@ -3,8 +3,6 @@
 // changes: the locals the stages share are ctx.<name> (send/context.ts), a
 // stage returns undefined to go on or the value the send returns.
 import { getResolvedMemoryPreset } from '../memory/memoryPresets'
-import { recallMode } from '../memory/recallProfiles'
-import { historyOrigins } from '../memory/historyOrigins'
 import { yieldTask } from '../../gui/yieldTask'
 import { setGenerationStage, endGeneration } from "../generationState";
 import type { OpenAIChat, MultiModal } from "../index.svelte";
@@ -541,16 +539,9 @@ export async function sendCollectMessages(ctx: SendContext): Promise<boolean | u
     let msReseted = false
     const makeMs = (currentChat:Chat) => {
         let mss:Message[] = []
-        const origins = ctx.historyOrigins = recallMode(getResolvedMemoryPreset(DBState.db, ctx.nowChatroom, currentChat))
-            ? historyOrigins() : undefined
-        const ids = origins ? new Set<string>() : undefined
         msReseted = false
         for(let i=currentChat.message.length -1;i>=0;i--){
             const d = currentChat.message[i]
-            if (origins && d.chatId && d.disabled !== 'allBefore') {
-                if (ids.has(d.chatId) || d.isComment) origins.ignored.add(d.chatId)
-                ids.add(d.chatId)
-            }
             if(d.disabled === true){
                 continue
             }
@@ -558,10 +549,8 @@ export async function sendCollectMessages(ctx: SendContext): Promise<boolean | u
                 msReseted = true
                 break
             }
-            origins?.offsets.push(i)
             mss.push(d)
         }
-        origins?.offsets.reverse()
         return mss.reverse()
     }
 
@@ -616,10 +605,6 @@ export async function sendCollectMessages(ctx: SendContext): Promise<boolean | u
         if (index % 16 === 0 && performance.now() >= yieldAt) {
             await ctx.owned(yieldTask())
             yieldAt = performance.now() + 9
-        }
-        if (ctx.historyOrigins) {
-            ctx.historyOrigins.data.push(msg.data)
-            ctx.historyOrigins.roles.push(msg.role)
         }
         // risuChatParser here runs right after the previous message's await,
         // which owned() checked; this send holds the lock.

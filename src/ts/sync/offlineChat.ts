@@ -1,7 +1,8 @@
 import { v4 } from 'uuid'
 import { yieldTask } from '../gui/yieldTask'
-import { readBook } from '../process/memory/memoryBook'
+import { hiddenTurns } from '../postTools/hiddenTurns'
 import { remapChatReferences } from '../chatClone'
+import { portableMemoryBinding, type MemoryPresetDb, type MemoryPresetHolder } from '../process/memory/memoryPresets'
 import type { Chat, Message } from '../storage/databaseTypes'
 
 /**
@@ -83,7 +84,8 @@ function pickChat(input: Chat): Chat {
     if (input.firstMessageDisabled === true) chat.firstMessageDisabled = true
     if (typeof input.supaMemory === 'boolean') chat.supaMemory = input.supaMemory
     if (input.memoryPresetId) chat.memoryPresetId = text(input.memoryPresetId, 512)
-    if (input.postMemory) chat.postMemory = readBook(input.postMemory)
+    const hidden = hiddenTurns(input)
+    if (hidden.size) chat.toolHiddenTurns = [...hidden].map(id => text(id, 512))
     if (Array.isArray(input.bookmarks)) chat.bookmarks = input.bookmarks.map(id => text(id, 512))
     if (input.bookmarkNames && typeof input.bookmarkNames === 'object') {
         chat.bookmarkNames = Object.fromEntries(Object.entries(input.bookmarkNames)
@@ -96,9 +98,10 @@ function cryptoKey(raw: Uint8Array<ArrayBuffer>, use: 'encrypt' | 'decrypt') {
     return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [use])
 }
 
-export async function packChatCopy(bot: Bot, chat: Chat, draft?: Draft, signal?: AbortSignal) {
+export async function packChatCopy(bot: Bot & MemoryPresetHolder, chat: Chat, draft?: Draft, signal?: AbortSignal,
+    db: Pick<MemoryPresetDb, 'retiredMemoryPresetIds'> = {}) {
     signal?.throwIfAborted()
-    const meta = { bot: botRef(bot), created: Date.now(), chat: pickChat(chat), draft: pickDraft(draft) }
+    const meta = { bot: botRef(bot), created: Date.now(), chat: pickChat(portableMemoryBinding(db, bot, chat)), draft: pickDraft(draft) }
     const rows = chat.message
     const count = rows.length
     if (count > turns) throw new RangeError('Chat too long')

@@ -1,5 +1,5 @@
 import type { Chat } from '../storage/databaseTypes'
-import { type Source, type recentScenes, sourceOf } from '../process/memory/memoryBook'
+import { type Source, type recentScenes, sourceOf } from './sceneSources'
 import { imageSeed, normalizeLook, type IllustrationLook } from './illustrations'
 
 export type Scene = { id: string, scene: string, at?: number, source?: Source, attached: boolean }

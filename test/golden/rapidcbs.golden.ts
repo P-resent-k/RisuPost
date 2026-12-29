@@ -17,14 +17,18 @@ beforeAll(async () => {
 
 afterAll(async () => { await app?.close() })
 
-describe('Optional performance features in the production bundle', () => {
-    test('only downloads a selected engine and can switch back in the same page', async () => {
+describe('Performance features in the production bundle', () => {
+    test('starts with only RapidCBS 2.0 and supports switching without a restart', async () => {
+        await app.page.waitForFunction(async () => {
+            const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
+            return rapid.isRapidCbsReady()
+        }, null, { timeout: 8000 })
         const result = await app.G(async (G: any) => {
             const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
             const db = G.db()
             const resources = () => performance.getEntriesByType('resource')
                 .filter(r => /\/rcbs2?[-.][^/]*\.wasm$/.test(r.name)).map(r => r.name)
-            const before = resources()
+            const before = [rapid.rapidCbsMode(db), !!rapid.rapidCbsStats(), ...resources()]
             const modes = []
             for (const mode of ['js', 'rapid', 'rapid2', 'js']) {
                 await rapid.selectRapidCbs(db, mode)
@@ -33,9 +37,9 @@ describe('Optional performance features in the production bundle', () => {
             }
             return { before, modes }
         })
-        expect(result.before).toEqual([])
+        expect(result.before).toEqual(['rapid2', true, expect.stringMatching(/\/rcbs2-[\w-]+\.wasm$/)])
         expect(result.modes).toEqual([
-            ['js', false, 0, '42'], ['rapid', true, 1, '42'], ['rapid2', true, 2, '42'], ['js', false, 2, '42'],
+            ['js', false, 1, '42'], ['rapid', true, 2, '42'], ['rapid2', true, 3, '42'], ['js', false, 3, '42'],
         ])
     })
 
@@ -79,6 +83,37 @@ describe('Optional performance features in the production bundle', () => {
             return modes
         })
         expect(transitions).toEqual([1, 2, 0])
+    })
+
+    test('a temporary WASM outage keeps the selected engine and retries it on reconnect', async () => {
+        const pattern = /\/assets\/rcbs2-[\w-]+\.wasm(?:\?.*)?$/
+        const retry = app.page.locator('[data-setting-id="adv.rapidCbsRetry"] button')
+        await app.page.route(pattern, (route: any) => route.abort('internetdisconnected'))
+        try {
+            const fallback = await app.G(async (G: any) => {
+                const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
+                const db = G.db()
+                await rapid.selectRapidCbs(db, 'js')
+                await rapid.selectRapidCbs(db, 'rapid2')
+                G.g.stores.AdvancedSubmenuIndex.set(0)
+                G.g.stores.SettingsMenuIndex.set(6)
+                G.g.stores.settingsOpen.set(true)
+                return [rapid.rapidCbsMode(db), rapid.rapidCbsLoadFailed(), rapid.isRapidCbsReady(),
+                    G.g.parser.risuChatParser('{{calc::2*21}}')]
+            })
+            expect(fallback).toEqual(['rapid2', true, false, '42'])
+            await retry.waitFor({ state: 'visible', timeout: 5000 })
+            await app.page.unroute(pattern)
+            await app.page.evaluate(() => window.dispatchEvent(new Event('online')))
+            await app.page.waitForFunction(async () => {
+                const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
+                return rapid.isRapidCbsReady() && !!rapid.rapidCbsStats() && !rapid.rapidCbsLoadFailed()
+            }, null, { timeout: 5000 })
+            expect(await retry.count()).toBe(0)
+        } finally {
+            await app.page.unroute(pattern)
+            await app.G((G: any) => G.g.stores.settingsOpen.set(false))
+        }
     })
 
     test('a missing language chunk falls back without a blocking dialog and recovers after reconnect', async () => {
@@ -128,16 +163,36 @@ describe('Optional performance features in the production bundle', () => {
         expect(result).toEqual({ preserved: true, final: 'ko', packs: 6 })
     })
 
-    test('the real settings selector changes engines and survives a language change in place', async () => {
-        await app.G((G: any) => {
+    test('keeps engine choices in Advanced, with a working old-engine button and no promo banner', async () => {
+        await app.G(async (G: any) => {
+            const { rapid, lang } = await (globalThis as any).__risupostTest.performanceModules()
+            await lang.changeLanguage('ko')
+            await rapid.selectRapidCbs(G.db(), 'rapid2')
+            G.db().useExperimental = false
             G.g.stores.SettingsMenuIndex.set(10)
             G.g.stores.settingsOpen.set(true)
         })
-        const selector = app.page.locator('.rs-setting-cont select:has(option[value="rapid2"])').first()
+        const selector = app.page.locator('[data-setting-id="adv.useRapidCbs"] select')
+        const previous = app.page.locator('[data-setting-id="adv.rapidCbsPrevious"] button')
         try {
-            await selector.waitFor({ state: 'visible', timeout: 8000 })
+            await app.page.locator('.rs-setting-cont').first().waitFor({ state: 'visible', timeout: 8000 })
+            expect(await app.page.locator('.rs-setting-cont option[value="rapid2"]').count()).toBe(0)
+            await app.G((G: any) => {
+                G.g.stores.AdvancedSubmenuIndex.set(0)
+                G.g.stores.SettingsMenuIndex.set(6)
+            })
+            await previous.waitFor({ state: 'visible', timeout: 8000 })
+            expect((await previous.innerText()).trim()).toBe('이전 RapidCBS로 돌아가기')
+            expect(await selector.inputValue()).toBe('rapid2')
             const initial = await selector.elementHandle()
-            await selector.selectOption('rapid2')
+            await previous.click()
+            await app.page.waitForFunction(async () => {
+                const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
+                return rapid.isRapidCbsReady() && !rapid.rapidCbsStats()
+            }, null, { timeout: 5000 })
+            expect(await selector.inputValue()).toBe('rapid')
+            expect((await previous.innerText()).trim()).toBe('RapidCBS 2.0 다시 사용하기')
+            await previous.click()
             await app.page.waitForFunction(async () => {
                 const { rapid } = await (globalThis as any).__risupostTest.performanceModules()
                 return rapid.isRapidCbsReady() && !!rapid.rapidCbsStats()
@@ -146,9 +201,12 @@ describe('Optional performance features in the production bundle', () => {
                 const { lang } = await (globalThis as any).__risupostTest.performanceModules()
                 await lang.changeLanguage('ja')
             })
-            expect(await initial.evaluate((el: HTMLSelectElement) => [el.isConnected, el.value, el.getAttribute('aria-label')]))
-                .toEqual([true, 'rapid2', 'CBS テンプレートエンジン'])
-            await selector.selectOption('js')
+            expect(await initial.evaluate((el: HTMLSelectElement) => [el.isConnected, el.value, el.selectedOptions[0].textContent]))
+                .toEqual([true, 'rapid2', 'RapidCBS 2.0（標準）'])
+            expect((await app.page.locator('[data-setting-id="adv.useRapidCbs"] [role="combobox"]').innerText()).trim())
+                .toBe('RapidCBS 2.0（標準）')
+            expect((await previous.innerText()).trim()).toBe('以前の RapidCBS に戻す')
+            await selector.selectOption('js', { force: true })
             expect(await app.G((G: any) => G.db().useRapidCbs)).toBe(false)
         } finally {
             await app.G(async (G: any) => {

@@ -12,7 +12,7 @@ import { encodeBackup } from './encode.js'
 const MAGIC_RAW = Buffer.from([0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7])
 const packr = new Packr({ useRecords: false })
 
-function encodeRisuSaveLegacy(data: unknown): Buffer {
+export function encodeRisuSaveLegacy(data: unknown): Buffer {
   const encoded = packr.encode(data)
   return Buffer.concat([MAGIC_RAW, encoded])
 }

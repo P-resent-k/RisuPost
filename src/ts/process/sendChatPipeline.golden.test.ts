@@ -394,12 +394,17 @@ describe('G17 send pipeline (real sendChat, recording request layer)', () => {
         await record('fail-inlay', () => sendChat())
     })
 
-    test.each([false, true])('local recall reaches the final prompt exactly once (memory slot %s)', async slot => {
+    test.each([false, true])('retired local presets never reinsert trimmed messages or trigger summaries (memory slot %s)', async slot => {
         const db = stores.DBState.db
         db.maxContext = 4096
         if (slot) db.promptTemplate = promptTemplate
-        const { recallBlock } = await import('./memory/recallProfiles')
-        db.memoryPresets.push({ id: 'local', name: 'Local', blocks: [recallBlock('balanced')] })
+        const { migrateMemoryPresets } = await import('./memory/memoryPresets')
+        db.memoryPresetId = db.memoryPresets[0].id
+        db.memoryPresets.push({ id: 'local', name: 'Local', blocks: [
+            { source: 'localRecall', settings: { mode: 'balanced' }, placement: 'after', budget: 768 },
+        ] })
+        migrateMemoryPresets(db, () => 'generated')
+        // A separately stored chat can arrive after the main DB is migrated.
         const room = db.characters[0].chats[0]
         room.memoryPresetId = 'local'
         room.message = [
@@ -416,18 +421,19 @@ describe('G17 send pipeline (real sendChat, recording request layer)', () => {
         ]
         await sendChat(-1, { preview: true })
         const body = indexModule.previewFormated.map(m => m.content).join(' ')
-        expect(body.match(/9071/g)).toHaveLength(1)
+        expect(body).not.toContain('9071')
         expect(body).toContain('What was the vault code?')
         expect(body).not.toMatch(/HIDDEN|DISABLED/)
         expect(h.requests).toHaveLength(0)
         expect(h.calls.some(c => c.hypaMemoryV3)).toBe(false)
     })
 
-    test('economy mode reduces a long prompt even on a large context model', async () => {
+    test('a preset from an older client cannot impose a local history limit', async () => {
         const db = stores.DBState.db
         db.maxContext = 65536
-        const { recallBlock } = await import('./memory/recallProfiles')
-        db.memoryPresets.push({ id: 'short', name: 'Economy', blocks: [recallBlock('economy')] })
+        db.memoryPresets.push({ id: 'short', name: 'Economy', blocks: [
+            { source: 'localRecall', settings: { mode: 'economy' }, placement: 'after', budget: 256 },
+        ] })
         const room = db.characters[0].chats[0]
         room.memoryPresetId = 'short'
         room.message = [
@@ -442,11 +448,34 @@ describe('G17 send pipeline (real sendChat, recording request layer)', () => {
         await sendChat(-1, { preview: true })
         const body = indexModule.previewFormated.map(m => m.content).join(' ')
         expect(body).toContain('cradle')
-        expect(body).not.toContain('6020')
+        expect(body).toContain('6020')
         expect(body).toContain('crossing. 149')
-        expect(body.length).toBeLessThan(6000)
+        expect(body.length).toBeGreaterThan(6000)
         expect(room.message.length).toBe(153)
         expect(h.requests).toHaveLength(0)
+    })
+
+    test('a completed send neither injects nor updates a legacy notebook from an imported chat', async () => {
+        const db = stores.DBState.db
+        const room = db.characters[0].chats[0]
+        db.memoryPresets.push({ id: 'old', name: 'Old', blocks: [
+            { source: 'localRecall', settings: { mode: 'balanced' }, placement: 'after', budget: 768 },
+        ] })
+        room.memoryPresetId = 'old'
+        const notes = {
+            collectLocal: true,
+            cards: [{ id: 'private', text: 'UNSENT_NOTE', pinned: true, kind: 'fact', keywords: ['librarian'] }],
+            pending: [],
+        }
+        room.postMemory = structuredClone(notes)
+        h.responses = [text('I promise to bring the blue book to the librarian tomorrow.')]
+        await sendChat()
+        expect(h.requests).toHaveLength(1)
+        expect(JSON.stringify(h.requests[0].arg.formated)).toContain('librarian')
+        expect(JSON.stringify(h.requests[0].arg.formated)).not.toContain('UNSENT_NOTE')
+        expect(db.characters[0].chats[0].message.at(-1)?.data).toContain('promise')
+        expect(db.characters[0].chats[0].postMemory).toEqual(notes)
+        expect(h.calls.some(c => c.hypaMemoryV3)).toBe(false)
     })
 
     test('too many tokens: error before any request', async () => {
