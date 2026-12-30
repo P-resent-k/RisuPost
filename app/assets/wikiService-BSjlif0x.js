@@ -1,0 +1,1 @@
+export{t as automaticWiki}from"./wikiService-DZjCishp.js";
