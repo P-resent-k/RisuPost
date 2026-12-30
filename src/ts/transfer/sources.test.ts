@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { DatabaseSync } from 'node:sqlite'
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
+import type { DatabaseSync } from 'node:sqlite'
+import { sqliteFixture } from '../../../test/helpers/transferSqlite'
 import { Packr } from 'msgpackr/index-no-eval'
 import { gzipSync, zlibSync } from 'fflate'
 import { digest } from './pocket'
@@ -108,20 +107,7 @@ describe('file imports', () => {
 })
 
 function sqlArchive(sql: string, seed?: (db: DatabaseSync) => void) {
-    const folder = mkdtempSync(join(tmpdir(), 'rp-data-'))
-    try {
-        const path = join(folder, 'risuai.db')
-        const db = new DatabaseSync(path)
-        try {
-            db.exec(sql)
-            seed?.(db)
-        } finally {
-            db.close()
-        }
-        return archive({ 'risuai.db': new Uint8Array(readFileSync(path)) })
-    } finally {
-        rmSync(folder, { recursive: true, force: true })
-    }
+    return archive({ 'risuai.db': sqliteFixture(sql, seed) })
 }
 describe('fork adapters', () => {
     it('reconstructs a Pocket family chunk manifest, verifying sequence, hashes and marker', async () => {
