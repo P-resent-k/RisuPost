@@ -769,6 +769,9 @@ export function scanLocalInlayReferences(): InlayScanResult {
                 scan(item?.ref)
                 if (Array.isArray(item?.comic?.frames)) for (const frame of item.comic.frames) scan(frame?.ref)
             }
+            for (const refs of Object.values(chat?.postArt?.episodeRefs ?? {})) {
+                if (Array.isArray(refs)) for (const ref of refs) scan(ref)
+            }
             if (Array.isArray(chat?.postArt?.pending?.frames)) for (const frame of chat.postArt.pending.frames) scan(frame?.ref)
             if (!Array.isArray(chat?.message)) continue
             for (const msg of chat.message) {

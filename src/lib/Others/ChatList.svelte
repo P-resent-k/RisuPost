@@ -1,6 +1,5 @@
 <script>
-    import { alertConfirm, notifyError, notifyWarning } from "../../ts/alert";
-    import { isChatIdGenerating } from "../../ts/process/generationState";
+    import { deleteChat } from "src/ts/contextMenus/actions.svelte";
     import { language } from "../../lang";
     
     import { DBState } from 'src/ts/stores.svelte';
@@ -51,22 +50,7 @@
                     </div>
                     <div class="text-textcolor2 hover:text-red-400 cursor-pointer" role="button" tabindex="0" onclick={async (e) => {
                         e.stopPropagation()
-                        if(DBState.db.characters[$selectedCharID].chats.length === 1){
-                            notifyError(language.errors.onlyOneChat)
-                            return
-                        }
-                        if(isChatIdGenerating(chat.id)){
-                            notifyWarning(language.errors.deleteChatWhileGenerating)
-                            return
-                        }
-                        const d = await alertConfirm(`${language.removeConfirm}${chat.name}`)
-                        if(d){
-                            changeChatTo(0)
-                            let chats = DBState.db.characters[$selectedCharID].chats
-                            chats.splice(i, 1)
-                            DBState.db.characters[$selectedCharID].chats = chats
-                            void requestImmediateSave()
-                        }
+                        await deleteChat(DBState.db.characters[$selectedCharID], chat)
                     }} onkeydown={() => {
                         
                     }}>

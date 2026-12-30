@@ -36,6 +36,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub(crate) mod phone;
+mod transfer;
 pub use phone::{PhoneWindow, PhoneWindowResult};
 
 pub const CONFIG_FILE: &str = "data-location.json";
@@ -644,6 +645,7 @@ fn write_config(default: &Path, cfg: &Map<String, J>) -> std::io::Result<()> {
 
 struct Ctx {
     bridge: Arc<ShellBridge>,
+    sources: Mutex<transfer::Sources>,
     current: PathBuf,
     default: Option<PathBuf>,
     platform: String,
@@ -661,6 +663,7 @@ pub fn router(state: &AppState) -> Option<Router<AppState>> {
     let default = state.cfg.default_data_dir.clone().filter(|d| !d.as_os_str().is_empty());
     let ctx = Arc::new(Ctx {
         bridge: bridge(&state.cfg.data_dir),
+        sources: Mutex::default(),
         current: resolve(&state.cfg.data_dir),
         can_move: default.is_some() && matches!(state.cfg.shell_platform.as_str(), "windows" | "linux"),
         default,
@@ -673,6 +676,7 @@ pub fn router(state: &AppState) -> Option<Router<AppState>> {
             .route("/api/app/data-location", post(data_location))
             .route("/api/app/pick-folder", post(pick_folder))
             .route("/api/app/pick-backup", post(pick_backup))
+            .route("/api/app/transfer", post(transfer::handle))
             .route("/api/app/notify", post(notify))
             .route("/api/app/keep-awake", post(keep_awake))
             .route("/api/app/phone-window", post(phone::connect))

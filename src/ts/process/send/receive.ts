@@ -25,6 +25,7 @@ function recordCompletedReply(ctx: SendContext, messageId: string | undefined) {
     const chat = ctx.ownTarget()?.chat
     if (!chat || chat._placeholder) return
     const index = findMessageIndexByChatId(chat, messageId)
+    if (index >= 0 && ctx.arg.review) ctx.arg.review.replyId = messageId
     const initial = ctx.initialTurn
     const retained = initial && chat.message[initial.turnIndex]?.chatId === initial.msgId ? initial : undefined
     if (index >= 0) recordTurnScriptState(chat.id, index, chat.scriptstate, messageId, retained)
@@ -402,6 +403,13 @@ export async function receiveMessages(ctx: SendContext): Promise<boolean | undef
         }
         if(DBState.db.removeIncompleteResponse){
             result2.data = trimUntilPunctuation(result2.data)
+        }
+        if(ctx.arg.review?.hold && !continuing && msgs.length===1 && msg[0]==='char' && ctx.req.type==='success'){
+            const review = await import('../../story/repairService').catch(()=>null)
+            if(review && !ctx.abortSignal.aborted && ctx.ownTarget()){
+                result2.data = await ctx.owned(review.beforeReply(ctx,result2.data).catch(()=>result2.data))
+            }
+            if(!ctx.ownTarget() || ctx.abortSignal.aborted)return false
         }
         ctx.result = result2.data
         const inlayResult = runInlayScreen(ctx.currentChar, ctx.result)

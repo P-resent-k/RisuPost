@@ -1,0 +1,170 @@
+import { screenRest } from '../sync/screenRest.svelte'
+import { get } from 'svelte/store'
+import { untrack } from 'svelte'
+import type { Chat } from '../storage/databaseTypes'
+import {
+    anchor,
+    markProgress,
+    markThrough,
+    readEnd,
+    readSlices,
+    type ReadSlice,
+    type Passage,
+    type ReadMark
+} from './passages'
+import { prefs, type ReaderLook } from './preferences'
+import { readDevice, writeDevice } from './device'
+
+export type LocalShelf = {
+    mark?: ReadMark
+    custom?: ReaderLook
+    stage?: number
+    direction?: Record<string, import('./novel').StageOverride>
+    visitedAt?: number
+    briefDays?: number
+    briefSize?: number
+    briefOpen?: boolean
+    dismissed?: number
+    share?: boolean
+    introduced?: boolean
+    automatic?: boolean
+}
+export function roomKey(chaId: string, id: string) {
+    return JSON.stringify([chaId, id])
+}
+
+// Each open room has one writer. Never send a local marker to a new room,
+// including when an IndexedDB read finishes after switching conversations.
+export class Shelf {
+    data = $state.raw<LocalShelf>({})
+    ready = $state(false)
+    failed = $state(false)
+    private keystamp = 0
+    private dirty = false
+    private timer: ReturnType<typeof setTimeout>
+    readonly key: string
+    readonly id: string
+    private chat: Chat
+    constructor(chaId: string, room: Chat) {
+        this.chat = room
+        this.id = room.id
+        this.key = 'shelf/' + roomKey(chaId, this.id)
+        void this.load()
+    }
+    async load() {
+        try {
+            const local = await readDevice<LocalShelf>(this.key)
+            if (local && typeof local === 'object') this.data = local
+            this.failed = false
+        } catch {
+            this.failed = true
+        }
+        this.ready = true
+    }
+    matches(cha: string, room: Chat) {
+        return this.chat === room && this.key === 'shelf/' + roomKey(cha, room.id)
+    }
+    get mark(): ReadMark {
+        const local = this.data.mark ?? {}
+        if (!(this.data.share ?? get(prefs).shareProgress)) return local
+        const shared = this.chat.readingMark
+        return shared &&
+            (shared.updated ?? 0) > (local.updated ?? 0) &&
+            (!shared.through || readEnd(this.chat, shared) >= 0)
+            ? shared
+            : local
+    }
+    change(patch: Partial<LocalShelf>, defer = false) {
+        if (!this.ready) return
+        const data = { ...this.data, ...patch }
+        this.data = data
+        this.dirty = true
+        if (
+            !screenRest.resting &&
+            !screenRest.browsing &&
+            patch.mark &&
+            (data.share ?? get(prefs).shareProgress) &&
+            this.chat.id === this.id
+        )
+            this.chat.readingMark = JSON.parse(JSON.stringify(patch.mark))
+        clearTimeout(this.timer)
+        if (defer) this.timer = setTimeout(() => this.flush(), 350)
+        else this.flush()
+    }
+    flush() {
+        clearTimeout(this.timer)
+        if (!this.ready || !this.dirty) return
+        this.dirty = false
+        const stamp = ++this.keystamp
+        void writeDevice(this.key, this.data).then(
+            () => {
+                if (stamp === this.keystamp) this.failed = false
+            },
+            () => {
+                if (stamp === this.keystamp) {
+                    this.failed = true
+                    this.dirty = true
+                }
+            }
+        )
+    }
+    note(p: Passage, offset: number, done: boolean) {
+        if (!this.ready || !(this.data.automatic ?? get(prefs).remember)) return
+        const previous = this.mark,
+            now = Date.now()
+        const mark = markProgress(this.chat, previous, p, offset, done, now)
+        if (mark === previous) return
+        this.change({ mark, visitedAt: now, introduced: true }, true)
+        if (mark.through !== previous.through) this.notifyRead([p])
+    }
+    read(slices: ReadSlice[]) {
+        if (!this.ready || !(this.data.automatic ?? get(prefs).remember)) return
+        const prior = this.mark,
+            now = Date.now()
+        const finished: Passage[] = []
+        const mark = readSlices(this.chat, prior, slices, now, finished)
+        if (mark === prior) return
+        this.change({ mark, visitedAt: now, introduced: true }, true)
+        if (finished.length) this.notifyRead(finished)
+    }
+    confirm(at: number, relocate = false) {
+        const through = markThrough(this.chat, at)
+        if (at >= 0 && !through) return
+        this.change({
+            mark: {
+                ...this.mark,
+                through,
+                partial: undefined,
+                ...(relocate ? { cursor: undefined } : {}),
+                updated: Date.now()
+            },
+            visitedAt: Date.now(),
+            introduced: true
+        })
+    }
+    toggleBookmark(p: Passage, offset = 0, title = '') {
+        const old = this.mark.bookmarks ?? []
+        const other = old.filter(
+            (b) => b.spot.id !== p.id || b.spot.paragraph !== p.paragraph || b.spot.swipe !== p.swipe
+        )
+        if (other.length === old.length) other.push({ spot: anchor(p, offset), name: title.trim().slice(0, 72) })
+        this.change({ mark: { ...this.mark, bookmarks: other, updated: Date.now() } })
+    }
+    private notifyRead(finished: Passage[]) {
+        if (screenRest.resting || screenRest.browsing) return
+        const stamps = finished.map((p) => JSON.stringify([p.id, p.swipe, p.version]))
+        window.dispatchEvent(new CustomEvent('risupost:read', { detail: { chatId: this.id, stamps } }))
+    }
+}
+
+let current: Shelf
+export function shelfFor(chaId: string, chat: Chat) {
+    if (!chaId || !chat?.id || chat._placeholder) return null
+    if (current?.matches(chaId, chat)) return current
+    return untrack(() => {
+        current?.flush()
+        current = new Shelf(chaId, chat)
+        return current
+    })
+}
+if (typeof window !== 'undefined') window.addEventListener('pagehide', () => current?.flush())

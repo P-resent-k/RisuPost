@@ -3,6 +3,7 @@
     import { shellLoginWait } from './ts/storage/shellLoginWait'
     import { standaloneWeb } from "src/ts/web/standalone"
 
+    import { story, leaveStory } from './ts/story/navigation'
     import { postPanel, closePostPanel } from './ts/postTools/panel'
     import { DynamicGUI, settingsOpen, sideBarStore, openPresetList, openCharacterManager, openModelPresetList, openModelProfileBrowser, openPersonaList, personaSelectCallback, openMemoryPresetList, memoryPresetSelectCallback, openThemePresetList, MobileGUI, loadedStore, accountImportBlocking, newStorageFormatBlocking, alertStore, LoadingStatusState, bookmarkListOpen, popupStore, popUpEditorStore, selectedCharID, SettingsMenuIndex } from './ts/stores.svelte';
     import Sidebar from './lib/SideBars/Sidebar.svelte';
@@ -327,6 +328,15 @@
         {/if}
     {/if}
     <AlertComp />
+    {#if $story}
+        {#await import('./lib/Story/StoryHost.svelte')}
+            <button class="fixed inset-0 z-40 bg-darkbg text-textcolor" onclick={leaveStory}>{DBState.db.language === 'ko' ? '여는 중…' : 'Opening…'}</button>
+        {:then host}
+            <host.default page={$story}/>
+        {:catch}
+            <button class="fixed inset-0 z-40 bg-darkbg text-textcolor" onclick={leaveStory}>{DBState.db.language === 'ko' ? '이야기 도구를 열지 못했습니다. 눌러서 닫기' : 'Could not open story tools. Tap to close.'}</button>
+        {/await}
+    {/if}
     {#if $postPanel}
         {#await import('./lib/PostTools/PostPanel.svelte')}
             <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/40 text-white" role="status">{DBState.db.language === 'ko' ? '채팅 도구 여는 중…' : 'Opening chat tools…'}</div>

@@ -16,7 +16,7 @@
 <p align="center">
   <b><a href="https://skylight0331.github.io/RisuPost/app/">Open in browser</a></b> ·
   <b><a href="https://github.com/skylight0331/RisuPost/releases/latest">Download</a></b> ·
-  <a href="https://github.com/skylight0331/RisuPost/releases/tag/v1.7.1">1.7.1 notes</a> ·
+  <a href="docs/en/story-tools.md">2.0.0 guide</a> ·
   <a href="docs/en/post-tools.md">Guide</a> ·
   <a href="https://github.com/skylight0331/RisuPost/issues">Issues</a><br />
   <a href="README.md">한국어</a> · <strong>English</strong>
@@ -27,6 +27,14 @@
 Installed apps store your library on their built-in server. The browser edition saves it in your browser on this device. You choose the models for replies and images. External providers process what you send them and may charge for requests.
 
 [Install](#install-and-start-a-chat) · [Sync](#switch-devices) · [Long chats](#long-chats-and-large-characters) · [Backups](#backups-and-updates) · [Build](#building-from-source)
+
+## What's new in 2.0.0
+
+- **Edit a paragraph in place.** Hover over or tap the passage you want to fix, then use the pencil. Undo works from the same spot.
+- **[Reading & story tools](docs/en/story-tools.md)** turns a conversation into an ebook or a visual novel with ten layouts. Set a read marker to catch up or explore the wiki, relationships and timeline without revealing later events.
+- **Webtoon & manga** turns selected passages into a storyboard. Add your own pictures or NovelAI V5 illustrations, set the lettering and export an episode. **Review replies** lets you choose individual corrections. Automatic indexing and review start off.
+- **[Bring your chats](docs/en/story-tools.md#bring-your-chats)** adds selected items from another library. Settings now has five groups, pinned pages and recently viewed pages. Choose **Return to the previous layout** at the top of the menu to keep the familiar settings screen.
+- Fixed a focus and scrolling issue that could shift the whole workspace up and leave a gap below it.
 
 ## What's new in 1.7.1
 

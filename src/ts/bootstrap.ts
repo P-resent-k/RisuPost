@@ -14,6 +14,7 @@ import { isNewStorageFormatError } from "./storage/newStorageFormat";
 import { recordDbTransferSize } from "./transferSize";
 import { mobileShell, mobilePluginBoot } from './native/mobileWork'
 import { loadPlugins } from "./plugins/plugins.svelte";
+import { sameJson } from "./storage/bootSaveCheck";
 import { takeReopenTarget } from "./sync/editorEntry";
 import { alertError, alertMd, waitAlert, alertConfirm, alertInput, notifyInfo } from "./alert";
 import { autoEnablePlainDisplay } from "./gui/plainDisplay.svelte";
@@ -32,6 +33,7 @@ import { moduleUpdate } from "./process/modules";
 import { isStoppedError } from "./process/generationState";
 import {
     forageStorage,
+    flushSaves,
     saveDb,
     setPatchSyncBaseline,
     setPatchSyncBaselineBytes,
@@ -309,6 +311,9 @@ export async function loadData() {
                     if (getDatabase().useRapidCbs) return ensureRapidCbsReady()
                 }).catch(() => {})
             }
+            // A plugin can set arguments while the save loop has no baseline
+            // yet. Retain only its primitive arguments, never the script or DB.
+            const initialArgs = safeModeBoot ? null : getDatabase().plugins.map(p => ({ ...p?.realArg }))
             let skippedPlugins = false
             if (!safeModeBoot) {
                 try {
@@ -463,6 +468,12 @@ export async function loadData() {
                 // say so instead of leaving the user's message unanswered.
                 void import('./process/interruptedSends').then((m) => m.initInterruptedSendCheck()).catch(() => {})
             }).catch(alertError)
+            // The home screen is already visible. Finish any startup argument
+            // changes before advertising sync readiness: a reload or transfer
+            // may tear down this document before the first idle save runs.
+            if (initialArgs && !sameJson(initialArgs, getDatabase().plugins.map(p => p?.realArg ?? {}))) {
+                await flushSaves()
+            }
             bootMark('post-boot-sync')
             bootMeasure('post-boot-sync-work', 'loaded', 'post-boot-sync')
         } catch (error) {

@@ -85,6 +85,7 @@ export type SendChatArg = {
     /** The user started it on screen (Send, reroll, auto-resume): never from
      *  inside a script or plugin hook another send is awaiting. */
     fromUser?:boolean
+    review?:import("../story/reviewStatus").ReviewSession
 }
 
 // Prompt toggle values when a send starts: opening another chat mid-reply

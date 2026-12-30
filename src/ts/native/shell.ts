@@ -74,13 +74,14 @@ export function appShellKind(): 'android' | 'windows' | 'linux' | 'macos' | 'ios
 export async function appApi(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') {
     const run = async (forceRefresh: boolean) => {
         const headers: Record<string, string> = { 'risu-auth': await forageStorage.createAuth(forceRefresh) }
-        if (path === '/api/browser-server' || path === '/api/app/phone-window' || path === '/api/app/keep-awake' || path === '/api/app/pick-backup' || path === '/api/app/desktop-prefs') {
+        if (path === '/api/browser-server' || path === '/api/app/phone-window' || path === '/api/app/keep-awake' || path === '/api/app/pick-backup' || path === '/api/app/transfer' || path === '/api/app/desktop-prefs') {
             const shell = (globalThis as { __RISUPOST_SHELL__?: { token?: string } }).__RISUPOST_SHELL__
             headers['x-risupost-shell'] = shell?.token ?? ''
         }
         if (body !== undefined) headers['content-type'] = 'application/json'
         const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
-        const data = await res.json().catch(() => ({}))
+        const data = path === '/api/app/transfer' && res.ok && res.headers.get('content-type')?.startsWith('application/octet-stream')
+            ? new Uint8Array(await res.arrayBuffer()) : await res.json().catch(() => ({}))
         return { ok: res.ok, status: res.status, data }
     }
     const first = await run(false)

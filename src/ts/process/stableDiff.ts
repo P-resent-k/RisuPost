@@ -257,7 +257,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
         // Add vibe reference_image_multiple if exists.
         // V5 models do not support Vibe Transfer — never attach encodings
         // saved from V4/V4.5 use (the stored vibe_data itself is kept).
-        if(!reference && !hasCardReferences && !naiV5Model && db.NAIImgConfig.reference_mode === 'vibe' && db.NAIImgConfig.vibe_data) {
+        if(!options?.listedReferencesOnly && !reference && !hasCardReferences && !naiV5Model && db.NAIImgConfig.reference_mode === 'vibe' && db.NAIImgConfig.vibe_data) {
             const vibeData = db.NAIImgConfig.vibe_data;
             // Determine which model to use based on vibe_model_selection or fallback to current model
             const modelKey = db.NAIImgConfig.vibe_model_selection || 
@@ -296,7 +296,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             }
         }
 
-        if (!reference && !hasCardReferences && db.NAIImgConfig.reference_mode === 'character' && preciseSupported(db.NAIImgModel)) {
+        if (!options?.listedReferencesOnly && !reference && !hasCardReferences && db.NAIImgConfig.reference_mode === 'character' && preciseSupported(db.NAIImgModel)) {
             const config = db.NAIImgConfig
             const bytes = config.character_image && config.character_base64image
                 ? Buffer.from(config.character_base64image, 'base64')
@@ -316,7 +316,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             reqlist.body.parameters.image = reference.png
             reqlist.body.parameters.strength = strength
             reqlist.body.parameters.noise = 0
-        } else if(db.NAII2I && !hasCardReferences){
+        } else if(!options?.listedReferencesOnly && db.NAII2I && !hasCardReferences){
 
             let base64img = ''
             if(!db.NAIImgConfig.image || db.NAIImgConfig.image === ''){
@@ -347,7 +347,8 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
            
         }
         try {
-            const da = await globalFetch(db.NAIImgUrl, { ...reqlist, abortSignal: signal, logCategory: 'image', logSource: 'image' })
+            const da = await globalFetch(db.NAIImgUrl, { ...reqlist, abortSignal: signal, logCategory: 'image', logSource: 'image',
+                noProxyRetry: options?.listedReferencesOnly })
 
             if(returnSdData === 'inlay'){
                 if(da.ok){
@@ -969,6 +970,8 @@ export interface ImageGenerationOptions {
     guidance?: number
     reference?: { png: string; strength: number }
     preciseReferences?: PreciseInput[]
+    /** Only upload references enumerated in the per-image confirmation. */
+    listedReferencesOnly?: boolean
     signal?: AbortSignal
 }
 

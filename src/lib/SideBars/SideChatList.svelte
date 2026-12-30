@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { discardDeletedDrafts } from 'src/ts/story/editDrafts'
     import { onDestroy, onMount } from "svelte";
     import { v4 } from "uuid";
     import Sortable from 'sortablejs/modular/sortable.core.esm.js';
@@ -43,7 +44,7 @@
     import { togglePin } from "src/ts/chatManage/actions.svelte";
     import { contextMenu, isTouchHoldEvent } from "src/lib/UI/ContextMenu/contextMenuAction";
     import { withSelectEntry } from "src/ts/contextMenus/entries";
-    import { buildChatMenu } from "src/ts/contextMenus/actions.svelte";
+    import { buildChatMenu, deleteChat } from "src/ts/contextMenus/actions.svelte";
     import { openGreetingPicker } from "src/ts/chatTools/greetingPicker.svelte";
 
     interface Props {
@@ -192,7 +193,9 @@
         }
         if (!await alertConfirm(language.organize.removeConfirm(count))) return
         $ReloadGUIPointer += 1
+        const removed = chara.chats.filter((_, i) => selectedChats.has(i)).map(c => c.id)
         commitChats(chara.chats.filter((_, i) => !selectedChats.has(i)))
+        void discardDeletedDrafts(chara.chaId, removed)
     }
 
     function bulkChatPin() {
@@ -522,23 +525,7 @@
                                 }
                             }} class="text-textcolor2 hover:text-red-400 cursor-pointer" onclick={async (e) => {
                                 e.stopPropagation()
-                                if(chara.chats.length === 1){
-                                    notifyError(language.errors.onlyOneChat)
-                                    return
-                                }
-                                if(isChatIdGenerating(chat.id)){
-                                    notifyWarning(language.errors.deleteChatWhileGenerating)
-                                    return
-                                }
-                                const d = await alertConfirm(`${language.removeConfirm}${chat.name}`)
-                                if(d){
-                                    changeChatTo(0)
-                                    $ReloadGUIPointer += 1
-                                    let chats = chara.chats
-                                    chats.splice(chara.chats.indexOf(chat), 1)
-                                    chara.chats = chats
-                                    void requestImmediateSave()
-                                }
+                                await deleteChat(chara, chat)
                             }}>
                                 <TrashIcon size={18}/>
                             </div>
@@ -619,23 +606,7 @@
                         }
                     }} class="text-textcolor2 hover:text-red-400 cursor-pointer" onclick={async (e) => {
                         e.stopPropagation()
-                        if(chara.chats.length === 1){
-                            notifyError(language.errors.onlyOneChat)
-                            return
-                        }
-                        if(isChatIdGenerating(chat.id)){
-                            notifyWarning(language.errors.deleteChatWhileGenerating)
-                            return
-                        }
-                        const d = await alertConfirm(`${language.removeConfirm}${chat.name}`)
-                        if(d){
-                            changeChatTo(0)
-                            $ReloadGUIPointer += 1
-                            let chats = chara.chats
-                            chats.splice(i, 1)
-                            chara.chats = chats
-                            void requestImmediateSave()
-                        }
+                        await deleteChat(chara, chat)
                     }}>
                         <TrashIcon size={18}/>
                     </div>

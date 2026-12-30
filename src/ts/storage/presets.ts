@@ -575,6 +575,10 @@ async function readTheme(file: ImportBytes): Promise<themePreset> {
     } else {
         raw = JSON.parse(new TextDecoder().decode(file.data))
     }
+    return normalizeImportedTheme(raw, file.name)
+}
+
+export function normalizeImportedTheme(raw: unknown, fallbackName: string): themePreset {
     if (!isThemeDocument(raw)) throw Error(language.errors.noData)
     const preset = safeStructuredClone(themePresetTemplate)
     // Accept the same fields the app exports. Don't write other database
@@ -594,7 +598,7 @@ async function readTheme(file: ImportBytes): Promise<themePreset> {
             if (typeof value !== 'number' || Number.isFinite(value)) preset[key] = value
         }
     }
-    preset.name = typeof raw.name === 'string' && raw.name.trim() ? raw.name : file.name.split('/').at(-1).replace(/\.[^.]+$/, '')
+    preset.name = typeof raw.name === 'string' && raw.name.trim() ? raw.name : fallbackName.split('/').at(-1).replace(/\.[^.]+$/, '')
     preset.theme = normalizeTheme(preset.theme)
     preset.newUiNavigation = normalizeNavigation(raw.newUiNavigation)
     return preset

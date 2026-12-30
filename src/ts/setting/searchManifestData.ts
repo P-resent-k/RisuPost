@@ -37,6 +37,18 @@ export interface ManualSearchEntry {
 
 export const searchManifestEntries: ManualSearchEntry[] = [
     {
+        id: 'manual.page.stories',
+        label: () => DBState.db.language === 'ko' ? '읽기와 이야기 도구' : 'Reading & story tools',
+        keywords: ['읽기','책갈피','이북','리더','비주얼노벨','세계관','위키','인물관계도','사건 연표','부분 수정','문단','연필','답변 교정','복귀','브리핑','웹툰','망가','ebook','reader','visual novel','world wiki','briefing','proofread','paragraph','story','comic','webtoon','manga'],
+        route: SettingsRoute.Stories,
+    },
+    {
+        id: 'manual.page.transfer',
+        label: () => DBState.db.language === 'ko' ? '원클릭 이사' : 'Bring your chats',
+        keywords: ['원클릭','이사','이전','옮기기','데이터 가져오기','포크','해적리스','리스바드','RisuAI','PocketRisu','RisuBard','RisuNest','transfer','migration','move','import chats'],
+        route: SettingsRoute.Transfer,
+    },
+    {
         id: 'manual.setupBundle',
         label: () => language.setupBundle.title,
         keywords: ['setup bundle', 'profile', 'switch', '세팅 묶음', '묶음', '프로필', '전환'],

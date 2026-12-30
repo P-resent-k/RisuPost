@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { discardDeletedDrafts } from 'src/ts/story/editDrafts'
     import { publicResource } from 'src/ts/web/standalone'
     // Character manager: the management surface for the sidebar rail.
     // Desktop: overlay above the chat (z-40, chat stays mounted). Mobile:
@@ -250,7 +251,10 @@
             const done = new Set<string>(result.chaIds ?? []);
             for (const e of targets) {
                 if (!done.has(e.chaId)) continue;
-                if (e.archived) removeArchivedStub(e.chaId);
+                if (e.archived) {
+                    removeArchivedStub(e.chaId);
+                    void discardDeletedDrafts(e.chaId);
+                }
                 else await removeChar(e.chaId, e.name, 'permanentForce');
             }
             await flushSaves();

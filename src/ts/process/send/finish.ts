@@ -53,6 +53,7 @@ export async function sendAutoContinue(ctx: SendContext): Promise<boolean | unde
         // Not owned(): the follow-up is the rest of this send; nothing runs after it.
         return await sendChat(ctx.chatProcessIndex, {
             responseStartedAt: ctx.responseStartedAt,
+            ...(ctx.arg.review ? {review:ctx.arg.review} : {}),
             chatAdditonalTokens: ctx.arg.chatAdditonalTokens,
             continue: true,
             signal: ctx.abortSignal,
@@ -132,6 +133,7 @@ export async function sendResendOrNotify(ctx: SendContext): Promise<boolean | un
         // Not owned(): the resend is the rest of this send; nothing runs after it.
         return await sendChat(ctx.chatProcessIndex, {
             responseStartedAt: ctx.responseStartedAt,
+            ...(ctx.arg.review ? {review:ctx.arg.review} : {}),
             signal: ctx.abortSignal,
             target: ctx.sendTarget,
             laneHold: ctx.hold,

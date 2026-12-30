@@ -22,7 +22,7 @@ import { v4 } from "uuid";
 import { sleep } from "src/ts/util";
 import { alertConfirm, alertError, alertNormal, alertNormalWait, notifyInfo } from "src/ts/alert";
 import { language } from "src/lang";
-import { checkCharOrder, forageStorage, getFetchLogs } from "src/ts/globalApi.svelte";
+import { checkCharOrder, forageStorage, flushSaves, getFetchLogs } from "src/ts/globalApi.svelte";
 import { downloadFile } from "src/ts/storage/fileIO";
 import { changeColorScheme, updateColorScheme, updateTextThemeAndCSS, type ColorScheme } from "src/ts/gui/colorscheme";
 import { get } from "svelte/store";
@@ -796,6 +796,7 @@ function projectionForSnapshot(key: string, options?: DbFieldFilter): DbFieldFil
 const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:SandboxLifetime) => {
 
     const oldApis = getV2PluginAPIs();
+    let firstArgumentChange = true
     const getPluginScriptHash = createPluginScriptHashGetter(plugin.script, hasher)
     const getPermission = async (permissionDesc: PluginPermission, reconfirm: boolean|'periodically' = false, beforePrompt?: () => void) => {
         if (lifetime.closed) return false
@@ -1208,8 +1209,16 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement, plugin:RisuPlugin, lifetime:S
         setArgument: async (key:string, value:string) => {
             const db = getDatabase();
             for (const p of db.plugins) {
-                if (p.name === plugin.name) {
+                if (p.name === plugin.name && !Object.is(p.realArg[key], value)) {
                     p.realArg[key] = value;
+                    // An iframe can start just after bootstrap has checked its
+                    // arguments. Persist its first mutation before the plugin
+                    // signals readiness or requests a reload. Earlier writes
+                    // are covered by bootstrap, later ones use normal batching.
+                    if (firstArgumentChange) {
+                        firstArgumentChange = false
+                        await flushSaves()
+                    }
                 }
             }
         },

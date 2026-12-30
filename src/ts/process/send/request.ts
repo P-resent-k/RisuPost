@@ -50,11 +50,17 @@ export async function sendRequest(ctx: SendContext): Promise<boolean | undefined
             },
         }
     }
+    // A complete, non-streaming answer is required only for pre-display edits.
+    if(ctx.arg.review?.hold){
+        try { ctx.arg.review.hold = (await import('../../story/repairService')).safeBefore(ctx) }
+        catch { ctx.arg.review.hold = false }
+        if(ctx.abortSignal.aborted || !ctx.ownTarget())return false
+    }
     ctx.req = await ctx.owned(requestChatData({
         formated: ctx.formated,
         biasString: ctx.biases,
         currentChar: ctx.currentChar,
-        useStreaming: true,
+        useStreaming: !ctx.arg.review?.hold,
         isGroupChat: false,
         bias: {},
         continue: ctx.arg.continue,

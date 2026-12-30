@@ -33,6 +33,8 @@ const knownHostes = ["localhost", "127.0.0.1", "0.0.0.0"];
  */
 interface GlobalFetchArgs {
     plainFetchForce?: boolean;
+    /** A chargeable request must not be replayed if its response was blocked. */
+    noProxyRetry?: boolean;
     plainFetchDeforce?: boolean;
     body?: any;
     headers?: { [key: string]: string };
@@ -113,7 +115,7 @@ export async function globalFetch(url: string, arg: GlobalFetchArgs = {}): Promi
                 // CORS-blocked endpoints (e.g. GitHub Copilot OAuth device flow
                 // via Yumi Provider) fail plain fetch with a network TypeError.
                 // Fall back to /proxy2 unless the caller explicitly forced plain fetch.
-                if (!result.ok && !standaloneWeb && !arg.plainFetchForce && !knownHostes.includes(urlHost) && !arg.abortSignal?.aborted && result.status === 400 && typeof result.data === 'string' && /failed to fetch|networkerror|load failed|cors/i.test(result.data)) {
+                if (!result.ok && !arg.noProxyRetry && !standaloneWeb && !arg.plainFetchForce && !knownHostes.includes(urlHost) && !arg.abortSignal?.aborted && result.status === 400 && typeof result.data === 'string' && /failed to fetch|networkerror|load failed|cors/i.test(result.data)) {
                     result = await fetchWithProxy(url, requestArg);
                 }
             }

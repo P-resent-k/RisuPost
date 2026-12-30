@@ -410,6 +410,22 @@ body {
   overscroll-behavior-y: none;
 }
 
+/* On desktop a portal or plug-in can focus an absolutely positioned control
+   beyond the window. Keep overflow on html so body is its own containing
+   block and can clip without creating a second, focus-scrollable viewport.
+   Leave the iOS rest pixel, touch browser chrome and keyboard offsets alone. */
+@media (hover: hover) and (pointer: fine) {
+  @supports (overflow: clip) {
+    html:not(.risu-ios-rest):has(> body > #app:not([data-rp-keyboard]) > main > .nu-root) {
+      overflow: hidden;
+      & > body {
+        position: relative;
+        overflow: clip;
+      }
+    }
+  }
+}
+
 /* iOS Safari only (src/ts/gui/iosScrollRest.ts): html and body are each 1px taller, so the document
    can rest 1px below the top without touching the bottom either; Safari then clears the layer it can
    leave over the top band after an app switch. No overscroll, so no pull-to-refresh. */

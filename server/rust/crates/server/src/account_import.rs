@@ -457,6 +457,56 @@ impl AccountImport {
         out
     }
 
+    /// A selective copy uses no staging directory, restore job or shared login.
+    /// Keep the same request gate and fixed account endpoint as full restores.
+    pub(crate) async fn transfer_key(&self, token: &str, key: &str) -> Result<Option<Bytes>, AccErr> {
+        if !token_ok(token) {
+            return Err(acc("Invalid account login", "ACCOUNT_TOKEN_INVALID", 400));
+        }
+        let asset = key.strip_prefix("assets/").filter(|s| safe_name(s));
+        let database = key == "database/database.bin";
+        let remote = key.strip_prefix("remotes/").and_then(|s| s.strip_suffix(".local.bin")).is_some_and(safe_name);
+        if !database && !remote && asset.is_none() {
+            return Err(acc("Invalid account item", "ACCOUNT_KEY_INVALID", 400));
+        }
+        let limit = if asset.is_some() { 64 } else { 512 } * 1024 * 1024;
+        let mut gate = self.gate.lock().await;
+        tokio::time::sleep(gate.saturating_duration_since(Instant::now())).await;
+        *gate = Instant::now() + self.gap;
+        let suffix = if database { format!("|{}", uuid::Uuid::new_v4()) } else { String::new() };
+        let url = format!("{}/api/account/read/{}{suffix}", self.base_url, hex::encode(key.as_bytes()));
+        let network = |_| acc("Could not read account item", "ACCOUNT_REQUEST_FAILED", 502);
+        let mut resp = self.client.get(url).header("x-risu-auth", token)
+            .header("x-risu-key", key).header("x-risu-save-date", "0").send().await.map_err(network)?;
+        *gate = Instant::now() + self.gap;
+        match resp.status().as_u16() {
+            403 | 401 => return Err(login_expired()),
+            204 => return Ok(None),
+            429 => {
+                let delay = resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(5).clamp(1, 60);
+                *gate = Instant::now() + Duration::from_secs(delay).max(self.gap);
+                return Err(unexpected("account", 429));
+            }
+            200 => {}
+            s => return Err(unexpected("account", s)),
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(network)? {
+            if chunk.len() > limit - data.len() {
+                return Err(acc("Item too large", "ACCOUNT_LIMIT", 413));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        *gate = Instant::now() + self.gap;
+        if let Some(hash) = asset.and_then(hashed_asset) {
+            if hex::encode(Sha256::digest(&data)) != hash {
+                return Err(acc("Damaged account item", "ACCOUNT_DAMAGED", 422));
+            }
+        }
+        Ok(Some(Bytes::from(data)))
+    }
+
     async fn read_key(&self, key: &str, abort: &Abort) -> Result<Resp, String> {
         let suffix = if key.contains("database") { format!("|{}", uuid::Uuid::new_v4()) } else { String::new() };
         let path = format!("/api/account/read/{}{suffix}", hex::encode(key.as_bytes()));

@@ -1261,6 +1261,10 @@ export type FormatingOrderItem = 'main'|'jailbreak'|'chats'|'lorebook'|'globalNo
 export interface Chat{
     /** Opaque legacy data retained when an existing library is opened or backed up. */
     postMemory?: unknown
+    /** Only shared after the reader explicitly enables sync. */
+    storyWiki?: Pick<import('../story/wiki').Wiki, 'facts'|'groups'|'complete'>
+    readingMark?: import('../story/passages').ReadMark
+    storyUsage?: import('../story/automation').UsageStamp
     /** Turns excluded from assistant and illustration requests on copied chats. */
     toolHiddenTurns?: string[]
     /** Illustration metadata only. Full-size artwork lives in inlay storage. */

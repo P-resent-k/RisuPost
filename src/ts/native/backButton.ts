@@ -18,6 +18,7 @@ import { uiMode } from "src/lib/NewUI/uiMode.svelte"
 import { closeTopLayerFromShell } from "src/lib/NewUI/nav.svelte"
 import type { alertData } from "../alert"
 import { backToPluginOverlay } from "../plugins/apiV3/pluginOverlays"
+import { storyBack } from '../story/navigation'
 import { closeMenuForBack } from "src/lib/UI/ContextMenu/contextMenu.svelte"
 
 // App dialogs the back key closes like their own close button / outside tap
@@ -47,6 +48,8 @@ export function handleShellBack(): boolean {
     // screen it was opened on: back closes it first, like Esc.
     if (closeMenuForBack()) return true
     if (requestPostClose()) return true
+    if (storyBack()) return true
+    if (typeof window !== 'undefined' && !window.dispatchEvent(new Event('risupost:edit-back',{cancelable:true}))) return true
     if (uiMode.current === 'new') return closeTopLayerFromShell()
     // Classic: the same steps as the phone header's back arrow (MobileHeader).
     // Moving away from a chat while it generates is allowed (0.7.2); the

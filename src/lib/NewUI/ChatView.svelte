@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { enterStory } from 'src/ts/story/navigation'
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
     import { ArrowLeftIcon, ArrowLeftRightIcon, BotIcon, ChevronDownIcon, HashIcon, PanelLeftIcon, PanelRightIcon, SearchIcon, BookOpenIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
@@ -193,8 +194,8 @@
                         onclick={() => window.dispatchEvent(new CustomEvent('risupost:open-chat-find'))}>
                         <SearchIcon size={17} />
                     </button>
-                    <button class="nu-btn nu-btn-icon" title={DBState.db.language === 'ko' ? '소설 읽기 · 몰입 모드' : 'Novel reader & immersion'} aria-label={DBState.db.language === 'ko' ? '몰입 읽기 모드' : 'Reading mode'}
-                        onclick={() => window.dispatchEvent(new CustomEvent('risupost:toggle-reading-mode'))}>
+                    <button class="nu-btn nu-btn-icon" title={DBState.db.language === 'ko' ? '읽기와 이야기 도구' : 'Reading & story tools'} aria-label={DBState.db.language === 'ko' ? '읽기와 이야기 도구' : 'Reading & story tools'}
+                        onclick={() => enterStory(chara?.chats[chara.chatPage])}>
                         <BookOpenIcon size={17} />
                     </button>
                 {/if}

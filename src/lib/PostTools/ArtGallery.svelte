@@ -1,4 +1,6 @@
 <script lang="ts">
+    import { enterStory } from 'src/ts/story/navigation'
+    import { closePostPanel } from 'src/ts/postTools/panel'
     import { untrack } from 'svelte'
     import { ArrowLeftIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, MessageSquareTextIcon, DownloadIcon, ImageIcon, ImagesIcon, LinkIcon,
         SearchIcon, StarIcon, Trash2Icon, UnlinkIcon, UploadIcon, ZoomInIcon, ZoomOutIcon } from '@lucide/svelte'
@@ -166,6 +168,9 @@
                         <button disabled={locked || !valid} onclick={() => link(item,true,paragraph)}><LinkIcon size={15}/>{t('대화에 표시','Show in chat')}</button>
                     </div>
                 {/if}
+                {#if removing && Object.values(chat.postArt?.episodeRefs ?? {}).some(refs => Array.isArray(refs) && refs.includes(item.ref))}
+                    <small>{t('웹툰이나 망가에서 사용 중인 원화는 남겨 둬요.', 'Episodes using this image will keep their artwork.')}</small>
+                {/if}
                 <div class="line spread">
                     <button class="ghost danger" disabled={locked} onclick={() => removing ? forget(item) : removing = true}>
                         <Trash2Icon size={15}/>{removing ? t('보관함에서 빼기 확인','Confirm removal') : t('보관함에서 빼기','Remove from gallery')}
@@ -193,6 +198,7 @@
                 <option value="square">{t('정사각형','Square')}</option>
             </select>
             <button disabled={locked} onclick={() => oldest = !oldest}>{oldest ? t('오래된순','Oldest') : t('최신순','Newest')}</button>
+            <button disabled={locked} onclick={()=>{closePostPanel();enterStory(chat,'comic')}}><ImagesIcon size={15}/>{t('웹툰 · 망가','Webtoon & manga')}</button>
             <button disabled={locked} class="solid" onclick={upload}><UploadIcon size={15}/>{t('그림 가져오기','Import image')}</button>
         </div>
         {#if items.length}

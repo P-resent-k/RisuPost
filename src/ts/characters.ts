@@ -1,3 +1,4 @@
+import { discardDeletedDrafts } from 'src/ts/story/editDrafts'
 import { get, writable } from "svelte/store";
 import { saveImage, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getShownChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
 import { portableMemoryBinding } from "./process/memory/memoryPresets";
@@ -689,7 +690,8 @@ export async function removeChar(identifier:string|number,name:string, type:'nor
         await archiveCharacter(index, { skipConfirm: true, trash: true, silent: arg.skipConfirm })
         return
     }
-    chars.splice(index, 1)
+    const [removed] = chars.splice(index, 1)
+    void discardDeletedDrafts(removed?.chaId)
     checkCharOrder()
     db.characters = chars
     requiresFullEncoderReload.state = true

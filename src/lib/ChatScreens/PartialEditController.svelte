@@ -110,6 +110,7 @@
         bodyRoot: HTMLElement | null;
         blockEditEnabled?: boolean;
         dragEditEnabled?: boolean;
+        onDragEdit?: (text:string)=>boolean;
         translatedView?: boolean;
         getTranslationEditContext?: () => Promise<{ key: string; data: string } | null>;
     }
@@ -120,6 +121,7 @@
         bodyRoot,
         blockEditEnabled = false,
         dragEditEnabled = false,
+        onDragEdit,
         translatedView = false,
         getTranslationEditContext,
     }: Props = $props();
@@ -129,7 +131,7 @@
     }>();
 
     // Min drag selection length
-    const MIN_DRAG_SELECTION_LENGTH = 5;
+    const MIN_DRAG_SELECTION_LENGTH = 1;
 
     let isEditing = $state(false);
     let editText = $state('');
@@ -399,6 +401,7 @@
     // Start drag edit/delete
     function startDragEdit() {
         if (!currentDragSelectedText) return;
+        if(!translatedView && onDragEdit?.(currentDragSelectedText)){ hideDragButton(); return }
         findAndProcessMatches('edit', currentDragSelectedText, proceedWithEdit);
     }
 

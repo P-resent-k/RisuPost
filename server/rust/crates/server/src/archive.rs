@@ -345,6 +345,13 @@ pub fn visit_chat_inlays(chat: &Value, mut visit: impl FnMut(&str)) -> usize {
             scan(reference);
         }
     }
+    if let Some(episodes) = art.get("episodeRefs").as_obj() {
+        for refs in episodes.values().filter_map(Value::as_arr) {
+            for reference in refs.iter().filter_map(Value::as_str) {
+                scan(reference);
+            }
+        }
+    }
     let mut count = 0;
     if let Some(messages) = chat.get("message").as_arr() {
         for msg in messages.iter() {
@@ -491,12 +498,12 @@ mod tests {
     #[test]
     fn keeps_comic_sources_and_unfinished_panels_after_archiving() {
         let chat = crate::jsjson::parse(
-            br#"{"postArt":{"items":[{"ref":"{{inlay::page}}","comic":{"frames":[{"ref":"{{inlay::panel}}"}]}}],"pending":{"frames":[{"ref":"{{inlay::first}}"},{}]}}}"#,
+            br#"{"postArt":{"items":[{"ref":"{{inlay::page}}","comic":{"frames":[{"ref":"{{inlay::panel}}"}]}}],"pending":{"frames":[{"ref":"{{inlay::first}}"},{}]},"episodeRefs":{"draft":["{{inlay::retained}}"]}}}"#,
         )
         .unwrap();
         let mut ids = Vec::new();
         assert_eq!(visit_chat_inlays(&chat, |id| ids.push(id.to_owned())), 0);
-        assert_eq!(ids, ["page", "panel", "first"]);
+        assert_eq!(ids, ["page", "panel", "first", "retained"]);
     }
     #[test]
     fn inlay_refs() {

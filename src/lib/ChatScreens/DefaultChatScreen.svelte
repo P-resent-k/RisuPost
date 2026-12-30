@@ -1,4 +1,10 @@
 <script lang="ts">
+    import { enterStory, storyComposer, story } from 'src/ts/story/navigation'
+    import { arrivalFor, type Arrival } from 'src/ts/story/returning'
+    import { shelfFor } from 'src/ts/story/library.svelte'
+    import { prefs as storyPrefs } from 'src/ts/story/preferences'
+    import { startReview } from 'src/ts/story/reviewStatus'
+    import StoryNotice from '../Story/StoryNotice.svelte'
     import AssistantButton from '../PostTools/AssistantButton.svelte'
     import { uiMode } from '../NewUI/uiMode.svelte'
     import { composerContext, type ComposerControls } from '../NewUI/layouts/composer'
@@ -140,7 +146,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         const onRpgHudEvent = () => { rpgHudOpen = !rpgHudOpen }
         const onKeyDown = (e: KeyboardEvent) => {
             if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
-                if ($selectedCharID < 0 || $settingsOpen || composerFullscreen) return
+                if ($selectedCharID < 0 || $settingsOpen || $story || composerFullscreen) return
                 e.preventDefault()
                 chatSearchOpen = true
             }
@@ -292,7 +298,36 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     let currentChat = $derived(currentChatReady ? currentChatSlot.message : [])
     let currentChatFmIndex = $derived(currentChatReady ? (currentChatSlot.fmIndex ?? -1) : -1)
     const folded = $derived(chatFoldedStateMessageIndex.index)
-    const historyTotal = $derived(folded < 0 ? currentChat.length : Math.min(currentChat.length, folded + 1))
+    const readingShelf = $derived(currentChatReady && currentChatSlot.id
+        ? shelfFor(currentCharacter.chaId, currentChatSlot) : null)
+    const arrival = $derived.by(() => {
+        const shelf = readingShelf
+        if (!shelf?.ready || shelf.failed) return null
+        // Decide once per visit. A reply arriving in the background is not
+        // a new visit, and the notice itself records when it was shown.
+        return untrack(() => arrivalFor(currentChatSlot, shelf.data, shelf.mark, $storyPrefs))
+    })
+    let finishedArrival = $state.raw<Arrival | null>(null)
+    const returning = $derived(arrival !== finishedArrival ? arrival : null)
+    const returnLimit = $derived(returning?.limit)
+    const availableTotal = $derived(folded < 0 ? currentChat.length : Math.min(currentChat.length, folded + 1))
+    const historyTotal = $derived(returnLimit == null ? availableTotal : Math.min(availableTotal,returnLimit))
+
+    function revealConversation() {
+        finishedArrival = arrival
+    }
+    async function readNext() {
+        const index = returnLimit
+        const room = currentChatSlot
+        revealConversation()
+        await tick()
+        if (currentChatSlot === room && index != null && index < availableTotal) await scrollToMessage(index)
+    }
+    $effect(() => {
+        if (returning && $story?.chatId === currentChatSlot?.id && ($story.mode === 'reader' || $story.mode === 'vn')) {
+            revealConversation()
+        }
+    })
     const range = $derived(captureRange ?? messageRange(historyTotal, requested))
     const inHistory = $derived(!captureRange && range.end < historyTotal)
 
@@ -329,6 +364,47 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         messageInput += (messageInput ? '\n' : '') + text
         updateInputSizeAll()
         return true
+    }))
+
+    $effect(() => storyComposer({
+        read: () => ({ draft:messageInput, files:fileInput.length, busy:draftLoading || currentChatGenerating || currentChatPreparing }),
+        perform: async ({ type, chatId, text, at, direction, spot }) => {
+            if (!chatId || currentChatSlot?.id!==chatId || !currentChatReady) return false
+            if(type==='stop') { abortChat(); return true }
+            if(type==='focus') {
+                await tick()
+                if(chatId!==currentChatSlot?.id)return false
+                requestAnimationFrame(()=>{ if(chatId===currentChatSlot?.id)inputEle?.focus() })
+                return true
+            }
+            if(type==='edit' || type==='show') {
+                const pos=spot?currentChat.findIndex(m=>m.chatId===spot.id):at
+                if(!(pos>=0) || !currentChat[pos])return false
+                await tick()
+                await scrollToMessage(pos)
+                if(chatId!==currentChatSlot?.id || (spot && currentChat[pos]?.chatId!==spot.id))return false
+                const block=viewport?.querySelector<HTMLElement>('[data-chat-index="'+pos+'"]')
+                block?.dispatchEvent(new CustomEvent('risupost:locate',{bubbles:true,detail:{chatId,pos,spot,edit:type==='edit'}}))
+                return !!block
+            }
+            if(draftLoading || currentChatGenerating || currentChatPreparing)return false
+            if(type==='reroll'){
+                if(currentChat[at]!==getLastCharMsg())return false
+                await reroll()
+                return chatId===currentChatSlot?.id
+            }
+            if(type==='candidate'){
+                if(!getLastCharMsg()?.swipes?.length || currentChat[at]!==getLastCharMsg())return false
+                if(direction<0)await unReroll()
+                else nextSwipe()
+                return true
+            }
+            if(type!=='send'||!text?.trim()||text.trim().startsWith('/')||messageInput.trim()||fileInput.length||messageInputTranslate?.trim())return false
+            const before=currentChatSlot.message.length
+            messageInput=text
+            await send()
+            return currentChatSlot?.id===chatId && currentChatSlot.message.length>before
+        }
     }))
 
     // A picker or paste can finish after switching chats. Keep only inlay IDs
@@ -731,6 +807,11 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         if (!Number.isSafeInteger(index) || index < 0 || index >= currentChat.length || !viewport || captureRange) return
         if ($editingTurns && (index < range.start || index >= range.end)) return notifyWarning(language.finishChatEdit)
         const target = currentChat[index]?.chatId
+        if (returnLimit != null && index >= returnLimit) {
+            revealConversation()
+            await tick()
+            if (target !== currentChat[index]?.chatId) return
+        }
         if (index >= historyTotal) {
             chatFoldedState.data = null
             await tick()
@@ -985,6 +1066,11 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                 throw error
             }
             if(next !== 'send') return
+            if (currentChatSlot?.id === target.chatId && readingShelf) {
+                revealConversation()
+                if (readingShelf.data.automatic ?? $storyPrefs.remember)
+                    readingShelf.change({ visitedAt: Date.now(), introduced: true }, true)
+            }
             // Stopped while the input trigger ran: the message is in, no reply.
             if(prep.signal.aborted) return
 
@@ -1107,7 +1193,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         const rerollChar = DBState.db.characters[$selectedCharID]
         const rerollRef = { chaId: rerollChar?.chaId, chatId: rerollChar?.chats?.[rerollChar.chatPage]?.id }
         const rerollIndex = { charIndex: $selectedCharID, chatIndex: rerollChar?.chatPage ?? -1 }
-        const generated = await sendChatMain(false, rerollRef, rerollIndex, snapshotPromptToggles())
+        const generated = await sendChatMain(false, rerollRef, rerollIndex, snapshotPromptToggles(), true)
 
         const found = locateSendTarget(DBState.db.characters ?? [], rerollRef, rerollIndex)
         const rerolledChat = found ? DBState.db.characters[found.charIndex]?.chats?.[found.chatIndex] : null
@@ -1199,7 +1285,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
 
     // target / targetIndex / toggles: the chat Send was pressed in and its
     // toggles then (sendMain, reroll). Without them: the chat on screen now.
-    async function sendChatMain(continued:boolean = false, target?: SendTargetRef, targetIndex?: { charIndex: number, chatIndex: number }, toggles?: Record<string, string>) {
+    async function sendChatMain(continued:boolean = false, target?: SendTargetRef, targetIndex?: { charIndex: number, chatIndex: number }, toggles?: Record<string, string>, rerolled=false) {
 
         const genKey = target ? chatGenKey(target.chatId) : currentChatGenKey()
         if (genKey === currentChatGenKey()) messageInput = ''
@@ -1213,6 +1299,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         const abortController = new AbortController()
         registerAbort(genKey, abortController)
         let generated = false
+        const review=startReview(target?.chaId,target?.chatId,continued,rerolled)
         // It may wait for its turn behind another chat's send (generationPin).
         const stopWatching = watchTurnWait(genKey)
         try {
@@ -1223,6 +1310,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                 targetIndex,
                 toggles,
                 fromUser: true,
+                review,
             })
         } catch (error) {
             // Stop's own abort, come back as an error: the user stopped it,
@@ -1250,6 +1338,10 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         // Send concluded on THIS client (success, failure or abort alike) —
         // drop the resumable-send tombstone so no later boot re-runs it.
         clearPendingSend(genKey)
+        if(generated && review?.replyId && !review.attempted && !abortController.signal.aborted){
+            // Rerolls assign their final swipe after sendChatMain resolves.
+            setTimeout(()=>void import('src/ts/story/repairService').then(m=>m.checkPosted(review)).catch(()=>{}),0)
+        }
         // The OS plays the background chime, respecting user sound settings.
         if(DBState.db.playMessage && !(document.hidden && mobileShell() && replyAlerts(DBState.db))){
             playNotificationSound(DBState.db.messageSound, DBState.db.messageSoundVolume)
@@ -1382,12 +1474,24 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         const editor = field?.parentElement
         const thread = editor?.closest<HTMLElement>('.rp-thread')
         if (!editor || !thread) return
+        const composer = editor.closest<HTMLElement>('[data-composer]')
         let pending = 0
         const measure = () => {
             pending = 0
             frameHeight = thread.clientHeight
             editorWidth = editor.clientWidth
-            controlsHeight = Math.max(0, editor.offsetHeight - field.offsetHeight)
+            // At fractional zoom WebKit rounds these two heights independently.
+            // A one-pixel change in the difference can otherwise resize the
+            // textarea back and forth on every animation frame.
+            const controls = Math.max(0, editor.offsetHeight - field.offsetHeight)
+            if (Math.abs(controls - untrack(() => controlsHeight)) > 1) controlsHeight = controls
+            // Rotation and the keyboard can leave a column-reverse scroller
+            // anchored to the quick replies, with Send below the viewport.
+            // Preserve manual scrolling and focus inside the extra controls.
+            if (composer?.dataset.pinned === 'true' && composer.scrollTop &&
+                (document.activeElement === field || !composer.contains(document.activeElement))) {
+                composer.scrollTop = 0
+            }
         }
         const observer = new ResizeObserver(() => {
             if (!pending) pending = requestAnimationFrame(measure)
@@ -1722,8 +1826,8 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
             <div class="border-t border-darkborderc border-opacity-30"></div>
             <button
                 class="w-9 h-9 text-textcolor2 hover:text-textcolor hover:bg-darkbg/50 flex items-center justify-center transition-colors"
-                title={DBState.db.language === 'ko' ? '소설 읽기 · 몰입 모드' : 'Reading mode'}
-                onclick={() => { bumpScrollNav(); readingModeOpen = !readingModeOpen }}
+                title={DBState.db.language === 'ko' ? '읽기와 이야기 도구' : 'Reading & story tools'}
+                onclick={() => { bumpScrollNav(); enterStory(currentChatSlot) }}
             >
                 <BookOpenIcon size={16} />
             </button>
@@ -1856,6 +1960,7 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     {:else}
         {#snippet composerCluster()}
             <div data-composer data-pinned={pinned} bind:offsetHeight={composerHeight}
+                class:rp-multiline={multiline || gemini}
                 class="w-full shrink-0 {pinned ? 'rp-pinned bg-transparent py-2' : 'my-2'}">
               <div class="mx-auto w-full {composerWidthClass} px-2">
                 {#if incomingDraft && incomingDraft.chaId === draftChaId && incomingDraft.chatId === draftChatId && !screenRest.resting}
@@ -1992,8 +2097,8 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                             <ShDropdownMenuItem onSelect={() => { chatSearchOpen = true }}>
                                 <SearchIcon /><span>{DBState.db.language === 'ko' ? '채팅 내 검색 (Ctrl+F)' : 'Find in chat (Ctrl+F)'}</span>
                             </ShDropdownMenuItem>
-                            <ShDropdownMenuItem onSelect={() => { readingModeOpen = !readingModeOpen }}>
-                                <BookOpenIcon /><span>{DBState.db.language === 'ko' ? '소설 읽기 · 몰입 모드' : 'Novel reader & immersion'}</span>
+                            <ShDropdownMenuItem onSelect={() => enterStory(currentChatSlot)}>
+                                <BookOpenIcon /><span>{DBState.db.language === 'ko' ? '읽기와 이야기 도구' : 'Reading & story tools'}</span>
                             </ShDropdownMenuItem>
                             <ShDropdownMenuItem onSelect={() => { rpgHudOpen = !rpgHudOpen }}>
                                 <SlidersHorizontalIcon /><span>{DBState.db.language === 'ko' ? 'RPG 상태 HUD · 변수 스냅샷' : 'RPG State HUD & Snapshots'}</span>
@@ -2232,7 +2337,15 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         {/snippet}
 
         <div class="flex flex-col h-full min-h-0 w-full">
+        {#if currentChatReady && currentChatSlot.id && !captureRange}
+            {#key draftChaId + '/' + draftChatId}
+                <StoryNotice chat={currentChatSlot} char={currentCharacter} {viewport}
+                    {returning} close={revealConversation} blocked={!!$editingTurns || currentChatGenerating || currentChatPreparing} />
+            {/key}
+        {/if}
         <div bind:this={viewport} class="min-h-0 flex-1 w-full flex flex-col-reverse overflow-y-auto overscroll-y-contain relative default-chat-screen"
+            style:opacity={readingShelf && !readingShelf.ready ? 0 : undefined}
+            inert={!!readingShelf && !readingShelf.ready}
             class:nodeonly-standard={DBState.db.theme === ''}
             class:no-chat-width-wide={DBState.db.theme === '' && DBState.db.nodeOnlyStandardChatWidth === 'wide'}
             class:no-chat-width-full={DBState.db.theme === '' && DBState.db.nodeOnlyStandardChatWidth === 'full'}
@@ -2292,6 +2405,12 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
                 </button>
             {/if}
             
+            {#if returnLimit != null && !captureRange && !inHistory}
+                <button type="button" class="rp-read-limit" onclick={readNext}>
+                    <BookOpenIcon size={15} />
+                    {DBState.db.language === 'ko' ? '이어서 채팅 보기' : 'Continue in chat'}
+                </button>
+            {/if}
             {#if inHistory}
                 <button class="text-sm py-3 text-textcolor2 hover:text-textcolor" data-testid="history-newer" disabled={!!$editingTurns} onclick={() => readPage('newer')}>{language.showNewerMessages}</button>
             {/if}
@@ -2446,6 +2565,22 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
     </div>
 {/if}
 <style>
+    .rp-thread .rp-read-limit {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: center;
+        justify-content: center;
+        gap: .5rem;
+        min-height: 44px;
+        margin: .75rem auto;
+        padding: 0 1rem;
+        border-radius: 24px;
+        color: var(--risu-theme-textcolor);
+        background: color-mix(in srgb, var(--risu-theme-primary) 14%, var(--risu-theme-bgcolor));
+        border: 1px solid color-mix(in srgb, var(--risu-theme-primary) 42%, transparent);
+        font-size: 14px;
+        cursor: pointer;
+    }
     .rp-thread .rp-pinned {
         position: relative;
         z-index: 29;
@@ -2458,6 +2593,10 @@ import { replyAlerts } from 'src/ts/native/replyNotifications'
         overscroll-behavior: contain;
         padding-bottom: max(.5rem, env(safe-area-inset-bottom, 0px));
     }
+    /* At the width where Send wraps, adding a scrollbar changes the button
+       row count. Keep the gutter while the editor has its own line so the
+       control height never depends on whether the text fits. */
+    .rp-thread .rp-pinned.rp-multiline { overflow-y: scroll; }
     .rp-thread .rp-pinned > div { flex: none; }
     :global(#app[data-rp-keyboard]) .rp-thread .rp-pinned { padding-block: 2px; }
     .rp-thread .rp-over-composer { bottom: calc(var(--composer-height) + .5rem); }

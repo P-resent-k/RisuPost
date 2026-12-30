@@ -14,6 +14,9 @@ export interface ChatUndoEntry {
     scriptstate?: ScriptStateMap
     snapshots: TurnVarSnapshot[]
     at: number
+    // Partial corrections use a checked inverse patch. Restoring a whole
+    // chat snapshot here would also remove later replies.
+    range?: { messageId: string, apply:(room:import('../storage/databaseTypes').Chat)=>boolean }
 }
 
 const MAX_UNDO = 10
@@ -85,6 +88,17 @@ export function pushChatUndo(
     return entry
 }
 
+export function rememberRangeUndo(chaId:string,chatId:string,label:string,range:ChatUndoEntry['range']) {
+    const id = 'chat-range-'+(++seq)
+    stack.push({id,chaId,chatId,label,messages:[],snapshots:[],at:Date.now(),range})
+    if(stack.length>20)stack.splice(0,stack.length-20)
+    return id
+}
+
+export function latestRangeUndo(chaId:string,chatId:string,messageId:string) {
+    return stack.findLast(e=>e.chaId===chaId && e.chatId===chatId && e.range?.messageId===messageId)?.id
+}
+
 function applyEntry(entry: ChatUndoEntry): boolean {
     const chars = DBState.db?.characters
     if (!Array.isArray(chars)) return false
@@ -95,6 +109,7 @@ function applyEntry(entry: ChatUndoEntry): boolean {
     if (get(generationStates).has(chatGenKey(entry.chatId))) {
         return false
     }
+    if(entry.range)return entry.range.apply(chat)
     chat.message = cloneMessages(entry.messages)
     chat.scriptstate = entry.scriptstate && cloneVars(entry.scriptstate)
     replaceTurnSnapshots(entry.chatId, entry.snapshots)
@@ -102,14 +117,15 @@ function applyEntry(entry: ChatUndoEntry): boolean {
     return true
 }
 
-export function undoChatEntry(entryId: string): { ok: boolean; label?: string } {
+export function undoChatEntry(entryId: string, showToast = true): { ok: boolean; label?: string } {
     const idx = stack.findIndex(e => e.id === entryId)
     if (idx < 0) return { ok: false }
-    const [entry] = stack.splice(idx, 1)
+    const entry = stack[idx]
     const ok = applyEntry(entry)
+    if(ok || !entry.range)stack.splice(idx,1)
     if (typeof window !== 'undefined') {
         toast.dismiss(entry.id)
-        if (ok) {
+        if (ok && showToast) {
             toast.success(isKo() ? `되돌렸어요: ${entry.label}` : `Undone: ${entry.label}`, { duration: 2500 })
         }
     }

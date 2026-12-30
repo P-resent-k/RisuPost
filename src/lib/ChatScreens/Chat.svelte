@@ -128,6 +128,10 @@
     import AutoresizeArea from "../UI/GUI/TextAreaResizable.svelte"
     import ChatBody from './ChatBody.svelte'
     import PopupButton from "../UI/PopupButton.svelte";
+    import ParagraphTools from '../Story/ParagraphTools.svelte'
+    import { enterStory } from 'src/ts/story/navigation'
+    import { blockOf, pickBlock } from 'src/ts/story/paragraphDom'
+    import { BookOpenIcon, TextCursorInputIcon, ScanTextIcon } from '@lucide/svelte'
     import PartialEditController from './PartialEditController.svelte';
     import { uiMode } from "src/lib/NewUI/uiMode.svelte";
     import { bottomButtonsWanted, themeHasTopButtonRow } from "./messageButtons";
@@ -211,6 +215,7 @@
     let guiDisplayRevision = $state(0)
     let translated = $state(false)
     let partialEditEnabled = $state(true)
+    let paragraphTools = $state<ReturnType<typeof ParagraphTools>>()
     const selectedChar = $derived(DBState.db.characters?.[selIdState.selId])
     const selectedChat = $derived(selectedChar?.chats?.[selectedChar.chatPage])
     const currentMsg = $derived(idx >= 0 ? selectedChat?.message?.[idx] : undefined)
@@ -644,7 +649,13 @@
     // links, pictures and the edit box keep the browser menu. Long press
     // (touch): on the body's text it stays text selection (touchText); on
     // the name, avatar, buttons and blank space it opens this menu.
-    function messageMenu() {
+    function messageMenu(_el?:HTMLElement,event?:MouseEvent|KeyboardEvent) {
+        const target=event?.target
+        const picked=!translated && bodyRoot && target instanceof Element ? blockOf(bodyRoot,target):undefined
+        const openAt=(mode:'menu'|'repair')=>{
+            const line=picked?pickBlock(bodyRoot,picked,currentMsg.data)+1:0
+            enterStory(selectedChat,mode,idx,line||undefined)
+        }
         const char = DBState.db.characters[selIdState.selId]
         const isSwipeTarget = role !== 'user' && (!!rerollIcon || altGreeting)
         return messageMenuEntries({
@@ -664,6 +675,11 @@
             bookmarked: isBookmarked,
             disabled,
         }, {
+            storyActions:storyEnabled ? {
+                ko:DBState.db.language==='ko',direct:!!picked,open:()=>openAt('menu'),
+                edit:canEditParagraph ? ()=>paragraphTools?.open(picked,(event as MouseEvent)?.clientX,(event as MouseEvent)?.clientY):undefined,
+                review:currentMsg?.role==='char'?()=>openAt('repair'):undefined,
+            } : undefined,
             copy: () => { void copyMessage() },
             edit: toggleOriginalEdit,
             translate: toggleTranslation,
@@ -833,6 +849,9 @@
 
 
     let blankMessage = $derived((message === '{{none}}' || message === '{{blank}}' || message === '') && idx === -1 && !altGreeting || isComment)
+    const storyEnabled = $derived(idx>=0 && !!currentMsg?.chatId && !isComment && !editMode && !editTranslationMode &&
+        !isStreaming && !isOptimizedStreamingMessage && !blankMessage && !currentMsg.disabled)
+    const canEditParagraph = $derived(storyEnabled && currentMsg?.role==='char' && !translated && !translating && !loadingTranslationEdit)
     const showBottomButtons = $derived(bottomRowPossible && bottomButtonsWanted({
         newUi: true, desktop: notPhone720.current, allowMobile: true, theme: DBState.db.theme,
         blank: blankMessage, comment: isComment,
@@ -1166,7 +1185,8 @@
             class:hidden={editTranslationMode}
             class:prose-invert={$ColorSchemeTypeStore === 'dark'}
             bind:this={bodyRoot}
-            onclick={() => {
+            onclick={(event) => {
+            if((event.target as Element)?.closest('[data-rp-editor]'))return
             if(DBState.db.clickToEdit && idx > -1 && !isOptimizedStreamingMessage){
                 startOriginalEdit()
             }
@@ -1209,12 +1229,18 @@
                 <ArtButton chat={selectedChat} at={idx} id={currentMsg.chatId} ko={DBState.db.language === 'ko'} draw={drawIllustration} />
             {/if}
         {/if}
+        {#if canEditParagraph && bodyRoot}
+            <ParagraphTools bind:this={paragraphTools} root={bodyRoot} chat={selectedChat} cha={selectedChar.chaId} at={idx}
+                ko={DBState.db.language==='ko'} follow={DBState.db.enableBlockPartialEdit}
+                onwrite={value=>{message=value;chatBodyRevision+=1}} />
+        {/if}
         {#if idx >= 0 && !editMode && !editTranslationMode && !isOptimizedStreamingMessage && partialEditEnabled && (DBState.db.enableBlockPartialEdit || DBState.db.enableDragPartialEdit)}
             <PartialEditController
                 messageData={message}
                 chatIndex={idx}
                 {bodyRoot}
-                blockEditEnabled={DBState.db.enableBlockPartialEdit}
+                blockEditEnabled={!canEditParagraph && DBState.db.enableBlockPartialEdit}
+                onDragEdit={value=>paragraphTools?.selected(value)??false}
                 dragEditEnabled={DBState.db.enableDragPartialEdit}
                 translatedView={translated}
                 getTranslationEditContext={getTranslationPartialEditContext}
@@ -1430,6 +1456,21 @@
 {/snippet}
 
 {#snippet minorIconButtonsBody(showNames:boolean)}
+    {#if storyEnabled}
+        {#if canEditParagraph}
+            <button class="flex items-center gap-2 hover:text-primary" onclick={()=>paragraphTools?.open()}>
+                <TextCursorInputIcon size={18}/>{DBState.db.language==='ko'?'문단 골라 수정':'Choose a paragraph'}
+            </button>
+        {/if}
+        <button class="flex items-center gap-2 hover:text-primary" onclick={()=>enterStory(selectedChat,'menu',idx)}>
+            <BookOpenIcon size={18}/>{DBState.db.language==='ko'?'이야기 도구':'Story tools'}
+        </button>
+        {#if currentMsg?.role==='char'}
+            <button class="flex items-center gap-2 hover:text-primary" onclick={()=>enterStory(selectedChat,'repair',idx)}>
+                <ScanTextIcon size={18}/>{DBState.db.language==='ko'?'이번만 검사':'Review once'}
+            </button>
+        {/if}
+    {/if}
     {#if idx > -1}
     {#if DBState.db.enableBookmark}
         <button class="flex items-center hover:text-primary transition-colors button-icon-bookmark {isBookmarked ? 'text-yellow-400' : ''}" title={language.bookmark} aria-label={language.bookmark} onclick={async () => {

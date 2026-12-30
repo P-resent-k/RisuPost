@@ -72,6 +72,11 @@ export function remapChatReferences(chat: Chat, idMap: ReadonlyMap<string, strin
         }
     }
 
+    // Copies get new message IDs and no inherited reading or automation state.
+    delete chat.readingMark
+    delete chat.storyWiki
+    delete chat.storyUsage
+    if (chat.postArt) delete chat.postArt.episodeRefs
     if (Array.isArray(chat.postArt?.items)) {
         chat.postArt = {
             ...chat.postArt,

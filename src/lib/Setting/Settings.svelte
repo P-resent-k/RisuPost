@@ -1,11 +1,11 @@
 <script lang="ts">
     import { standaloneWeb } from "src/ts/web/standalone"
-    import { HardDriveIcon } from "@lucide/svelte"
+    import SettingsDirectory from "./SettingsDirectory.svelte"
     import AssistantButton from 'src/lib/PostTools/AssistantButton.svelte'
-    import { AccessibilityIcon, ActivityIcon, PackageIcon, PaletteIcon, BotIcon, CodeIcon, CogIcon, ContactIcon, FlaskConicalIcon, ImageIcon, LanguagesIcon, MonitorIcon, MonitorSmartphoneIcon, Sailboat, ScrollTextIcon, SearchIcon, UserIcon, CircleXIcon, KeyboardIcon, TruckIcon, FileBoxIcon, Volume2Icon, HeartIcon, BrainIcon, RefreshCwIcon, XIcon, SparklesIcon } from "@lucide/svelte";
+    import { SettingsRoute as R } from 'src/ts/routing'
+    import { CircleXIcon, XIcon, SparklesIcon, HistoryIcon, LayoutPanelLeftIcon } from "@lucide/svelte"
     import { uiMode } from '../NewUI/uiMode.svelte'
     import { language } from "src/lang";
-    import { supportDialogOpen, supportEnabled } from "src/ts/support";
     import DisplaySettings from "./Pages/DisplaySettings.svelte";
     import NotificationSoundSettings from "./Pages/NotificationSoundSettings.svelte";
     import MigrationSettings from "./Pages/MigrationSettings.svelte";
@@ -17,7 +17,7 @@
     import FilesSettings from "./Pages/FilesSettings.svelte";
     import AdvancedSettings from "./Pages/AdvancedSettings.svelte";
     import SystemSettings from "./Pages/SystemSettings.svelte";
-    import { additionalSettingsMenu, MobileGUI, SettingsMenuIndex, settingsOpen } from "src/ts/stores.svelte";
+    import { MobileGUI, SettingsMenuIndex, settingsOpen } from "src/ts/stores.svelte";
     import { DBState } from "src/ts/stores.svelte";
     import GlobalLoreBookSettings from "./Pages/GlobalLoreBookSettings.svelte";
     import Lorepreset from "./lorepreset.svelte";
@@ -36,10 +36,7 @@
     import ConnectionSettings from "./Pages/ConnectionSettings.svelte";
     import AppShellSettings from "./Pages/AppShellSettings.svelte";
     import SetupBundleSettings from "./Pages/SetupBundleSettings.svelte";
-    import { LayersIcon } from "@lucide/svelte";
-    import { AppWindowIcon, ChevronRightIcon } from "@lucide/svelte";
     import { appShellKind, fetchAppInfo } from "src/ts/native/shell";
-    import PluginDefinedIcon from "../Others/PluginDefinedIcon.svelte";
     import DevPanel from "src/lib/_dev/DevPanel.svelte";
     import SettingsSearch from "./SettingsSearch.svelte";
     import { MediaQuery } from "svelte/reactivity";
@@ -79,39 +76,38 @@
     const wide900 = new MediaQuery('(min-width: 900px)')
     const wide700 = new MediaQuery('(min-width: 700px)')
 
+    // Both menus use the same destinations, visibility checks and page
+    // components. Switching layouts should never unmount a form in use.
+    const layoutKey = 'risupost.settings.layout'
+    let previous = $state((() => {
+        try { return localStorage.getItem(layoutKey) === 'previous' } catch { return false }
+    })())
+    const previousStart = $derived($isLite ? R.Language : R.ChatBot)
+    const layoutLabel = $derived(previous
+        ? (DBState.db.language === 'ko' ? '새 설정 레이아웃으로 전환' : 'Switch to the new settings layout')
+        : (DBState.db.language === 'ko' ? '예전 레이아웃으로 돌아가기' : 'Return to the previous layout'))
+    function swapLayout() {
+        previous = !previous
+        try { localStorage.setItem(layoutKey, previous ? 'previous' : 'organized') } catch {}
+        if ($SettingsMenuIndex === R.SettingsHome) {
+            $SettingsMenuIndex = wide700.current && !$MobileGUI ? previousStart : -1
+        }
+    }
     $effect(() => {
-        if(wide900.current && $SettingsMenuIndex === -1 && !$MobileGUI){
-            $SettingsMenuIndex = 1
+        if (previous && $SettingsMenuIndex === R.SettingsHome) {
+            $SettingsMenuIndex = wide700.current && !$MobileGUI ? previousStart : -1
+        } else if ((previous ? wide700.current : wide900.current) && $SettingsMenuIndex === -1 && !$MobileGUI) {
+            $SettingsMenuIndex = previous ? previousStart : R.SettingsHome
         }
     })
     // The hotkey page (15) renders at every width: it holds the touch
     // (multi-finger tap) settings, and hides its own keyboard list when narrow.
 
-    // "More settings": a collapsible group for rarely used pages. Page
-    // indices are unchanged — only the menu grouping moved. Collapsed by
-    // default; the open state is remembered per device. It opens itself
-    // whenever one of its pages becomes active (menu, search, deep link).
-    const MORE_SETTINGS_KEY = 'risupost.settings.moreOpen'
-    const MORE_SETTINGS_PAGES: number[] = [2, 23, 7, 15, 6]
-    let moreOpen = $state((() => {
-        try { return localStorage.getItem(MORE_SETTINGS_KEY) === '1' } catch { return false }
-    })())
-    function setMoreOpen(open: boolean) {
-        moreOpen = open
-        try { localStorage.setItem(MORE_SETTINGS_KEY, open ? '1' : '0') } catch {}
-    }
-    $effect(() => {
-        if (MORE_SETTINGS_PAGES.includes($SettingsMenuIndex)) moreOpen = true
-    })
-
 
 </script>
-{#snippet groupTitle(label: string, first = false)}
-    <div class="text-xs text-textcolor2 px-1 font-semibold" class:mt-3={!first} class:mt-1={first}>{label}</div>
-{/snippet}
-<div class="h-full w-full flex flex-col items-center rs-setting-cont" class:bg-bgcolor={$MobileGUI} class:setting-bg={!$MobileGUI}>
+<div class="h-full w-full flex flex-col items-center rs-setting-cont" data-settings-layout={previous ? 'previous' : 'organized'} class:organized={!previous} class:classic-settings={uiMode.current==='classic' && !$MobileGUI} class:bg-bgcolor={$MobileGUI} class:setting-bg={!$MobileGUI}>
     {#if showQuickOnboarding}
-        <div class="w-full max-w-4xl shrink-0 px-3 sm:px-4 py-2 border-b border-darkborderc bg-darkbg z-20">
+        <div class:max-w-4xl={previous} class="w-full setting-setup shrink-0 px-3 sm:px-4 py-2 border-b border-darkborderc bg-darkbg z-20">
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs">
                 <div class="flex items-center gap-2 min-w-0">
                     <SparklesIcon size={15} class="shrink-0 text-primary" />
@@ -139,282 +135,13 @@
                 {#if uiMode.current === 'classic' && !$MobileGUI}
                     <AssistantButton />
                 {/if}
-                <!-- Fake-input trigger: the actual search lives in a dialog
-                     (SettingsSearch) so the result list never reflows the
-                     sidebar. -->
-                <button
-                    class="flex items-center gap-2 border border-darkborderc hover:border-borderc rounded-md px-2 py-1.5 text-textcolor2 transition-colors"
-                    onclick={() => { searchOpen = true }}
-                >
-                    <SearchIcon size={16} class="shrink-0" />
-                    <span class="text-sm">{language.searchSettingsPlaceholder}</span>
+                <button type="button" class="settings-layout" data-settings-layout-switch
+                    onclick={swapLayout}
+                    title={DBState.db.language === 'ko' ? '이 기기의 설정 화면만 변경합니다.' : 'Change only the settings screen on this device.'}>
+                    {#if previous}<LayoutPanelLeftIcon size={16}/>{:else}<HistoryIcon size={16}/>{/if}
+                    <span>{layoutLabel}</span>
                 </button>
-                {#if !$isLite}
-                    {@render groupTitle(language.uiPolish.settingsGroupAi, true)}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 1 || $SettingsMenuIndex === 13}
-                        class:text-textcolor2={$SettingsMenuIndex !== 1 && $SettingsMenuIndex !== 13}
-                        onclick={() => {
-                            $SettingsMenuIndex = 1
-
-                    }}>
-                        <BotIcon />
-                        <span>{language.chatBot}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 16}
-                        class:text-textcolor2={$SettingsMenuIndex !== 16}
-                        onclick={() => {
-                            $SettingsMenuIndex = 16
-                    }}>
-                        <FileBoxIcon />
-                        <span>{language.modelPresetMenu}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 17}
-                        class:text-textcolor2={$SettingsMenuIndex !== 17}
-                        onclick={() => {
-                            $SettingsMenuIndex = 17
-                    }}>
-                        <ScrollTextIcon />
-                        <span>{language.promptPresetMenu}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor" class:text-textcolor={$SettingsMenuIndex === 25} class:text-textcolor2={$SettingsMenuIndex !== 25} onclick={() => { $SettingsMenuIndex = 25 }}><LayersIcon /><span>{language.setupBundle.title}</span></button>
-                    {@render groupTitle(language.longTermMemory)}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 24}
-                        class:text-textcolor2={$SettingsMenuIndex !== 24}
-                        onclick={() => {
-                            $SettingsMenuIndex = 24
-                    }}>
-                        <BrainIcon />
-                        <span>Hypa</span>
-                    </button>
-                    {@render groupTitle(language.uiPolish.settingsGroupCharacter)}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 12}
-                        class:text-textcolor2={$SettingsMenuIndex !== 12}
-                        onclick={() => {
-                            $SettingsMenuIndex = 12
-                    }}>
-                        <ContactIcon />
-                        <span>{language.persona}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 14}
-                        class:text-textcolor2={$SettingsMenuIndex !== 14}
-                        onclick={() => {
-                            $SettingsMenuIndex = 14
-                    }}>
-                        <PackageIcon />
-                        <span>{language.modules}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 4}
-                        class:text-textcolor2={$SettingsMenuIndex !== 4}
-                        onclick={() => {
-                        $SettingsMenuIndex = 4
-                    }}>
-                        <CodeIcon />
-                        <span>{language.plugin}</span>
-                    </button>
-                {/if}
-                {@render groupTitle(language.uiPolish.settingsGroupScreen, $isLite)}
-                {#if !$isLite}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 3}
-                        class:text-textcolor2={$SettingsMenuIndex !== 3}
-                        onclick={() => {
-                            $SettingsMenuIndex = 3
-                    }}>
-                        <MonitorIcon />
-                        <span>{language.display}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 27}
-                        class:text-textcolor2={$SettingsMenuIndex !== 27}
-                        onclick={() => {
-                            $SettingsMenuIndex = 27
-                    }}>
-                        <PaletteIcon />
-                        <span>{DBState.db.language === 'ko' ? '삽화' : DBState.db.language === 'ja' ? '挿絵' : (DBState.db.language === 'cn' || DBState.db.language === 'zh-Hant') ? '插画' : 'Illustration'}</span>
-                    </button>
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 11}
-                        class:text-textcolor2={$SettingsMenuIndex !== 11}
-                        onclick={() => {
-                            $SettingsMenuIndex = 11
-                    }}>
-                        <AccessibilityIcon />
-                        <span>{language.accessibility}</span>
-                    </button>
-                {/if}
-                <button class="flex gap-2 items-center hover:text-textcolor"
-                    class:text-textcolor={$SettingsMenuIndex === 10}
-                    class:text-textcolor2={$SettingsMenuIndex !== 10}
-                    onclick={() => {
-                        $SettingsMenuIndex = 10
-                }}>
-                    <LanguagesIcon />
-                    <span>{language.language}</span>
-                </button>
-                {@render groupTitle(language.uiPolish.settingsGroupData)}
-                {#if standaloneWeb || !$isLite || phone}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 30}
-                        class:text-textcolor2={$SettingsMenuIndex !== 30}
-                        onclick={() => {
-                        $SettingsMenuIndex = 30
-                    }}>
-                        {#if standaloneWeb}
-                            <HardDriveIcon />
-                            <span>{DBState.db.language === 'ko' ? '저장 · 백업 · 동기화' : 'Storage · Backup · Sync'}</span>
-                        {:else}
-                            <RefreshCwIcon />
-                            <span>{language.deviceSync.title}</span>
-                        {/if}
-                    </button>
-                {/if}
-                {#if appShellAvailable}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 31}
-                        class:text-textcolor2={$SettingsMenuIndex !== 31}
-                        onclick={() => {
-                        $SettingsMenuIndex = 31
-                    }}>
-                        <AppWindowIcon />
-                        <span>{language.appShell.title}</span>
-                    </button>
-                {/if}
-                {#if !standaloneWeb}
-                {#if !$isLite}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 22}
-                        class:text-textcolor2={$SettingsMenuIndex !== 22}
-                        onclick={() => {
-                        $SettingsMenuIndex = 22
-                    }}>
-                        <CogIcon />
-                        <span>{language.system}</span>
-                    </button>
-                {/if}
-                <button class="flex gap-2 items-center hover:text-textcolor"
-                    class:text-textcolor={$SettingsMenuIndex === 0}
-                    class:text-textcolor2={$SettingsMenuIndex !== 0}
-                    onclick={() => {
-                        $SettingsMenuIndex = 0
-                }}>
-                    <TruckIcon />
-                    <span>{language.migration}</span>
-                </button>
-                {#if !$isLite}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 21}
-                        class:text-textcolor2={$SettingsMenuIndex !== 21}
-                        onclick={() => {
-                        $SettingsMenuIndex = 21
-                    }}>
-                        <MonitorSmartphoneIcon />
-                        <span>{language.remoteAccess}</span>
-                    </button>
-                {/if}
-                {/if}
-                {#if !$isLite}
-                    {#if $supportEnabled}
-                        <button class="flex gap-2 items-center hover:text-textcolor text-textcolor2"
-                            onclick={() => {
-                            supportDialogOpen.set(true)
-                        }}>
-                            <HeartIcon />
-                            <span>{language.support}</span>
-                        </button>
-                    {/if}
-                    {#if devPanelEnabled}
-                        <button class="flex gap-2 items-center hover:text-textcolor"
-                            class:text-textcolor={$SettingsMenuIndex === 99}
-                            class:text-textcolor2={$SettingsMenuIndex !== 99}
-                            onclick={() => {
-                            $SettingsMenuIndex = 99
-                        }}>
-                            <FlaskConicalIcon />
-                            <span>Dev Panel</span>
-                        </button>
-                    {/if}
-                {/if}
-                <button class="flex gap-1 items-center text-xs text-textcolor2 hover:text-textcolor px-1 font-semibold mt-3"
-                    aria-expanded={moreOpen}
-                    onclick={() => setMoreOpen(!moreOpen)}>
-                    <ChevronRightIcon size={14} class="transition-transform {moreOpen ? 'rotate-90' : ''}" />
-                    <span>{language.uiPolish.settingsGroupMore}</span>
-                </button>
-                {#if moreOpen}
-                    {#if !$isLite}
-                        <button class="flex gap-2 items-center hover:text-textcolor"
-                            class:text-textcolor={$SettingsMenuIndex === 2}
-                            class:text-textcolor2={$SettingsMenuIndex !== 2}
-                            onclick={() => {
-                                $SettingsMenuIndex = 2
-                        }}>
-                            <Sailboat />
-                            <span>{language.otherBots}</span>
-                        </button>
-                        <button class="flex gap-2 items-center hover:text-textcolor"
-                            class:text-textcolor={$SettingsMenuIndex === 23}
-                            class:text-textcolor2={$SettingsMenuIndex !== 23}
-                            onclick={() => {
-                            $SettingsMenuIndex = 23
-                        }}>
-                            <ImageIcon />
-                            <span>{language.playground.inlayImageGallery}</span>
-                        </button>
-                        <button class="flex gap-2 items-center hover:text-textcolor"
-                            class:text-textcolor={$SettingsMenuIndex === 7}
-                            class:text-textcolor2={$SettingsMenuIndex !== 7}
-                            onclick={() => {
-                                $SettingsMenuIndex = 7
-                        }}>
-                            <Volume2Icon />
-                            <span>{language.soundAndNotification}</span>
-                        </button>
-                    {/if}
-                    <button class="flex gap-2 items-center hover:text-textcolor"
-                        class:text-textcolor={$SettingsMenuIndex === 15}
-                        class:text-textcolor2={$SettingsMenuIndex !== 15}
-                        onclick={() => {
-                        $SettingsMenuIndex = 15
-                    }}>
-                        <KeyboardIcon />
-                        <span>{language.hotkey}</span>
-                    </button>
-                    {#if !$isLite}
-                        <button class="flex gap-2 items-center hover:text-textcolor"
-                            class:text-textcolor={$SettingsMenuIndex === 6}
-                            class:text-textcolor2={$SettingsMenuIndex !== 6}
-                            onclick={() => {
-                            $SettingsMenuIndex = 6
-                        }}>
-                            <ActivityIcon />
-                            <span>{language.advancedSettings}</span>
-                        </button>
-                    {/if}
-                {/if}
-                {#if !$isLite}
-                    {#if additionalSettingsMenu.length > 0}
-                        <div class="border-t border-selected mt-2 pt-2">
-                            <span class="text-textcolor2 text-xs ml-1">{language.plugin}</span>
-                        </div>
-                    {/if}
-                    {#each additionalSettingsMenu as menu}
-                        <button class="flex gap-2 items-center hover:text-textcolor text-textcolor2"
-                            onclick={() => {
-                                menu.callback()
-                        }}>
-                            <PluginDefinedIcon ico={menu} className="w-5 h-5 shrink-0" />
-                            <span>{menu.name}</span>
-                        </button>
-                    {/each}
-
-                {/if}
+                <SettingsDirectory mode={previous ? 'previous' : 'menu'} search={()=>{ searchOpen=true }} {phone} appShell={appShellAvailable} developer={devPanelEnabled} narrow={!wide700.current || $MobileGUI}/>
                 {#if !wide700.current && !$MobileGUI}
                     <button class="absolute top-2 right-2 hover:text-primary text-textcolor" onclick={() => {
                         settingsOpen.set(false)
@@ -426,7 +153,20 @@
             {#key $SettingsMenuIndex}
                 <div class="grow py-6 px-4 bg-bgcolor flex flex-col text-textcolor overflow-y-auto relative rs-setting-cont-4 min-w-0 [scrollbar-gutter:stable]">
                     <div class="w-full max-w-2xl mx-auto flex flex-col">
-                        {#if standaloneWeb && [0, 21, 22, 30, 32].includes($SettingsMenuIndex)}
+                        {#if !previous && ($SettingsMenuIndex === R.SettingsHome || ($SettingsMenuIndex === -1 && wide700.current && !$MobileGUI))}
+                            <SettingsDirectory mode="home" search={()=>{ searchOpen=true }} {phone} appShell={appShellAvailable} developer={devPanelEnabled} narrow={!wide700.current || $MobileGUI}/>
+                        {:else if !previous}
+                            <SettingsDirectory mode="path" search={()=>{ searchOpen=true }} {phone} appShell={appShellAvailable} developer={devPanelEnabled} narrow={!wide700.current || $MobileGUI}/>
+                        {/if}
+                        {#if $SettingsMenuIndex === 28 && !$isLite}
+                            {#await import('../Story/StorySettings.svelte') then page}
+                                <page.default/>
+                            {/await}
+                        {:else if $SettingsMenuIndex === 29 && !$isLite}
+                            {#await import('../Transfer/TransferPage.svelte') then page}
+                                <page.default/>
+                            {/await}
+                        {:else if standaloneWeb && [0, 21, 22, 30, 32].includes($SettingsMenuIndex)}
                             {#await import('../Web/WebStorage.svelte') then page}
                                 <page.default/>
                             {:catch}
@@ -516,17 +256,29 @@
         background: linear-gradient(to right, var(--risu-theme-darkbg) 50%, var(--risu-theme-bgcolor) 50%);
 
     }
-    /* The desktop sidebar is fixed-width, so a long menu name (plugins can
-       register any label) has to wrap inside it instead of widening the
-       column and squeezing the settings pane. */
-    .rs-setting-cont-3 button{
-        text-align: left;
+    .settings-layout {
+        display:flex; align-items:center; gap:8px; flex:none;
+        width:100%; min-height:40px; padding:8px 10px;
+        font-size:13px; line-height:1.4; text-align:start; word-break:keep-all;
+        color:var(--risu-theme-textcolor);
+        border-radius:9px; cursor:pointer;
+        border:1px solid color-mix(in srgb,var(--risu-theme-textcolor) 16%,transparent);
+        background:color-mix(in srgb,var(--risu-theme-textcolor) 4%,transparent);
     }
-    .rs-setting-cont-3 span{
-        overflow-wrap: anywhere;
+    .settings-layout :global(svg){flex:none;color:var(--risu-theme-textcolor2)}
+    .settings-layout:hover,.settings-layout:focus-visible{
+        background:color-mix(in srgb,var(--risu-theme-primary) 10%,transparent);
+        border-color:var(--risu-theme-primary);
     }
-    .rs-setting-cont-3 :global(svg),
-    .rs-setting-cont-3 :global(img){
-        flex-shrink: 0;
-    }
+    .organized .setting-setup,.organized .rs-setting-cont-2{max-width:1140px}
+    .setting-setup>div>div{flex-wrap:wrap}
+    .setting-setup>div{flex-wrap:nowrap}
+    .setting-setup>div>button{flex:none}
+    .organized .rs-setting-cont-3{padding:18px 14px 12px;scrollbar-width:thin;border-inline-end:1px solid color-mix(in srgb,var(--risu-theme-textcolor) 10%,transparent)}
+    .organized .rs-setting-cont-3.w-60{width:clamp(222px,23vw,268px)}
+    .organized .rs-setting-cont-4{padding:18px clamp(14px,3vw,42px) 44px}
+    .organized .rs-setting-cont-4>div{max-width:740px}
+    @media(max-width:699px){.organized .rs-setting-cont-4{padding:10px 16px 50px}.organized .rs-setting-cont-3{padding-top:14px}}
+    .organized.classic-settings .rs-setting-cont-4{padding-inline-end:46px}
+    @media(max-width:699px){.classic-settings .rs-setting-cont-3{padding-top:42px}}
 </style>

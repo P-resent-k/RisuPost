@@ -54,6 +54,8 @@ For **NovelAI**, automation prepares descriptions for the last 12 replies. Use *
 
 ## Comics and gallery
 
+For a full episode across several messages, see [Webtoon & manga](story-tools.md#webtoon-and-manga). This section covers the comic action on a single message.
+
 Under **General → Comic**, choose **Auto** to fit one to six panels to the dialogue and scene changes. Select **Set range** to narrow the limits. Setting both limits to three gives exactly three panels, for example. Existing fixed counts are preserved. Each panel uses one image request.
 
 Set **Shot sequence** to **Auto** to let the auxiliary model choose framing for each panel. With assistance off, manual requests use embedded image tags, paragraphs and action cues locally. Layout, reading order and panel orientation also have independent automatic settings. Automatic reading order starts on the right for Japanese and on the left for Korean and English.

@@ -41,6 +41,8 @@ export type Illustration = IllustrationLook & {
     source?: Source, paragraph?: number, attached: boolean, seed?: number, favorite?: boolean, caption?: string, usedReference?: boolean, model?: string
 }
 export type ArtBook = {
+    /** Preserve originals in use by local comic projects during gallery cleanup. */
+    episodeRefs?: Record<string, string[]>
     options?: import('./artOptions').ArtOptions
     pending?: import('./artPlan').PrintRun
     drafts?: import('./artDraft').ArtDraft[]

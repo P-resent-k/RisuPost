@@ -10,6 +10,14 @@
     import ShDialog from "src/lib/UI/GUI/ShDialog.svelte";
     import { SparklesIcon, MonitorSmartphoneIcon, FileUpIcon } from "@lucide/svelte";
 
+    import { SettingsRoute } from 'src/ts/routing'
+    import { isLite } from 'src/ts/lite'
+    import { FolderInputIcon } from '@lucide/svelte'
+    function transfer(){
+        finish()
+        SettingsMenuIndex.set(SettingsRoute.Transfer)
+        settingsOpen.set(true)
+    }
     const DEVICE_SYNC_MENU = 30;
 
     // Hidden for this page only while a backup is being picked; an imported
@@ -37,15 +45,17 @@
         LoadLocalBackup();
     }
 
-    const choices = [
+    const choices = $derived([
         { icon: SparklesIcon, label: () => language.firstRun.startFresh, desc: () => language.firstRun.startFreshDesc, run: startFresh },
+        ...($isLite?[]:[{icon:FolderInputIcon,label:()=>DBState.db.language==='ko'?'기존 대화 가져오기':'Bring my chats',
+            desc:()=>DBState.db.language==='ko'?'RisuAI와 포크에서 원하는 항목만 골라 가져와요.':'Select what to copy from RisuAI and compatible forks.',run:transfer}]),
         { icon: MonitorSmartphoneIcon, label: () => language.firstRun.fromDevice, desc: () => language.firstRun.fromDeviceDesc, run: fromDevice },
         { icon: FileUpIcon, label: () => language.firstRun.fromBackup, desc: () => language.firstRun.fromBackupDesc, run: fromBackup },
-    ];
+    ]);
 </script>
 
 {#if open && standaloneWeb}
-    <WebWelcome start={startFresh} restore={fromDevice}/>
+    <WebWelcome start={startFresh} restore={fromDevice} transfer={$isLite?undefined:transfer}/>
 {:else if open}
     <ShDialog
         open={true}

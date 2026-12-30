@@ -1706,6 +1706,18 @@ export class NodeStorage{
         return this.risuAccountRequest('/api/risu-account/status')
     }
 
+    /** One read, no restore job. Credentials never enter application storage. */
+    async readTransferKey(token: string, key: string, signal: AbortSignal) {
+        const response = await this.authFetch('/api/risu-account/transfer', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ token, key }), signal,
+        })
+        if (response.status === 204) return undefined
+        if (!response.ok) throw new Error(response.status === 413 ? 'limit' : 'account')
+        return new Uint8Array(await response.arrayBuffer())
+    }
+
     /** Starts reading the account database; poll the status for the summary. */
     async prepareRisuAccountImport(token: string, id: string): Promise<void> {
         await this.postRisuAccount('prepare', { token, id })

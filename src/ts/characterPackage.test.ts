@@ -57,6 +57,7 @@ describe('scanCharacterInlayIds', () => {
                         nested: { gallery: ['plain', '{{inlayed::state-nested}}'] },
                     },
                     postArt: {
+                        episodeRefs: { episode: ['{{inlay::art-local}}'] },
                         items: [
                             { ref: '{{inlay::art-1}}', scene: 'park', width: 512, height: 512 },
                             { ref: '{{inlayeddata::art-2}}', scene: 'night', width: 512, height: 512 },
@@ -77,6 +78,7 @@ describe('scanCharacterInlayIds', () => {
         expect(ids).toEqual([
             'art-1',
             'art-2',
+            'art-local',
             'msg-main',
             'msg-swipe',
             'state-nested',

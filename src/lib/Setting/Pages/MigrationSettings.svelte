@@ -1,4 +1,7 @@
 <script lang="ts">
+    import { DBState } from 'src/ts/stores.svelte'
+    import { isLite } from 'src/ts/lite'
+    const ko=$derived(DBState.db.language==='ko')
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
@@ -37,6 +40,11 @@
 <SettingPage title={language.migration}>
     <p class="text-textcolor2 text-sm leading-relaxed mb-4">{language.migrationDesc}</p>
 
+    {#if !$isLite}
+        <div class="mb-4">
+            {@render actionRow(ko?'원클릭 이사':'Bring my library',ko?'기존 자료를 유지한 채 캐릭터나 대화를 골라 추가해요.':'Add selected characters and chats to this library.',ko?'원본 찾기':'Choose source',()=>openSettings(SettingsRoute.Transfer))}
+        </div>
+    {/if}
     <ShAlert variant="info" className="mb-4">
         {#snippet icon()}<InfoIcon />{/snippet}
         {#snippet title()}{language.migrationInfoBackupMoved}{/snippet}
@@ -50,7 +58,9 @@
 
     <!-- Migration: upstream RisuAI ↔ NodeOnly ─────────────────────────── -->
     <div class="flex flex-col">
-        <RisuAccountImport />
+        <ShAccordion name={ko?'RisuAI 계정으로 전체 교체':'Replace everything from RisuAI account'} variant="card">
+            <RisuAccountImport />
+        </ShAccordion>
         {@render actionRow(language.saveBackupForUpstream, undefined, language.settingActionExport, async () => {
             if (await alertConfirm(language.saveBackupForUpstreamConfirm)) {
                 SaveLocalBackupForUpstream();

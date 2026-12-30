@@ -744,9 +744,10 @@ test('protects character references, individual comic panels and unfinished imag
         characters: [{ chats:[{ postArt:{
             items: [{ ref:'{{inlay::page}}', comic:{ frames:[{ref:'{{inlay::panel}}'}] } }],
             pending: { frames:[{ref:'{{inlay::first}}'},{}] },
+            episodeRefs: { draft:['{{inlay::extra}}'] },
         } }] }],
     })
-    expect(scanLocalInlayReferences()).toMatchObject({ totalMessages:0, refCounts:{portrait:1,page:1,panel:1,first:1} })
+    expect(scanLocalInlayReferences()).toMatchObject({ totalMessages:0, refCounts:{portrait:1,page:1,panel:1,first:1,extra:1} })
 })
 
 test('plugin read exposes only creation time from the owner metadata', async () => {

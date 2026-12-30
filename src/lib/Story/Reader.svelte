@@ -1,0 +1,969 @@
+<script lang="ts">
+    import { onMount, tick, untrack } from 'svelte'
+    import {
+        ArrowLeftIcon,
+        BookOpenIcon,
+        BookmarkIcon,
+        BookmarkCheckIcon,
+        ChevronLeftIcon,
+        ChevronRightIcon,
+        ClapperboardIcon,
+        ListIcon,
+        MessageCircleIcon,
+        PencilIcon,
+        SearchIcon,
+        XIcon
+    } from '@lucide/svelte'
+    import { DBState } from 'src/ts/stores.svelte'
+    import { prefs } from 'src/ts/story/preferences'
+    import {
+        layoutBook,
+        pageFor,
+        spreadStart,
+        tapAt,
+        textMeter,
+        type Sheet,
+        type Fragment
+    } from 'src/ts/story/pagination'
+    import { loadLocalFont, lowContrast } from 'src/ts/story/font'
+    import { inlineIllustrations, type Illustration } from 'src/ts/postTools/illustrations'
+    import { anchor, locate, type Anchor } from 'src/ts/story/passages'
+    import { inChat, openMode, storyBack } from 'src/ts/story/navigation'
+    import type { Desk } from 'src/ts/story/desk'
+    import BookLooks from './BookLooks.svelte'
+    import ArtImage from '../PostTools/ArtImage.svelte'
+
+    let { desk }: { desk: Desk } = $props()
+    const ko = $derived(desk.ko)
+    const t = (a: string, b: string) => (ko ? a : b)
+    const lines = $derived(desk.lines)
+    const chat = $derived(desk.chat)
+    const shelf = $derived(desk.shelf)
+    const look = $derived(shelf.data.custom ?? $prefs.reader)
+    let width = $state(0),
+        height = $state(0)
+    let pages = $state.raw<Sheet[]>([])
+    let current = $state(0)
+    let meter = $state<HTMLElement>(),
+        frame = $state<HTMLElement>()
+    let tools = $state(true)
+    let overlay = $state<'look' | 'toc' | 'more' | 'end' | 'image' | ''>('')
+    let query = $state('')
+    let listTab = $state<'toc' | 'books'>('toc')
+    let image = $state.raw<Illustration>()
+    let low = $state(false)
+    let pending = $state(false)
+    let fontError = $state(false)
+    let fontTick = $state(0)
+    let index = $state(untrack(() => desk.focus))
+    let offset = $state(
+        untrack(() => desk.page.spot?.offset ?? (desk.page.at == null ? shelf.mark.cursor?.offset : 0) ?? 0)
+    )
+    let temporary = $state<Anchor>()
+    let cap = $state<{ index: number; offset: number }>()
+    let initialized = false
+    let notice = $state(untrack(() => desk.missing))
+    let pointer: { x: number; y: number; time: number; token: number }
+    let skipClick = false
+    let turning = false
+    const vertical = $derived(!!look.vertical && CSS.supports('writing-mode', 'vertical-rl'))
+    const two = $derived(
+        !vertical &&
+            look.spread !== 'one' &&
+            width >= (look.spread === 'two' ? 790 : 1000) &&
+            width / 2 - 2 * look.margin >= look.size * 14
+    )
+    const cellWidth = $derived(
+        Math.max(
+            120,
+            Math.floor(width / (two ? 2 : 1)) - 2 * Math.min(look.margin, Math.floor(width * 0.13)) - (two ? 32 : 0)
+        )
+    )
+    const textWidth = $derived(Math.min(cellWidth, look.width))
+    const capacity = $derived(Math.max(55, height - 12))
+    const font = $derived(
+        look.font === 'serif'
+            ? '"KoPub Batang","Noto Serif KR","Batang",serif'
+            : look.font === 'sans'
+              ? '"Pretendard","Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic",sans-serif'
+              : look.font === 'custom'
+                ? '"RisuPost Local Reader",system-ui,sans-serif'
+                : 'system-ui,sans-serif'
+    )
+    const art = $derived.by(() => {
+        const map = new Map<number, Illustration>()
+        if (!look.images || DBState.db.hideAllImages || !chat.postArt?.items?.length) return map
+        let current = -1,
+            items: Illustration[] = []
+        for (let i = 0; i < lines.length; i++) {
+            const p = lines[i]
+            if (current !== p.at) {
+                current = p.at
+                items = inlineIllustrations(chat, chat.message[p.at])
+            }
+            const item = items.find(
+                (it) => it.paragraph === p.paragraph || (!it.paragraph && lines[i + 1]?.at !== p.at)
+            )
+            if (item) map.set(i, item)
+        }
+        return map
+    })
+    const part = $derived(lines[index] ?? lines[0])
+    const shown = $derived(pages.slice(current, current + (two && current > 0 ? 2 : 1)))
+    const nextPage = $derived(current + shown.length)
+    const bookmarked = $derived(shelf.mark.bookmarks?.some((b) => locate(lines, b.spot) === index))
+    const toc = $derived.by(() => {
+        if (overlay !== 'toc') return []
+        const entries: { i: number; name: string; spot: Anchor }[] = []
+        if (listTab === 'books') {
+            for (const b of shelf.mark.bookmarks ?? []) {
+                const i = locate(lines, b.spot)
+                if (i >= 0)
+                    entries.push({
+                        i,
+                        spot: b.spot,
+                        name:
+                            lines[i].at <= desk.end ? b.name || lines[i].text.slice(0, 72) : t('읽지 않은 곳', 'Unread')
+                    })
+            }
+        } else {
+            const value = query.trim().toLocaleLowerCase()
+            for (let i = 0; i < lines.length; i++) {
+                const p = lines[i]
+                if (p.at > desk.end) {
+                    if (!value) entries.push({ i, spot: anchor(p), name: t('여기부터 읽지 않음', 'Unread from here') })
+                    break
+                }
+                const found = p.text.toLocaleLowerCase().indexOf(value)
+                if (value ? found < 0 : p.at === lines[i - 1]?.at) continue
+                entries.push({
+                    i,
+                    spot: anchor(p, Math.max(found, 0)),
+                    name: p.speaker + ' · ' + p.text.slice(Math.max(0, found - 20), Math.max(0, found) + 54)
+                })
+            }
+        }
+        return entries
+    })
+    function setOverlay(panel: typeof overlay) {
+        if (panel === 'look' && overlay !== 'look') {
+            const tail = shown.at(-1)?.at(-1)
+            if (tail) cap = { index: tail.index, offset: tail.end }
+        }
+        if (overlay === 'look' && panel !== 'look') cap = undefined
+        overlay = panel
+        tools = true
+    }
+    function closeTop() {
+        if (overlay) setOverlay('')
+        else storyBack()
+    }
+    function moveTo(spot: Anchor, remember = false) {
+        const i = locate(lines, spot)
+        if (i < 0) {
+            notice = true
+            return
+        }
+        if (remember && !temporary) temporary = anchor(part, offset)
+        index = i
+        offset = spot.offset
+        current = spreadStart(pageFor(pages, i, offset), two)
+        setOverlay('')
+        if (!remember) shelf.note(part, offset, false)
+    }
+    function markPages() {
+        shelf.read(
+            shown.flat().flatMap((f) => {
+                const p = lines[f.index]
+                return !p || f.picture ? [] : [{ p, start: f.start, end: f.end, last: lines[f.index + 1]?.at !== p.at }]
+            })
+        )
+    }
+    function turn(direction: number) {
+        if (!pages.length || pending || turning || overlay) return
+        const page = direction < 0 ? spreadStart(current - 1, two) : nextPage
+        if (direction > 0) markPages()
+        if (page >= pages.length) {
+            setOverlay('end')
+            return
+        }
+        if (page === current) return
+        turning = true
+        requestAnimationFrame(() => (turning = false))
+        current = page
+        const first = pages[page].find((x) => !x.picture) ?? pages[page][0]
+        index = first.index
+        offset = first.start
+        shelf.note(lines[index], offset, false)
+        if (!look.reduced && !matchMedia('(prefers-reduced-motion:reduce)').matches)
+            frame?.animate?.(
+                [
+                    { opacity: 0.5, transform: 'translateX(' + direction * 7 + 'px)' },
+                    { opacity: 1, transform: 'translateX(0)' }
+                ],
+                { duration: 140 }
+            )
+    }
+    function openFragment(f: Fragment) {
+        index = f.index
+        offset = f.start
+        if (f.picture) {
+            image = art.get(index)
+            setOverlay('image')
+        } else setOverlay('more')
+    }
+    function action(e: MouseEvent) {
+        if (skipClick) {
+            skipClick = false
+            return
+        }
+        if (window.getSelection()?.toString() || overlay || e.defaultPrevented) return
+        const target = e.target as HTMLElement
+        if (target.closest('button,a,input,select')) return
+        const rect = frame.getBoundingClientRect()
+        const what = tapAt(look, (e.clientX - rect.left) / rect.width)
+        if (!what) return
+        if (what === 'tools') tools = !tools
+        else turn(what === 'next' ? 1 : -1)
+    }
+    function start(e: PointerEvent) {
+        skipClick = false
+        if (!e.isPrimary || e.button !== 0) {
+            pointer = undefined
+            return
+        }
+        pointer = { x: e.clientX, y: e.clientY, time: Date.now(), token: e.pointerId }
+    }
+    function release(e: PointerEvent) {
+        const initial = pointer
+        pointer = undefined
+        if (!initial || initial.token !== e.pointerId || look.hand === 'buttons') return
+        const dx = e.clientX - initial.x,
+            dy = e.clientY - initial.y
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 10) return
+        skipClick = true
+        if (
+            look.swipe &&
+            Math.abs(dx) >= 50 &&
+            Math.abs(dx) > Math.abs(dy) * 1.65 &&
+            Date.now() - initial.time < 950 &&
+            !getSelection()?.toString()
+        )
+            turn(dx < 0 ? 1 : -1)
+    }
+    function keys(e: KeyboardEvent) {
+        if (
+            e.isComposing ||
+            e.ctrlKey ||
+            e.metaKey ||
+            e.altKey ||
+            overlay ||
+            (e.target as Element)?.closest('input,textarea,select,[contenteditable=true]')
+        )
+            return
+        if (e.key === ' ' && (e.target as Element)?.closest('button')) return
+        if (['ArrowRight', 'PageDown', ' ', 'ArrowLeft', 'PageUp'].includes(e.key)) {
+            e.stopImmediatePropagation()
+            e.preventDefault()
+            if (!e.repeat) turn(e.key === 'ArrowLeft' || e.key === 'PageUp' ? -1 : 1)
+        }
+    }
+    onMount(() => {
+        const back = (e: Event) => {
+            if (overlay) {
+                e.preventDefault()
+                setOverlay('')
+            }
+        }
+        const font = () => {
+            fontTick++
+            fontError = false
+        }
+        window.addEventListener('risupost:story-back', back)
+        window.addEventListener('risupost:font', font)
+        window.addEventListener('keydown', keys, true)
+        return () => {
+            window.removeEventListener('risupost:story-back', back)
+            window.removeEventListener('risupost:font', font)
+            window.removeEventListener('keydown', keys, true)
+            shelf.flush()
+        }
+    })
+    $effect(() => {
+        const box = meter,
+            w = textWidth,
+            h = capacity,
+            verticalText = vertical,
+            style = look,
+            all = lines,
+            pictures = art,
+            spread = two
+        void fontTick
+        if (!box || !width || height < 1 || !all.length) return
+        const ctl = new AbortController()
+        const go = async () => {
+            pending = true
+            if (style.font === 'custom')
+                try {
+                    await loadLocalFont()
+                    fontError = false
+                } catch {
+                    fontError = true
+                }
+            await tick()
+            await document.fonts.ready
+            if (ctl.signal.aborted) return
+            const css = getComputedStyle(box)
+            low = lowContrast(css.color, getComputedStyle(frame.parentElement).backgroundColor)
+            const measure = textMeter(box, verticalText, style.indent)
+            const book = await layoutBook(
+                all,
+                style,
+                {
+                    capacity: (verticalText ? w : h) - 4,
+                    line: style.size * style.leading,
+                    label: 29,
+                    gap: style.gap * style.size,
+                    extent: measure,
+                    picture: (i) => {
+                        const pic = pictures.get(i)
+                        return pic
+                            ? Math.floor(
+                                  Math.min(
+                                      (verticalText ? w : h) * 0.54,
+                                      (verticalText ? (h * pic.width) / pic.height : (w * pic.height) / pic.width) *
+                                          (style.imageSize === 'small' ? 0.5 : 1)
+                                  )
+                              )
+                            : 0
+                    }
+                },
+                ctl.signal
+            )
+            if (ctl.signal.aborted) return
+            const old = untrack(() => index)
+            pages = book
+            if (!all[old]) index = Math.max(0, all.length - 1)
+            current = spreadStart(pageFor(book, index, offset), spread)
+            pending = false
+            if (!initialized) {
+                initialized = true
+                shelf.note(all[index], offset, false)
+            }
+        }
+        const id = setTimeout(
+            () =>
+                void go().catch(() => {
+                    if (!ctl.signal.aborted) {
+                        pending = false
+                        notice = true
+                    }
+                }),
+            35
+        )
+        return () => {
+            clearTimeout(id)
+            ctl.abort()
+        }
+    })
+</script>
+
+<div
+    class="reader"
+    data-paper={look.paper}
+    class:vertical
+    class:dimmed={!tools}
+    style:--type={font}
+    style:--size={look.size + 'px'}
+    style:--leading={look.leading}
+    style:--spacing={look.spacing + 'em'}
+    style:--indent={Number(look.indent) + 'em'}
+    style:--weight={look.bold ? '650' : '400'}
+    style:--align={look.align}
+    style:--gap={look.gap * look.size + 'px'}
+    style:--custom-text={look.textColor}
+    style:--custom-tone={look.accent}
+>
+    <div class="book-core">
+        <header>
+            <button onclick={closeTop} aria-label={t('돌아가기', 'Back')}
+                ><ChevronLeftIcon size={19} /><span
+                    >{desk.page.back ? t('돌아가기', 'Back') : t('채팅으로', 'Chat')}</span
+                ></button
+            >
+            <h2>{desk.chat.name || desk.char.name}</h2>
+            <div>
+                <button
+                    class="hidden-tight"
+                    onclick={() => shelf.toggleBookmark(part, offset)}
+                    title={t('책갈피', 'Bookmark')}
+                    aria-label={t('책갈피', 'Bookmark')}
+                    aria-pressed={!!bookmarked}
+                    >{#if bookmarked}<BookmarkCheckIcon size={18} />{:else}<BookmarkIcon size={18} />{/if}</button
+                >
+                <button
+                    class="look"
+                    onclick={() => setOverlay(overlay === 'look' ? '' : 'look')}
+                    aria-label={t('읽기 모양', 'Appearance')}>{t('가가', 'Aa')}</button
+                >
+                <button
+                    onclick={() => setOverlay(overlay === 'toc' ? '' : 'toc')}
+                    aria-label={t('목차와 책갈피', 'Contents and bookmarks')}><ListIcon size={20} /></button
+                >
+            </div>
+        </header>
+        {#if notice}<div class="strip" role="status">
+                {t(
+                    '저장한 원문이 바뀌었어요. 읽을 위치를 확인하세요.',
+                    'Saved text has changed. Check your place.'
+                )}<button onclick={() => (notice = false)}><XIcon size={15} /></button>
+            </div>{/if}
+        {#if look.vertical && !vertical}<p class="strip" role="status">
+                {t('지금 환경에서는 가로쓰기로 표시해요.', 'This device uses horizontal text.')}
+            </p>{/if}
+        {#if low || (look.font === 'custom' && fontError)}
+            <div class="strip" role="status">
+                {low
+                    ? t(
+                          '글과 배경의 구분이 어려워요. 기본 대비를 권장해요.',
+                          'Low contrast. Try restoring the default colors.'
+                      )
+                    : t('기기 글꼴로 대체 중', 'Using fallback font')}
+            </div>
+        {/if}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+        <article
+            class="surface"
+            class:spread={two && shown.length > 1}
+            bind:this={frame}
+            bind:clientWidth={width}
+            bind:clientHeight={height}
+            style:--col={textWidth + 'px'}
+            style:--height={capacity + 'px'}
+            aria-busy={pending}
+            onpointerdown={start}
+            onpointerup={release}
+            onpointercancel={() => (pointer = undefined)}
+            onclick={action}
+        >
+            <div aria-hidden="true" class="meter prose-line" bind:this={meter}></div>
+            {#each shown as sheet, n}
+                <div class="page" aria-label={t('쪽 ', 'Page ') + (current + n + 1)}>
+                    {#each sheet as f}
+                        {@const p = lines[f.index]}
+                        {#if p && (!cap || f.index < cap.index || (f.index === cap.index && f.start < cap.offset))}
+                            {#if f.picture && art.get(f.index)}
+                                <button
+                                    class="picture"
+                                    style:block-size={f.picture + 'px'}
+                                    onclick={() => openFragment(f)}
+                                    aria-label={t('삽화 크게 보기', 'Expand illustration')}
+                                >
+                                    <ArtImage item={art.get(f.index)} {ko} />
+                                </button>
+                            {:else if !f.picture}
+                                <section
+                                    data-passage={f.index}
+                                    class:located={f.index === index && (!!temporary || !!desk.page.at)}
+                                >
+                                    {#if f.speaker}<div class="speaker">{p.speaker}</div>{:else}<span class="sr-only"
+                                            >{p.speaker}</span
+                                        >{/if}
+                                    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                                    <p
+                                        class="prose-line"
+                                        class:indent={look.indent && f.start === 0}
+                                        oncontextmenu={(e) => {
+                                            if (!getSelection()?.toString()) {
+                                                e.preventDefault()
+                                                openFragment(f)
+                                            }
+                                        }}
+                                    >
+                                        {p.text.slice(
+                                            f.start,
+                                            cap?.index === f.index ? Math.min(f.end, cap.offset) : f.end
+                                        )}
+                                    </p>
+                                </section>
+                            {/if}
+                        {/if}
+                    {/each}
+                </div>
+            {:else}
+                <span class="wait">{t('쪽을 나누고 있어요…', 'Laying out pages…')}</span>
+            {/each}
+        </article>
+        {#if temporary}
+            <button
+                class="return"
+                onclick={() => {
+                    moveTo(temporary)
+                    temporary = undefined
+                }}><ArrowLeftIcon size={15} />{t('읽던 문장으로', 'Return to your place')}</button
+            >
+        {/if}
+        <footer>
+            <button aria-label={t('이전 쪽', 'Previous page')} disabled={!current || pending} onclick={() => turn(-1)}
+                ><ChevronLeftIcon size={18} />{t('이전', 'Previous')}</button
+            >
+            <button
+                onclick={() => setOverlay('more')}
+                aria-label={t('현재 문장 메뉴', 'Passage options')}
+                aria-live="polite"
+            >
+                {#if look.progress}{current + 1}{shown.length > 1 ? '–' + (current + 2) : ''} / {pages.length}{:else}•••{/if}
+            </button>
+            <button disabled={pending} onclick={() => turn(1)}
+                >{#if nextPage >= pages.length}<MessageCircleIcon size={16} />{t('마침', 'Finish')}{:else}{t(
+                        '다음',
+                        'Next'
+                    )}<ChevronRightIcon size={18} />{/if}</button
+            >
+        </footer>
+    </div>
+    {#if overlay}
+        <button class="veil" aria-label={t('닫기', 'Close')} onclick={() => setOverlay('')}></button>
+        <aside class:big={overlay === 'image'}>
+            <header>
+                <h3>
+                    {overlay === 'toc'
+                        ? t('목차와 책갈피', 'Contents & bookmarks')
+                        : overlay === 'look'
+                          ? t('읽기 모양', 'Reading preferences')
+                          : overlay === 'end'
+                            ? t('마지막 쪽이에요', 'End of the conversation')
+                            : overlay === 'image'
+                              ? t('삽화', 'Illustration')
+                              : t('이 문장에서', 'At this passage')}
+                </h3>
+                <button class="st-icon" onclick={() => setOverlay('')} aria-label={t('닫기', 'Close')}
+                    ><XIcon size={18} /></button
+                >
+            </header>
+            <div class="st-scroll">
+                {#if overlay === 'look'}
+                    <BookLooks {desk} {look} />
+                {:else if overlay === 'toc'}
+                    <div class="st-stack">
+                        <div class="st-row">
+                            <button aria-pressed={listTab === 'toc'} onclick={() => (listTab = 'toc')}
+                                >{t('목차', 'Contents')}</button
+                            >
+                            <button aria-pressed={listTab === 'books'} onclick={() => (listTab = 'books')}
+                                >{t('책갈피', 'Marks')}</button
+                            >
+                            <button class="st-push" onclick={() => shelf.toggleBookmark(part, offset)}
+                                >{bookmarked ? t('책갈피 해제', 'Unmark') : t('여기 표시', 'Bookmark')}</button
+                            >
+                        </div>
+                        {#if listTab === 'toc'}<label
+                                ><SearchIcon size={16} /><input
+                                    class="st-fill"
+                                    type="search"
+                                    bind:value={query}
+                                    placeholder={t('읽은 본문에서 검색', 'Search read text')}
+                                /></label
+                            >{/if}
+                        <div class="st-row">
+                            <input
+                                class="st-fill"
+                                type="range"
+                                min="1"
+                                max={Math.max(1, pages.length)}
+                                value={current + 1}
+                                aria-label={t('쪽 이동', 'Go to page')}
+                                onchange={(e) => {
+                                    const f = pages[+e.currentTarget.value - 1]?.[0]
+                                    if (f) moveTo(anchor(lines[f.index], f.start), true)
+                                }}
+                            />
+                            <small>{current + 1} / {pages.length}</small>
+                        </div>
+                        {#each toc as row}
+                            <button
+                                class="chapter"
+                                class:selected={row.i === index}
+                                onclick={() => moveTo(row.spot, true)}
+                            >
+                                <small>#{lines[row.i].at + 1}</small><span>{row.name}</span>
+                            </button>
+                        {:else}
+                            <p class="st-muted">{t('아직 표시할 대목이 없어요.', 'Nothing to show yet.')}</p>
+                        {/each}
+                    </div>
+                {:else if overlay === 'image' && image}
+                    <ArtImage item={image} {ko} />
+                {:else}
+                    <div class="st-stack">
+                        {#if overlay === 'more'}
+                            <p class="st-quote">{part.text.slice(offset, offset + 180)}</p>
+                            <button onclick={() => shelf.toggleBookmark(part, offset)}
+                                ><BookmarkIcon size={16} />{bookmarked
+                                    ? t('책갈피 지우기', 'Remove bookmark')
+                                    : t('책갈피 추가', 'Add bookmark')}</button
+                            >
+                            <button onclick={() => inChat('show', { spot: anchor(part, offset) })}
+                                >{t('이 문장을 채팅에서 보기', 'Show in chat')}</button
+                            >
+                            {#if part.role === 'char'}
+                                <button onclick={() => inChat('edit', { spot: anchor(part, offset) })}
+                                    ><PencilIcon size={16} />{t(
+                                        '채팅에서 이 문단 수정',
+                                        'Edit paragraph in chat'
+                                    )}</button
+                                >
+                            {/if}
+                            <button
+                                onclick={() =>
+                                    openMode({ mode: 'vn', spot: anchor(part, offset) }, anchor(part, offset))}
+                                ><ClapperboardIcon size={16} />{t(
+                                    '이 장면부터 비주얼노벨',
+                                    'Open in visual novel'
+                                )}</button
+                            >
+                            <button
+                                onclick={() => {
+                                    shelf.confirm(part.at)
+                                    setOverlay('')
+                                }}>{t('이 답변 끝까지 읽음', 'Mark this reply read')} · #{part.at + 1}</button
+                            >
+                        {:else}
+                            <p>{t('다음 이야기는 채팅에서 이어갈 수 있어요.', 'Continue the story in chat.')}</p>
+                            <button onclick={() => moveTo(anchor(lines[0]), true)}
+                                ><BookOpenIcon size={16} />{t('처음부터 다시 읽기', 'Read again')}</button
+                            >
+                            <button
+                                onclick={() => {
+                                    shelf.confirm(lines.at(-1).at)
+                                    setOverlay('')
+                                }}>{t('마지막까지 읽음', 'Mark all read')}</button
+                            >
+                        {/if}
+                        <button class="st-primary" onclick={() => inChat('focus')}
+                            ><MessageCircleIcon size={16} />{t('채팅에서 답하기', 'Reply in chat')}</button
+                        >
+                    </div>
+                {/if}
+            </div>
+        </aside>
+    {/if}
+</div>
+
+<style>
+    .reader,
+    .reader :global([data-paper='cream']) {
+        --paper: #fbf6e9;
+        --page-text: #38291e;
+        --accent: #835037;
+    }
+    .reader[data-paper='ink'],
+    .reader :global([data-paper='ink']) {
+        --paper: #24241f;
+        --page-text: #f0e6d3;
+        --accent: #f3cc91;
+    }
+    .reader[data-paper='white'],
+    .reader :global([data-paper='white']) {
+        --paper: #fff;
+        --page-text: #212123;
+        --accent: #7d3246;
+    }
+    .reader[data-paper='black'],
+    .reader :global([data-paper='black']) {
+        --paper: #000;
+        --page-text: #eee;
+        --accent: #ffb6ab;
+    }
+    .reader[data-paper='theme'],
+    .reader :global([data-paper='theme']) {
+        --paper: var(--risu-theme-bgcolor);
+        --page-text: var(--risu-theme-textcolor);
+        --accent: var(--risu-theme-primary);
+    }
+    .reader {
+        --st-bg: var(--paper);
+        --st-ink: var(--page-text);
+        --st-muted: color-mix(in srgb, var(--page-text) 73%, var(--paper));
+        --st-accent: var(--accent);
+        --st-tone: var(--accent);
+        --st-raise: color-mix(in srgb, var(--page-text) 7%, var(--paper));
+        --st-line: color-mix(in srgb, var(--page-text) 19%, var(--paper));
+        --st-tint: color-mix(in srgb, var(--accent) 12%, var(--paper));
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        background: var(--paper);
+        color: var(--page-text);
+    }
+    .book-core {
+        min-height: 0;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        background: var(--paper);
+        padding: max(10px, env(safe-area-inset-top)) clamp(10px, 3vw, 60px) max(8px, env(safe-area-inset-bottom));
+    }
+    header,
+    footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex: none;
+        min-height: 54px;
+    }
+    header {
+        border-bottom: 1px solid var(--st-line);
+    }
+    header div {
+        display: flex;
+        flex: none;
+    }
+    header h2 {
+        font-size: 16px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        text-align: center;
+        min-width: 0;
+    }
+    header button,
+    footer button {
+        background: none;
+        color: inherit;
+        min-height: 42px;
+        flex: none;
+        padding: 8px;
+    }
+    header .look {
+        font-size: 17px;
+        font-family: serif;
+        font-weight: bold;
+    }
+    footer {
+        border-top: 1px solid var(--st-line);
+        min-height: 49px;
+    }
+    footer button {
+        font-weight: 630;
+        font-variant-numeric: tabular-nums;
+    }
+    .dimmed .book-core > header,
+    .dimmed footer {
+        visibility: hidden;
+    }
+    .surface {
+        display: flex;
+        flex: 1;
+        justify-content: center;
+        align-items: center;
+        min-height: 0;
+        min-width: 0;
+        position: relative;
+        margin-block: clamp(10px, 3dvh, 38px);
+        touch-action: pan-y pinch-zoom;
+        user-select: text;
+        overflow: hidden;
+    }
+    .surface.spread {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        justify-items: center;
+    }
+    .surface.spread::after {
+        content: '';
+        position: absolute;
+        inset-block: 0;
+        left: 50%;
+        width: 1px;
+        background: var(--st-line);
+    }
+    .meter {
+        visibility: hidden;
+        position: absolute;
+        top: 0;
+        left: 0;
+        pointer-events: none;
+        inline-size: var(--col);
+        block-size: auto;
+        contain: layout style;
+    }
+    .page {
+        width: var(--col);
+        height: var(--height);
+        overflow: auto;
+        scrollbar-width: none;
+    }
+    .page > * + * {
+        margin-block-start: var(--gap);
+    }
+    .prose-line {
+        margin: 0;
+        padding: 0;
+        font-family: var(--type);
+        font-size: var(--size);
+        line-height: var(--leading);
+        letter-spacing: var(--spacing);
+        font-weight: var(--weight);
+        color: var(--custom-text, var(--page-text));
+        text-align: var(--align);
+        word-break: normal;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+        text-wrap: wrap;
+    }
+    .vertical .page,
+    .vertical .meter {
+        writing-mode: vertical-rl;
+        text-orientation: mixed;
+    }
+    .vertical .meter {
+        inline-size: var(--height);
+    }
+    .speaker {
+        font-size: 13px;
+        color: var(--custom-tone, var(--accent));
+        line-height: 20px;
+        block-size: 29px;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        font-weight: 700;
+    }
+    .page .indent {
+        text-indent: var(--indent);
+    }
+    .located .prose-line {
+        box-shadow: inset 2px 0 0 var(--accent);
+    }
+    .picture {
+        padding: 0;
+        inline-size: 100%;
+        min-height: 1px;
+        border: 0;
+        overflow: hidden;
+        background: transparent;
+    }
+    .picture :global(.frame),
+    .picture :global(img) {
+        height: 100% !important;
+        width: 100% !important;
+        max-height: none !important;
+        object-fit: contain !important;
+        background: none;
+        border: 0;
+    }
+    .return {
+        margin: 0 auto 6px;
+    }
+    .reader .veil {
+        position: absolute;
+        inset: 0;
+        background: #0f0a071c;
+        z-index: 2;
+        display: none;
+    }
+    aside {
+        width: clamp(350px, 34vw, 460px);
+        background: color-mix(in srgb, var(--paper) 96%, var(--page-text));
+        border-inline-start: 1px solid var(--st-line);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        z-index: 3;
+        padding: max(8px, env(safe-area-inset-top)) 0 env(safe-area-inset-bottom);
+        color: var(--page-text);
+    }
+    aside header {
+        padding-inline: var(--st-pad);
+    }
+    .reader aside .st-primary {
+        color: var(--paper);
+        background: var(--accent);
+    }
+    .chapter {
+        display: flex;
+        justify-content: flex-start;
+        text-align: start;
+        gap: 12px;
+        background: transparent;
+        border-bottom: 1px solid var(--st-line);
+        border-radius: 0;
+        min-height: 46px;
+    }
+    .chapter small {
+        min-width: 44px;
+    }
+    .chapter.selected {
+        color: var(--accent);
+        background: var(--st-tint);
+    }
+    .strip {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        background: var(--st-tint);
+        padding: 6px 12px;
+        font-size: 13px;
+    }
+    aside.big {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: min(94vw, 900px);
+        height: 94dvh;
+    }
+    @media (max-width: 865px) {
+        .book-core > header button span {
+            display: none;
+        }
+        .reader .veil {
+            display: block;
+        }
+        aside {
+            position: absolute;
+            inset: auto 0 0;
+            width: 100%;
+            max-height: min(77dvh, 710px);
+            border-radius: 20px 20px 0 0;
+            border: 1px solid var(--st-line);
+            padding-top: 4px;
+            box-shadow: 0 -10px 36px #0002;
+        }
+        .book-core {
+            padding-inline: 8px;
+        }
+        header h2 {
+            font-size: 14px;
+        }
+    }
+    @media (max-width: 470px) {
+        .hidden-tight {
+            display: none;
+        }
+        .book-core > header {
+            min-height: 46px;
+        }
+        .book-core > header button {
+            min-width: 36px;
+            padding: 6px;
+        }
+    }
+    @media (max-height: 470px) {
+        .surface {
+            margin-block: 2px;
+        }
+        header,
+        footer {
+            min-height: 36px;
+        }
+        .book-core {
+            padding-block: 0;
+        }
+        aside {
+            max-height: 100dvh;
+        }
+    }
+</style>

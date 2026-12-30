@@ -103,6 +103,9 @@ export function scanCharacterInlayIds(char: character): Set<string> {
             for (const entry of chat.localLore) scanText(entry?.content)
         }
         if (chat?.scriptstate) scanUnknown(chat.scriptstate)
+        for (const refs of Object.values(chat?.postArt?.episodeRefs ?? {})) {
+            if (Array.isArray(refs)) for (const ref of refs) scanText(ref)
+        }
         if (Array.isArray(chat?.postArt?.items)) {
             for (const item of chat.postArt.items) {
                 scanText(item?.ref)

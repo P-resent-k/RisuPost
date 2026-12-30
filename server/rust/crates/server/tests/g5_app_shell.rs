@@ -235,3 +235,80 @@ async fn http_channel_pick_folder_round_trip() {
     let (st, v) = pick.await.unwrap();
     assert_eq!((st, v), (200, json!({"path": "E:\\Data"})));
 }
+
+// Give this test its own process so discovery cannot see installed clients or
+// change the profile folders seen by other tests running concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_transfer_from_an_isolated_profile() {
+    use std::fs;
+    const PROFILE: &str = "RISUPOST_TEST_SYNTHETIC_PROFILE";
+    let Some(home) = std::env::var_os(PROFILE) else {
+        let root = tmp("synthetic-profile");
+        fs::create_dir(&root).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for key in [PROFILE, "HOME", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME"] {
+            command.env(key, &root);
+        }
+        let result = command.args(["--exact", "desktop_transfer_from_an_isolated_profile"]).output().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    };
+    for key in ["HOME", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME"] {
+        assert_eq!(std::env::var_os(key).as_ref(), Some(&home));
+    }
+    let root = PathBuf::from(home);
+    let storage = if cfg!(target_os = "macos") { root.join("Library/Application Support") } else { root.clone() };
+    let original = storage.join("co.aiclient.risu");
+    fs::create_dir_all(original.join("database")).unwrap();
+    let database = original.join("database/database.bin");
+    fs::write(&database, b"example").unwrap();
+    fs::write(original.join("unrelated.txt"), b"ignored").unwrap();
+    let profiles = if cfg!(any(windows, target_os = "macos")) { "RisuNestProfiles" } else { "risunest-profiles" };
+    let nest = storage.join(profiles).join("test-user/data/index");
+    fs::create_dir_all(&nest).unwrap();
+    fs::write(nest.join("sidebar.json"), b"{}").unwrap();
+    let dir = root.join("destination");
+    let fake = Arc::new(FakeShell { answer: Some(original), ..Default::default() });
+    app_shell::bridge(&dir).set_hooks(fake.clone());
+    let s = start(dir.clone()).await;
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{}/api/app/transfer", s.base);
+    let auth = [("risu-auth", s.token.as_str())];
+    let both = [auth[0], ("x-risupost-shell", SHELL)];
+    let discover = json!({"op":"discover"});
+    assert_eq!(post(&c, &url, &auth, discover.clone()).await.0, 403);
+    let (code, summary) = post(&c, &url, &both, discover).await;
+    assert_eq!(code, 200);
+    let found = summary["locations"].as_array().unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|entry| entry["label"] == "RisuNest"));
+    assert!(fake.picks.lock().unwrap().is_empty());
+    let source = found.iter().find(|row| row["label"].as_str().unwrap().contains("RisuAI")).unwrap();
+    let token = &source["token"];
+    let (code, files) = post(&c, &url, &both, json!({"op":"list", "token":token})).await;
+    assert_eq!(code, 200);
+    assert_eq!(files["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(files["entries"][0][0], "database/database.bin");
+    let chunk = json!({"op":"read","token":token,"index":0,"offset":1,"count":3});
+    let result = c.post(&url).header("risu-auth", &s.token).header("x-risupost-shell", SHELL)
+        .header("content-type", "application/json").body(chunk.to_string()).send().await.unwrap();
+    assert_eq!(result.status(), 200);
+    assert_eq!(result.headers()["content-type"], "application/octet-stream");
+    assert_eq!(result.headers()["cache-control"], "no-store");
+    assert_eq!(result.bytes().await.unwrap().as_ref(), b"xam");
+    let verify = json!({"op":"verify","token":token});
+    assert_eq!(post(&c, &url, &both, verify.clone()).await.0, 200);
+    assert_eq!(fs::read(&database).unwrap(), b"example");
+    fs::write(database, b"changed contents").unwrap();
+    assert_eq!(post(&c, &url, &both, verify.clone()).await.0, 409);
+    let (code, picked) = post(&c, &url, &both, json!({"op":"pick"})).await;
+    assert_eq!(code, 200);
+    assert_eq!(fake.picks.lock().unwrap().len(), 1);
+    assert_eq!(post(&c, &url, &both, verify).await.1["error"], "expired");
+    let key = &picked["locations"][0]["token"];
+    assert_eq!(post(&c, &url, &both, json!({"op":"forget","token":key})).await.0, 200);
+    assert_eq!(post(&c, &url, &both, json!({"op":"list","token":key})).await.0, 409);
+    app_shell::bridge(&dir).clear_hooks();
+}

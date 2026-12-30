@@ -57,6 +57,30 @@ async function run(browser, mode, scale) {
             const r = el.getBoundingClientRect()
             return r.bottom > innerHeight || el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
         })
+        if (mode === 'new') {
+            // Hidden overflow is still a scroll container during focus. Both
+            // a nested control and an external popover used to displace the
+            // whole shell by the height of the control (48px on desktop).
+            const shifts = await page.evaluate(() => {
+                const shell = document.querySelector('.nu-shell')
+                const scroll = document.querySelector('.default-chat-screen')
+                const before = shell.getBoundingClientRect()
+                const marks = []
+                for (const parent of [shell, document.body]) {
+                    const probe = document.createElement('button')
+                    probe.style.cssText = 'position:absolute;top:100%;height:48px'
+                    parent.append(probe)
+                    const saved = scroll.scrollTop
+                    probe.focus()
+                    probe.scrollIntoView({block:'nearest'})
+                    const after = shell.getBoundingClientRect()
+                    marks.push([after.top-before.top, after.bottom-before.bottom, scroll.scrollTop-saved])
+                    probe.remove()
+                }
+                return marks
+            })
+            assert.deepEqual(shifts, [[0,0,0],[0,0,0]], label+' shell drift on focus')
+        }
         const longDraft = ('배율 확인 ' + label + ' · 여러 줄로 입력합니다.\n보내기 버튼이 보이는지 확인합니다.\n').repeat(8)
         const cases = [[1640, 675], [865, 533], [390, 760], [390, 760, 370], [780, 382], [1280, 730],
             [320, 568], [1366, 630], [412, 915], [320, 569, 255], [780, 380, 205], [375, 740, 336]]
@@ -74,6 +98,20 @@ async function run(browser, mode, scale) {
             }, keyboard || 0)
             await input.waitFor()
             await send.waitFor()
+            if (index >= cases.length && width === 320 && !keyboard) {
+                // A scrollbar may push Send onto a new row. Fractional zoom
+                // must settle after reflow instead of cycling between sizes.
+                const states = await input.evaluate(async field => {
+                    const states = []
+                    for (let i = 0; i < 9; i++) {
+                        await new Promise(requestAnimationFrame)
+                        const { y, height } = field.getBoundingClientRect()
+                        states.push([y, height, field.parentElement.clientWidth].join('/'))
+                    }
+                    return states
+                })
+                assert.equal(new Set(states.slice(-6)).size, 1, label + ' oscillating composer ' + states)
+            }
             const rects = await page.evaluate(() => {
                 const measure = selector => {
                     const el = [...document.querySelectorAll(selector)].find(e => e.offsetWidth)

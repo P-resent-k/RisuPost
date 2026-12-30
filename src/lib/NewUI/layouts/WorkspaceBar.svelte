@@ -4,6 +4,7 @@
         EllipsisIcon, EllipsisVerticalIcon, MenuIcon, MessageSquareIcon, PanelRightIcon, PlusIcon, SearchIcon,
         SlidersHorizontalIcon, SquarePenIcon, UserRoundIcon,
     } from '@lucide/svelte'
+    import { enterStory } from 'src/ts/story/navigation'
     import { language } from 'src/lang'
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
     import { changeChatTo } from 'src/ts/globalApi.svelte'
@@ -39,6 +40,7 @@
     const persona = $derived(chatPersona())
     const ko = $derived(DBState.db.language === 'ko')
     const find = $derived(ko ? '채팅 내 검색' : 'Find in chat')
+    const storyLabel = $derived(ko ? '읽기와 이야기 도구' : 'Reading & story tools')
     const read = $derived(ko ? '몰입 읽기 모드' : 'Reading mode')
     let menu = $state<HTMLButtonElement>()
     const tabs = $derived.by(() => {
@@ -53,6 +55,7 @@
             { id: 'switch-chat', icon: MessageSquareIcon, label: t.switchChat, onSelect: () => openPanel('chats') },
             { id: 'new-chat', icon: SquarePenIcon, label: t.newChat, onSelect: () => createNewChat() },
             { id: 'find-text', icon: SearchIcon, label: find, shortcut: 'Ctrl+F', onSelect: findText },
+            { id: 'story', icon: BookOpenIcon, label: storyLabel, onSelect: () => enterStory(chats[index]) },
             { id: 'reading', icon: BookOpenIcon, label: read, onSelect: readChat },
             { type: 'separator' },
             { id: 'preset', icon: SlidersHorizontalIcon, label: preset ? t.prompt + ' · ' + preset : t.chatSettings, onSelect: () => openPanel('settings') },
@@ -147,6 +150,9 @@
         {/if}
     {/if}
     {#if bar !== 'assistant'}{@render modelButton()}{/if}
+    {#if layout !== 'phone' && chats[index]}
+        <button class="nu-btn nu-btn-icon" title={storyLabel} aria-label={storyLabel} onclick={() => enterStory(chats[index])}><BookOpenIcon size={17} /></button>
+    {/if}
     <button class="nu-btn nu-btn-icon" title={t.openPanel} aria-label={t.openPanel} data-nu-panel-toggle
         aria-pressed={inspectorVisible} onclick={togglePanel}><PanelRightIcon size={19} /></button>
     <button class="nu-btn nu-btn-icon" title={t.chatActions} aria-label={t.chatActions} aria-haspopup="menu"

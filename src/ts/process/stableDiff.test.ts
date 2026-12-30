@@ -88,6 +88,15 @@ describe('one-shot studio controls', () => {
     await generateAIImage('new image',{} as any,'','inlay')
     expect(capture().parameters.director_reference_images).toEqual([])
     expect(capture().parameters.characterPrompts).toEqual([])
+    Object.assign(config, { NAII2I: true })
+    Object.assign(config.NAIImgConfig, { reference_mode: 'character', character_image: true, character_base64image: 'privatePortrait', image:true, base64image:'privateCanvas' })
+    await generateAIImage('one page',{} as any,'','inlay',{ listedReferencesOnly:true })
+    expect(vi.mocked(globalFetch).mock.calls.at(-1)[1].noProxyRetry).toBe(true)
+    expect(capture().parameters.director_reference_images).toEqual([])
+    expect(capture().action).toBe('generate')
+    expect(JSON.parse(JSON.stringify(capture().parameters))).not.toHaveProperty('image')
+    expect(JSON.stringify(capture())).not.toContain('private')
+    Object.assign(config,{ NAII2I:false })
     config.NAIImgModel = 'nai-diffusion-4-5-full'
     config.NAIImgConfig.reference_mode = 'none'
     await generateAIImage('old model',{} as any,'','inlay')

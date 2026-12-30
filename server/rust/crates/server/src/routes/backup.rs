@@ -2064,6 +2064,21 @@ pub async fn account_status(State(s): State<AppState>, req: Request) -> Resp {
     }
 }
 
+pub async fn account_transfer(State(s): State<AppState>, req: Request) -> Resp {
+    if let Err(r) = account_guard(&s, req.headers()).await { return r; }
+    if s.account_import.is_blocking() { return express::send_empty(409); }
+    let Ok(data) = axum::body::to_bytes(req.into_body(), 16384).await else { return express::send_empty(400); };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&data) else { return express::send_empty(400); };
+    let (Some(token), Some(key)) = (body["token"].as_str(), body["key"].as_str()) else { return express::send_empty(400); };
+    let mut resp = match s.account_import.transfer_key(token, key).await {
+        Ok(Some(bytes)) => express::bytes(200, "application/octet-stream", bytes),
+        Ok(None) => express::send_empty(204),
+        Err(e) => account_err(e),
+    };
+    resp.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    resp
+}
+
 pub async fn account_prepare(State(s): State<AppState>, req: Request) -> Resp {
     let _g = match account_guard(&s, req.headers()).await {
         Ok(g) => g,
@@ -2124,6 +2139,7 @@ pub fn router() -> axum::Router<AppState> {
         .route("/api/risu-account/config", get(account_config))
         .route("/api/risu-account/status", get(account_status))
         .route("/api/risu-account/prepare", post(account_prepare))
+        .route("/api/risu-account/transfer", post(account_transfer))
         .route("/api/risu-account/download", post(account_download))
         .route("/api/risu-account/cancel", post(account_cancel))
         .route("/api/risu-account/apply", post(account_apply_route))

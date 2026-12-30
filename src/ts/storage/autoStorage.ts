@@ -166,6 +166,7 @@ export class AutoStorage{
     async downloadServerBackup(filename: string) { await this.Init(); return this.realStorage.downloadServerBackup(filename) }
 
     // ── RisuAI account import ─────────────────────────────────────────────────
+    async readTransferKey(token: string, key: string, signal: AbortSignal) { await this.Init(); return this.realStorage.readTransferKey(token, key, signal) }
     async getRisuAccountImportConfig() { await this.Init(); return this.realStorage.getRisuAccountImportConfig() }
     async getRisuAccountImportStatus() { await this.Init(); return this.realStorage.getRisuAccountImportStatus() }
     async prepareRisuAccountImport(token: string, id: string) { await this.Init(); return this.realStorage.prepareRisuAccountImport(token, id) }

@@ -9,7 +9,8 @@ export const activeTools = derived(running, tasks => new Set(tasks.values()))
 export const panelBusy = derived(running, tasks => tasks.size > 0)
 // A chat-initiated draw should keep the device awake but never trap an
 // unrelated dialog in its close confirmation.
-export const toolsBusy = derived([panelBusy, artworkBusy], ([panel, drawing]) => panel || drawing)
+export const transferBusy = writable(false)
+export const toolsBusy = derived([panelBusy, artworkBusy, transferBusy], ([panel, drawing, copying]) => panel || drawing || copying)
 export const closeWarning = writable(false)
 
 export function beginTool(tab: PostTab, signal?: AbortSignal) {

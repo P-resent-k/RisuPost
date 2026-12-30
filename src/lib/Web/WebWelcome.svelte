@@ -4,7 +4,7 @@
     import { DBState } from 'src/ts/stores.svelte'
     import { publicResource } from 'src/ts/web/standalone'
     import { restoreRequested } from 'src/ts/web/offline'
-    let { start, restore }: { start: () => void, restore: () => void } = $props()
+    let { start, restore, transfer }: { start: () => void, restore: () => void, transfer?:()=>void } = $props()
     const t = (a: string, b: string) => DBState.db.language === 'ko' ? a : b
     const installed = matchMedia('(display-mode: standalone)').matches || !!(navigator as any).standalone
     const safariMobile = /iPad|iPhone|iPod/i.test(navigator.userAgent) || navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1
@@ -33,6 +33,7 @@
         </div>
         <p>{t('답변은 인터넷과 브라우저용 모델 API가 필요해요. 요청은 선택한 제공자에게 전송돼요.', 'Replies require internet and a browser-compatible model API. Requests go to the provider you choose.')}</p>
         <button class="go" data-testid="web-start" onclick={start}>{t('시작하기', 'Get started')} <ArrowRightIcon size={17}/></button>
+        {#if transfer}<button class="back" onclick={transfer}><HardDriveIcon size={16}/>{t('리스에서 대화 골라 가져오기','Bring selected RisuAI chats')}</button>{/if}
         <button class="back" onclick={() => { restoreRequested.set(true); restore() }}><FileUpIcon size={16}/>{t('백업 파일에서 가져오기', 'Restore from a backup')}</button>
     </div>
 </ShDialog>

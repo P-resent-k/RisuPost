@@ -1,6 +1,7 @@
 // The steps behind the right-click menus: the same calls the screens' own
 // buttons make (character manager row menu, Classic rail, chat list icons),
 // gathered here so New UI and Classic menus use one copy.
+import { discardDeletedDrafts } from 'src/ts/story/editDrafts'
 import { v4 } from 'uuid'
 import { get } from 'svelte/store'
 import { language } from 'src/lang'
@@ -222,6 +223,7 @@ export async function deleteChat(chara: character, chat: Chat) {
     ReloadGUIPointer.update((n) => n + 1)
     const chats = chara.chats
     chats.splice(i, 1)
+    void discardDeletedDrafts(chara.chaId, [chat.id])
     chara.chats = chats
     void requestImmediateSave()
 }

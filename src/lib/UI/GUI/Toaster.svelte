@@ -10,6 +10,7 @@
 <SonnerToaster
     theme="dark"
     {position}
+    mobileOffset={{top:'calc(env(safe-area-inset-top, 0px) + 64px)', right:16, left:16, bottom:16}}
     richColors
     swipeDirections={['top', 'left', 'right']}
     duration={3500}

@@ -113,6 +113,24 @@ async function checkPicker() {
     console.log('OK display layout picker')
 }
 
+// Open a real reader from the header or the compact actions menu. Some
+// layouts use a different header on phones, so test both at each preset.
+async function checkStoryTrigger(id) {
+    const book = loc('.nu-btn[aria-label="읽기와 이야기 도구"]:visible')
+    if (await book.isVisible()) await book.click()
+    else {
+        await loc('[data-nu-chat-actions]:visible').click()
+        await loc('[data-menu-item="story"]:visible').click()
+    }
+    const dialog = loc('.story-frame')
+    await dialog.locator('[data-story="vn"]').waitFor()
+    await dialog.locator('[data-story="reader"]').click()
+    await dialog.locator('.reader .page [data-passage]').first().waitFor()
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 2), id + ' reader width')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+}
+
 // The action row belongs to the message in both layouts. Check that a
 // theme has not covered it or hidden the illustration command in its menu.
 async function checkIllustrationTrigger(id, mobile) {
@@ -128,11 +146,14 @@ async function checkIllustrationTrigger(id, mobile) {
     const icon = row.locator('.button-icon-illustration:visible').first()
     await icon.click({ trial: true })
     assert.equal(await icon.getAttribute('aria-label'), '이 메시지에 삽화 그리기', id)
+    const stories = process.argv.includes('--stories')
+    if (stories) await checkStoryTrigger(id)
     if (mobile) return
     await row.locator('.chattext:visible').last().click({ button: 'right', position: { x: 8, y: 10 } })
     const entry = loc('[data-menu-item="illustration"]:visible')
     await entry.click({ trial: true })
     assert.match(await entry.innerText(), /삽화 생성/, id)
+    if (stories) await loc('[data-menu-item="story-tools"]:visible').click({ trial: true })
     await page.keyboard.press('Escape')
     await entry.waitFor({ state: 'hidden' })
 }

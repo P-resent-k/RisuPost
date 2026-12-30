@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { clearParagraphDrafts } from 'src/ts/story/editDrafts'
     import { onMount } from 'svelte'
     import { SmartphoneIcon, ArrowLeftRightIcon } from '@lucide/svelte'
     import { language } from 'src/lang'
@@ -50,6 +51,7 @@
                 method: 'POST', cache: 'no-store', headers: { 'x-session-id': NodeStorage.currentSessionId() },
             })
             if (!response.ok || !response.redirected) throw Error()
+            clearParagraphDrafts()
             stopScreenPresence()
             stopDeviceSyncPolling()
             suppressUnloadPrompt()

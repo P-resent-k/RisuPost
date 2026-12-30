@@ -21,6 +21,8 @@ import { handleShellBack } from './native/backButton'
         await (await import('./plugins/apiV3/v3.svelte')).reloadV3Plugin(plugin)
     },
     pluginStorageStore,
+    /** Simulate closing a settled session, with no request interrupted by reload. */
+    flushSaves: async () => (await import('./storage/saveLoop.svelte')).flushSaves(),
     additionalSettingsMenu,
     generationCards,
     /** The Android back key's page side (MainActivity asks window.__risupostBack). */

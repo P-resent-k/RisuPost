@@ -4,7 +4,11 @@
 
 # RisuAI Migration Guide
 
-There are four ways to migrate data from an existing RisuAI installation (Web RisuAI, Local RisuAI) to PocketRisu. Choose based on your source environment and data size.
+In **RisuPost 2.0.0**, start with [Bring your chats](story-tools.md#bring-your-chats) under **Settings → Data & devices**. Review a source and add selected characters, conversations or presets to your existing library. Use the receipt to verify the save or undo the import.
+
+## Legacy PocketRisu migration options
+
+The four procedures below describe transfers to older PocketRisu installations. Replacing a store can overwrite existing data and does not create a RisuPost selective copy receipt. Check the version and storage format first.
 
 - [1. Import from RisuAI Account](#1-import-from-risuai-account) — Web RisuAI with account sync. The server downloads the account data directly.
 - [2. Local Backup File (.bin)](#2-local-backup-file-bin) — Works in all environments. The most common method.

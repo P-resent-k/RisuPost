@@ -19,8 +19,9 @@
 
     const ko = $derived(DBState.db.language === 'ko')
 
-    let cfg = $state<CloudSyncConfig>(loadCloudSyncConfig())
-    let passphrase = $state(cfg.rememberPassphrase ? (cfg.savedPassphrase ?? '') : '')
+    const initial = loadCloudSyncConfig()
+    let cfg = $state<CloudSyncConfig>(initial)
+    let passphrase = $state(initial.rememberPassphrase ? (initial.savedPassphrase ?? '') : '')
     let busy = $state(false)
     let statusMsg = $state('')
     let errorMsg = $state('')

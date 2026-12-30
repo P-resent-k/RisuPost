@@ -1,0 +1,346 @@
+/* Shared layout tokens follow the active RisuPost theme. The reader's paper
+   and the visual novel's stage intentionally have their own palettes. */
+.story-ui {
+    --st-bg: var(--risu-theme-bgcolor);
+    --st-ink: var(--risu-theme-textcolor);
+    --st-muted: color-mix(in srgb, var(--st-ink) 70%, var(--st-bg));
+    --st-line: color-mix(in srgb, var(--st-ink) 15%, transparent);
+    --st-raise: color-mix(in srgb, var(--st-ink) 5%, var(--st-bg));
+    --st-accent: var(--risu-theme-primary);
+    --st-tone: color-mix(in srgb, var(--st-accent) 65%, var(--st-ink));
+    --st-tint: color-mix(in srgb, var(--st-accent) 14%, var(--st-bg));
+    --st-pad: clamp(16px, 2.5vw, 30px);
+    color: var(--st-ink);
+    font-size: 14px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+    word-break: keep-all;
+}
+.story-shade {
+    position: fixed;
+    inset: 0;
+    z-index: 1100;
+    background: rgb(7 5 8/0.56);
+    backdrop-filter: blur(4px);
+}
+.story-frame {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    z-index: 1101;
+    display: flex;
+    flex-direction: column;
+    background: var(--st-bg);
+    isolation: isolate;
+    box-shadow: 0 22px 80px #0005;
+    max-height: 100dvh;
+    outline: none;
+    overflow: hidden;
+}
+.story-frame.is-hub {
+    width: min(615px, 96vw);
+    height: fit-content;
+    max-height: 90dvh;
+    border: 1px solid var(--st-line);
+    border-radius: 20px;
+}
+.story-frame.is-desk {
+    width: min(1210px, 96vw);
+    height: min(890px, 94dvh);
+    border: 1px solid var(--st-line);
+    border-radius: 20px;
+}
+.story-frame.is-stage {
+    width: 100%;
+    height: 100dvh;
+}
+.story-ui :where(button, input, textarea, select) {
+    font: inherit;
+    color: inherit;
+    min-width: 0;
+}
+.story-ui :where(button, .st-button) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 38px;
+    padding: 8px 13px;
+    background: var(--st-raise);
+    border: 1px solid transparent;
+    border-radius: 10px;
+    cursor: pointer;
+    line-height: 1.4;
+    font-size: 13px;
+    font-weight: 550;
+    transition:
+        background 0.14s,
+        border-color 0.14s;
+}
+.story-ui :where(button:not(:disabled):hover, .st-button:hover) {
+    background: color-mix(in srgb, var(--st-ink) 10%, var(--st-bg));
+}
+.story-ui :where(button:disabled) {
+    cursor: default;
+    opacity: 0.48;
+}
+.story-ui :where(button[aria-pressed='true'], button[aria-selected='true'], button[aria-current='true']) {
+    background: var(--st-tint);
+    color: var(--st-tone);
+    border-color: color-mix(in srgb, var(--st-accent) 40%, transparent);
+}
+.story-ui :where(button, input, select, textarea, a):focus-visible {
+    outline: 2px solid var(--st-tone);
+    outline-offset: 2px;
+}
+.story-ui :where(button) svg {
+    flex: none;
+}
+.story-ui .st-primary {
+    background: var(--st-accent);
+    color: var(--risu-theme-textPrimary, #fff);
+    font-weight: 650;
+}
+.story-ui .st-primary:not(:disabled):hover {
+    background: color-mix(in srgb, var(--st-accent) 88%, #000);
+}
+.story-ui .st-icon {
+    background: transparent;
+    flex: none;
+    min-width: 39px;
+    min-height: 39px;
+    padding: 8px;
+}
+.story-ui .st-icon:hover {
+    background: var(--st-raise);
+}
+.story-ui
+    :where(
+        input:not([type='range'], [type='checkbox'], [type='radio'], [type='file'], [type='color']),
+        textarea,
+        select
+    ) {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    background: var(--st-bg);
+    border: 1px solid var(--st-line);
+    padding: 9px 11px;
+    border-radius: 9px;
+}
+.story-ui :where(textarea) {
+    width: 100%;
+    resize: vertical;
+    min-height: 86px;
+    line-height: 1.6;
+}
+.story-ui :where(input) {
+    accent-color: var(--st-accent);
+}
+.story-ui :where(input[type='checkbox'], input[type='radio']) {
+    width: 17px;
+    height: 17px;
+    flex: none;
+}
+.story-ui :where(label) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+}
+.story-ui :where(h2, h3, h4, p) {
+    margin: 0;
+}
+.story-ui :where(h2) {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+}
+.story-ui :where(h3) {
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: -0.02em;
+}
+.story-ui :where(h4) {
+    font-weight: 650;
+}
+.story-ui :where(small, .st-muted) {
+    font-size: 12px;
+    color: var(--st-muted);
+    line-height: 1.55;
+}
+.story-ui .st-head,
+.story-ui .st-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 15px var(--st-pad);
+    border-bottom: 1px solid var(--st-line);
+    flex: none;
+}
+.story-ui .st-head > div {
+    flex: 1;
+    min-width: 0;
+}
+.story-ui .st-head span {
+    display: block;
+    color: var(--st-muted);
+    font-size: 12px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+}
+.story-ui .st-foot {
+    border-top: 1px solid var(--st-line);
+    border-bottom: 0;
+    flex-wrap: wrap;
+}
+.story-ui .st-scroll {
+    padding: var(--st-pad);
+    overflow: auto;
+    min-height: 0;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    flex: 1;
+}
+.story-ui .st-fill {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+}
+.story-ui .st-message {
+    display: grid;
+    gap: 16px;
+    text-align: center;
+    justify-items: center;
+    margin: auto;
+    padding: 32px;
+    color: var(--st-muted);
+    max-width: 460px;
+}
+.story-ui .st-card {
+    padding: 16px;
+    border: 1px solid var(--st-line);
+    border-radius: 14px;
+    min-width: 0;
+}
+.story-ui.st-row,
+.story-ui.st-stack,
+.story-ui .st-row,
+.story-ui .st-stack {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.story-ui.st-stack,
+.story-ui .st-stack {
+    flex-direction: column;
+    align-items: stretch;
+    flex-wrap: nowrap;
+    gap: 14px;
+}
+.story-ui.st-stack > *,
+.story-ui .st-stack > * {
+    flex-shrink: 0;
+}
+.story-ui .st-push {
+    margin-inline-start: auto;
+}
+.story-ui .st-warning,
+.story-ui .st-note {
+    padding: 11px 15px;
+    border-radius: 10px;
+    font-size: 13px;
+    background: var(--st-tint);
+    color: var(--st-ink);
+}
+.story-ui .st-warning {
+    background: color-mix(in srgb, #e8a023 14%, var(--st-bg));
+    border-inline-start: 3px solid #db9b39;
+}
+.story-ui .st-tabs {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    overflow: auto;
+    scrollbar-width: thin;
+    flex: none;
+    padding-inline: var(--st-pad);
+    border-bottom: 1px solid var(--st-line);
+}
+.story-ui .st-tabs button {
+    border: 0;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    background: none;
+    padding: 13px 2px;
+    font-size: 14px;
+    color: var(--st-muted);
+    white-space: nowrap;
+    flex: none;
+}
+.story-ui .st-tabs button:is([aria-pressed='true'], [aria-selected='true']) {
+    color: var(--st-tone);
+    border-color: var(--st-accent);
+    font-weight: 680;
+}
+.story-ui .st-tabs button:hover {
+    color: var(--st-ink);
+}
+.story-ui .st-tag {
+    font-size: 11px;
+    padding: 3px 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--st-tint);
+    border-radius: 6px;
+    color: var(--st-tone);
+}
+.story-ui .st-quote {
+    padding-inline-start: 14px;
+    border-inline-start: 2px solid var(--st-line);
+    white-space: pre-wrap;
+    color: var(--st-muted);
+    font-size: 13px;
+}
+@media (max-width: 680px) {
+    .story-frame.is-desk,
+    .story-frame.is-hub {
+        width: 100%;
+        border: 0;
+        border-radius: 0;
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom);
+    }
+    .story-frame.is-desk {
+        height: 100dvh;
+    }
+    .story-frame.is-hub {
+        margin-bottom: 0;
+        border-radius: 20px 20px 0 0;
+        max-height: 94dvh;
+        padding-top: 0;
+    }
+    .story-ui .st-head {
+        padding-block: 10px;
+    }
+    .story-ui :where(input, select, textarea) {
+        font-size: 16px;
+    }
+    .story-ui :where(button),
+    .story-ui .st-icon {
+        min-height: 44px;
+    }
+    .story-ui .st-icon {
+        min-width: 44px;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .story-ui * {
+        animation-duration: 0s !important;
+        transition-duration: 0s !important;
+        scroll-behavior: auto !important;
+    }
+}

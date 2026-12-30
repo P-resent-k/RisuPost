@@ -1,0 +1,26 @@
+import type { character, Chat } from '../storage/databaseTypes'
+import type { Shelf } from './library.svelte'
+import type { Passage } from './passages'
+import type { StoryRoute } from './navigation'
+
+export type Desk = {
+    chat: Chat
+    char: character
+    ko: boolean
+    shelf: Shelf
+    page: StoryRoute
+    lines: Passage[]
+    end: number
+    focus: number
+    missing: boolean
+}
+
+export function entryPoint(lines: Passage[], page: StoryRoute, resume: number, end: number) {
+    if (page.at != null) {
+        const i = lines.findIndex((p) => p.at === page.at && (!page.paragraph || p.paragraph === page.paragraph))
+        if (i !== -1) return i
+    }
+    if (resume >= 0) return resume
+    const next = lines.findIndex((p) => p.at > end)
+    return next === -1 ? Math.max(0, lines.length - 1) : next
+}

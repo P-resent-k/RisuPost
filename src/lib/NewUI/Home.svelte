@@ -1,4 +1,8 @@
 <script lang="ts">
+    import { openSettings, SettingsRoute } from 'src/ts/routing'
+    import { Shelf } from 'src/ts/story/library.svelte'
+    import { homeExcerpt } from 'src/ts/story/returning'
+    import { isLite } from 'src/ts/lite'
     import { standaloneWeb } from "src/ts/web/standalone"
     import WebGuide from "src/lib/Web/WebGuide.svelte"
     import WebStatus from "src/lib/Web/WebStatus.svelte"
@@ -43,13 +47,13 @@
         return buildCharacterMenu({ chaId, name: el.dataset.name ?? '', canHide: false, edit: (i) => openCharacterEditor(i, changeChar) })
     }
 
+    // Do not make the compact home sidebar the writer of an open chat.
+    const preview = $derived(firstChat?.id && !firstChat._placeholder && first?.chaId
+        ? new Shelf(first.chaId, firstChat) : null)
     const snippet = $derived.by(() => {
-        const chat = firstChat
-        if (!chat || chat._placeholder) return ''
-        const last = chat.message?.[chat.message.length - 1]
-        if (!last?.data) return ''
-        const text = last.data.replace(/<[^>]*>/g, ' ').replace(/\{\{[^}]*\}\}/g, '').replace(/\s+/g, ' ').trim()
-        return text.length > 180 ? text.slice(0, 180) + '…' : text
+        if (!preview?.ready || !firstChat?.message?.length) return ''
+        return homeExcerpt(firstChat, preview.mark) ||
+            (DBState.db.language === 'ko' ? '읽던 곳에서 계속' : 'Continue where you left off')
     })
 </script>
 
@@ -95,6 +99,7 @@
                         }}>{language.newUi.pickCharacter}</button>
                     {:else}
                         <button class="nu-btn nu-btn-primary" onclick={() => addCharacter()}>{language.newUi.addCharacter}</button>
+                        {#if !$isLite}<button class="nu-btn" onclick={()=>openSettings(SettingsRoute.Transfer)}>{DBState.db.language==='ko'?'기존 대화 가져오기':'Bring my chats'}</button>{/if}
                     {/if}
                 </div>
             {/if}

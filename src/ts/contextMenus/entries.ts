@@ -10,7 +10,7 @@
 //   character or chat (trash, deactivate, delete) is disabled here too, with
 //   the reason as a tooltip; the action itself still refuses on its own.
 import {
-    BookImageIcon, ImagePlusIcon,
+    BookImageIcon, ImagePlusIcon, BookOpenIcon, ScanTextIcon, TextCursorInputIcon,
     ArchiveIcon, ArchiveRestoreIcon, ArrowDownIcon, ArrowUpIcon, BookmarkIcon, ChevronDownIcon, ChevronRightIcon,
     CopyIcon, DownloadIcon, EyeOffIcon, FolderInputIcon, FolderPlusIcon, LanguagesIcon, MessageSquareIcon,
     PencilIcon, PinIcon, PinOffIcon, PowerOffIcon, RefreshCcwIcon, ScissorsIcon, SettingsIcon, SplitIcon,
@@ -183,6 +183,7 @@ export interface MessageMenuContext {
 }
 
 export interface MessageMenuActions {
+    storyActions?: { ko:boolean, open:()=>void, edit?:()=>void, review?:()=>void, direct:boolean }
     illustration?: { label: string, comic: boolean, busy: boolean, run: () => void }
     copy: () => void
     edit: () => void
@@ -207,6 +208,13 @@ export function messageMenuEntries(ctx: MessageMenuContext, a: MessageMenuAction
     return tidyEntries([
         !ctx.blank ? { id: 'copy', label: t.copy, icon: CopyIcon, onSelect: a.copy } : null,
         ctx.stored && !ctx.streaming ? { id: 'edit', label: ctx.editing ? t.finishEdit : t.edit, icon: PencilIcon, disabled: ctx.editDisabled, onSelect: a.edit } : null,
+        a.storyActions?.edit ? { id:'edit-paragraph',label:a.storyActions.direct ?
+            (a.storyActions.ko?'이 문단 수정':'Edit this paragraph'):(a.storyActions.ko?'문단 골라 수정':'Choose a paragraph'),
+            icon:TextCursorInputIcon, onSelect:a.storyActions.edit } : null,
+        a.storyActions ? { id:'story-tools',label:a.storyActions.ko?'이 대목에서 읽기 · 이야기 도구':'Read here · Story tools',
+            icon:BookOpenIcon,onSelect:a.storyActions.open } : null,
+        a.storyActions?.review ? {id:'review-passage',label:a.storyActions.ko?'이번만 검사':'Review once',
+            icon:ScanTextIcon,onSelect:a.storyActions.review} : null,
         a.illustration && ctx.stored && !ctx.streaming && !ctx.blank && !ctx.editing && !ctx.disabled ? {
             id: 'illustration', label: a.illustration.label, icon: a.illustration.comic ? BookImageIcon : ImagePlusIcon,
             disabled: a.illustration.busy, onSelect: a.illustration.run,
