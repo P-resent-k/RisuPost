@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'; form-action 'none'">
+<title>리스포스트 2.0.0 · 채팅 한 편을 읽는 새로운 방법</title>
+<meta name="description" content="긴 AI 답변의 한 문단만 고치고, 같은 대화를 이북과 비주얼노벨, 웹툰과 망가로 열어 보세요. 위키, 복귀 브리핑, 답변 교정, 원클릭 이사와 설정 사용법을 담았습니다.">
+<meta name="theme-color" content="#211a27">
+<meta property="og:title" content="리스포스트 2.0.0 · 해무역의 마지막 열차">
+<meta property="og:description" content="한 문단만 고친 다음 내 채팅을 소설과 만화로 펼쳐 보세요. 비주얼노벨 프리셋 10종을 비교할 수 있습니다.">
+<meta property="og:image" content="https://skylight0331.github.io/RisuPost/patch-notes/2.0.0/screens/manga.png">
+<link rel="canonical" href="https://skylight0331.github.io/RisuPost/patch-notes/2.0.0/"><link rel="icon" type="image/png" href="screens/logo.png">
+<style>*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#291f27;--muted:#6d6068;--paper:#fcf8f4;--line:#e6dcd9;--cream:#fffdfb;--rose:#ae2347;--accent:#be2d56;--soft:#f3e9e7;--wine:#291d2a;--glow:#fbc4ae;--honey:#ffe6bc}
+body{margin:0;color:var(--ink);background:var(--paper);font-family:Pretendard,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;font-size:17px;line-height:1.82;word-break:keep-all;overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+::selection{color:#fff;background:#a72a47}
+a{color:var(--rose);font-weight:720;text-decoration-thickness:1px;text-underline-offset:.22em}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:3px solid #e59334;outline-offset:4px}
+h1,h2,h3,ul,figure,fieldset{margin:0;padding:0}
+img{display:block;width:100%;height:auto}
+img.logo{width:31px;height:31px;flex:none}
+a.brand{display:inline-flex;align-items:center;gap:10px;color:inherit;text-decoration:none;letter-spacing:-.045em;font-size:20px;font-weight:800}
+a.brand small{letter-spacing:.06em;font-size:12px;font-weight:700;border:1px solid #fff4;border-radius:6px;padding:0 .55em;line-height:1.85;color:var(--honey)}
+.top{color:#fff5ef;background:#211a27}
+.bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:20px 0}
+.bar a:not(.brand){font-size:14px;color:#ffe4d4;text-decoration:none;display:inline-block;padding:7px 0}
+.bar nav{display:flex;gap:26px}
+.wrap{max-width:1136px;width:calc(100% - 100px);margin:auto}
+.hero{background:radial-gradient(ellipse at 80% 48%,#80435870,transparent 48%),linear-gradient(160deg,#211a27 0 26%,#40283c 82%,#613449);color:white;overflow:hidden;position:relative;isolation:isolate}
+.horizon{position:absolute;z-index:-1;left:50%;bottom:-1px;width:max(100%,1190px);transform:translateX(-50%)}
+.hero .wrap{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,.82fr);gap:45px;align-items:center;padding-top:44px;padding-bottom:145px}
+.kicker{font-size:13px;letter-spacing:.115em;font-weight:760;color:var(--rose);display:flex;gap:11px;align-items:center;margin-bottom:18px;line-height:1.5}
+.kicker:before{content:'';width:27px;height:2px;background:currentColor;flex-shrink:0}
+.hero .kicker,.dark .kicker,.foot .kicker{color:var(--glow)}
+h1,h2,h3{line-height:1.32;font-weight:810;letter-spacing:-.045em;text-wrap:balance}
+h1{font-size:clamp(42px,4.85vw,66px)}
+h1 em{color:var(--honey);font:inherit}
+.hero p{font-size:clamp(17px,1.48vw,20px);line-height:1.85;color:#f6e5e8;max-width:26em;margin:22px 0 27px}
+p{margin:15px 0 0;color:var(--muted)}
+strong{font-weight:750;color:var(--ink)}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin:22px 0 0}
+.action{display:inline-flex;align-items:center;justify-content:center;gap:9px;border-radius:12px;border:1px solid #f2d4d254;min-height:49px;padding:10px 20px;color:#fff9f5;font-size:16px;text-decoration:none;line-height:1.5;background:#ffffff05;font-weight:750}
+.action.main{background:#ffb2ad;border-color:transparent;color:#46202c}
+.action.main:hover{background:#ffd0b9}
+.action:not(.main):hover{border-color:var(--glow)}
+.note,.hero .note{font-size:14px;color:var(--muted);line-height:1.68;margin:12px 0 0;font-weight:500}
+.hero .note,.foot .note{color:#e1cbd5}
+.device{display:block;max-width:296px;margin:auto;box-shadow:0 15px 50px #37243217,0 1px 3px #39292016;border:5px solid #211a21;border-radius:24px;background:#211a21}
+.device img{border-radius:19px}
+.stage .device,.hero .device{box-shadow:0 20px 58px #10091c63,0 0 0 1px #fff3}
+.hero .device{width:min(88%,249px);transform:rotate(3deg)}
+.hero .device img{max-width:100%}
+.herofigure{position:relative;padding:0 20px}
+.herofigure:before,.herofigure:after{content:"✦";color:var(--honey);position:absolute;font-size:30px;line-height:1}
+.herofigure:before{left:1%;top:20%}
+.herofigure:after{right:0;bottom:13%;font-size:44px}
+.jump{border-bottom:1px solid var(--line);background:var(--cream)}
+.jump .wrap{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:11px 0}
+.jump a{display:inline-block;color:var(--ink);text-decoration:none;font-weight:680;font-size:15px;padding:7px 4px;line-height:1.65}
+.jump a:hover,.bar a:hover{color:#da627c}
+main section,.foot{padding:82px 0}
+h2{font-size:clamp(31px,3.3vw,44px)}
+h3{font-size:22px}
+.split{display:grid;grid-template-columns:1fr 1.08fr;align-items:center;gap:clamp(36px,7vw,98px)}
+.split>*{min-width:0}
+.split.reverse{direction:rtl}
+.split.reverse>*{direction:ltr}
+.twin{display:flex;align-items:center;gap:14px;justify-content:center}
+.twin figure{min-width:0;flex:1;max-width:244px}
+figcaption{text-align:center;font-size:14px;color:var(--muted);line-height:1.55;margin-top:12px;font-weight:650}
+.tag{display:inline-block;font-weight:700;line-height:1.42;font-size:.93em;color:var(--rose)}
+.message{border-radius:16px;padding:24px;border:1px solid var(--line);background:var(--cream);margin:25px 0 0}
+.message .mark{font-weight:730;color:var(--rose)}
+.message .mark s{font-size:.93em;letter-spacing:.08em;margin-right:6px;color:var(--muted);font-weight:500}
+.message h3{font-size:14px;color:var(--muted);font-weight:700;letter-spacing:.015em;margin-bottom:8px}
+.message q{quotes:none;font-family:Georgia,"Batang",serif;font-size:21px;line-height:1.7}
+.rule{border-top:1px solid var(--line)}
+.white{background:var(--cream)}
+.room{background:var(--soft)}
+.kbd{display:inline-block;white-space:nowrap;font-size:.87em;font-weight:650;color:var(--ink);border:1px solid var(--line);border-bottom-width:2px;background:var(--cream);border-radius:5px;line-height:1.65;padding:0 7px}
+.dark{background:radial-gradient(ellipse at 21% 43%,#503149,transparent 53%),linear-gradient(140deg,#251d2c,#1d1926);color:#fff9f2}
+.dark p,.dark figcaption,.dark .note{color:#e2d1dc}
+.dark strong{color:#fff8f0}
+.stage{display:grid;grid-template-columns:.8fr 1.2fr;column-gap:clamp(40px,7vw,105px);align-items:center}
+.stage .preview{grid-row:1/4;grid-column:1;max-width:288px;margin:auto;width:100%}
+.stage .explain{grid-row:1;align-self:end}
+.stage .control{grid-row:2}
+.stage .end{grid-row:3;align-self:start}
+.stage .explain,.stage .control,.stage .end{grid-column:2}
+fieldset{border:0;min-width:0}
+legend{font-weight:670;font-size:14px;padding:0 0 11px;color:#ffcbba}
+.control fieldset{margin-top:24px}
+.looks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.looks label{cursor:pointer;padding:10px 12px 10px 13px;line-height:1.5;color:#fff6f4;border:1px solid #806475;border-radius:10px;display:flex;gap:9px;align-items:center;font-weight:640;font-size:16px}
+.looks label:hover{background:#ffffff0b}
+.looks label:has(:checked){background:#ffe0ca;color:#442338;border-color:#ffddc6}
+.looks label:has(:focus-visible){outline:3px solid #ee9a68;outline-offset:2px}
+.looks input{margin:0;accent-color:#bb274d;width:16px;height:16px;cursor:pointer;flex-shrink:0}
+.looks i{width:16px;height:16px;border-radius:50%;margin-left:auto;order:3;border:1px solid #291d2438;flex:none}
+.preview figure{display:none;margin:auto}
+.preview figcaption{min-height:3.2em}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:50px;align-items:start}
+.two>*{min-width:0}
+.trio{display:flex;align-items:start;gap:19px;justify-content:center;margin-top:40px}
+.trio>*{flex:1;max-width:267px;min-width:0}
+.trio .device{border-width:4px}
+.stack{display:grid;gap:15px;margin-top:28px}
+.stack article{border-top:1px solid var(--line);padding:17px 0 3px}
+.stack h3{font-size:18px;line-height:1.55}
+.stack p{margin:6px 0 0;font-size:16px}
+.posters{display:grid;grid-template-columns:1fr 1.37fr;align-items:center;gap:10px}
+.posters figure{min-width:0}
+.posters .sheet{display:block;box-shadow:0 12px 30px #48283815;border:1px solid #e4d9d5}
+.posters .sheet:hover{box-shadow:0 7px 18px #48283833}
+.posters a{display:block}
+.posters .sheet img{background:#fff}
+.wide{max-width:1000px;margin:40px auto 0}
+.wide-link{display:block}.wide img{box-shadow:0 16px 40px #402d3429;border:1px solid var(--line);border-radius:13px}
+details{margin-top:20px;border-top:1px solid var(--line);padding:10px 0 0}
+summary{cursor:pointer;font-weight:730;color:var(--rose);font-size:16px;padding:7px 0}
+details p{margin-top:6px;font-size:16px}
+.only{max-width:750px;margin:auto;text-align:center}
+.only .kicker{justify-content:center}
+.only .kicker:before{display:none}
+.only h2{margin-bottom:18px}
+.foot{background:#271e2a;color:#fff5ee;padding-bottom:35px}
+.foot a:not(.action),.dark a:not(.device){color:#ffccbd}
+.foot strong{color:#fff}
+.foot p{color:#e8d9e1}
+.foot .two{margin-top:43px;border-top:1px solid #785567;padding-top:30px;gap:36px}
+.foot .two p{font-size:16px}
+.foot small{display:block;color:#dcc4cd;margin-top:12px;line-height:1.75}
+.endline{display:flex;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-top:50px;border-top:1px solid #785567;padding-top:23px;font-size:15px}
+.endline a{margin:0 16px 0 0}
+.endline a:last-child{margin-right:0}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--paper:#1a171b;--cream:#221e23;--soft:#2b2229;--ink:#fff3f1;--muted:#d4c4c7;--rose:#ffacb8;--line:#4b4145}.device{box-shadow:0 0 0 1px #ffffff26,0 18px 33px #100c146b}.wide img{border-color:#51424a}}
+@media(max-width:990px){
+.wrap{width:calc(100% - 62px)}
+.hero .wrap{gap:24px;padding-top:28px;padding-bottom:126px}
+.herofigure:after,.herofigure:before{display:none}
+.split{gap:38px;grid-template-columns:1fr 1fr}
+.stage{column-gap:36px}
+.looks{grid-template-columns:repeat(2,minmax(0,1fr))}
+.looks label{font-size:15px}
+.jump .wrap{justify-content:center;column-gap:18px}
+.twin{gap:9px}.device,.trio .device{border-width:3px;border-radius:16px}.device img{border-radius:13px}
+}
+@media(max-width:760px){
+body{font-size:16px}
+.wrap{width:calc(100% - 42px);max-width:570px}
+main section,.foot{padding:55px 0}
+.hero .wrap{grid-template-columns:1fr;gap:36px;justify-items:center;padding:39px 0 103px}
+.hero .device{width:min(100%,200px);transform:none;border-radius:19px}
+.herofigure:before,.herofigure:after{display:block}
+.herofigure{padding:0 47px}
+.hero .horizon{width:995px;left:41%}
+h1{font-size:clamp(34px,8.8vw,48px)}
+.bar{padding:16px 0}
+.bar nav{gap:14px}
+.bar nav a:nth-child(2){display:none}
+.split,.two{grid-template-columns:1fr;gap:32px}
+.stage{display:flex;flex-direction:column;align-items:stretch;gap:22px}
+.stage .preview{max-width:246px;order:3}
+.stage .control{order:2}
+.stage .explain{order:1}
+.stage .end{order:4}
+.control fieldset{margin:0}
+.looks{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.looks label{font-size:14px;padding:10px 6px;gap:6px}
+.looks i{display:none}
+.jump a{font-size:14px;line-height:1.4}
+.jump .wrap{gap:1px 10px}
+.actions{gap:8px}
+.action{font-size:15px;min-height:44px;padding:9px 14px}
+.twin{gap:12px}
+.posters{max-width:495px;margin:auto}
+.trio{display:grid;grid-template-columns:1fr 1fr;gap:15px;align-items:start;margin-top:26px}
+.trio figure:last-child{grid-column:1 / -1;justify-self:center;width:calc(50% - 8px)}
+figcaption{font-size:13px}
+.wide{margin-top:24px}
+.message{padding:18px}
+.message q{font-size:19px}
+.only{text-align:left}.only .kicker{justify-content:start}
+}
+@media(max-width:410px){
+.wrap{width:calc(100% - 32px)}
+.looks{grid-template-columns:repeat(2,minmax(0,1fr))}
+.looks label{padding:9px 8px;min-height:43px}
+.looks i{display:block}
+.bar nav a:first-child{display:none}
+h1{font-size:clamp(29px,8.7vw,36px)}
+h2{font-size:27px}
+.kicker{font-size:12px}
+a.brand{font-size:17px;gap:8px}.logo{max-width:27px;max-height:27px}
+.hero .wrap{padding-top:23px}
+.hero p{font-size:16px}
+p{line-height:1.78}
+.twin{gap:8px}
+.twin .device{border-width:2px;border-radius:13px}
+.twin .device img{border-radius:11px}
+.trio{gap:15px 8px}
+}
+@media print{.jump,.top nav,.actions,.looks,.horizon,.herofigure:after,.herofigure:before{display:none}.hero,.top,.dark,.foot{background:white}.wrap{width:100%}.hero .wrap,main section,.foot{padding:32px 0}body,h1,h1 em,h2,h3,p,span,a,figcaption,div,strong,.note,.kicker{color:#111!important}.device{max-width:165px}figure,.two,.split{break-inside:avoid}}
+.stage:has(#look1:checked) .look1{display:block}
+.stage:has(#look2:checked) .look2{display:block}
+.stage:has(#look3:checked) .look3{display:block}
+.stage:has(#look4:checked) .look4{display:block}
+.stage:has(#look5:checked) .look5{display:block}
+.stage:has(#look6:checked) .look6{display:block}
+.stage:has(#look7:checked) .look7{display:block}
+.stage:has(#look8:checked) .look8{display:block}
+.stage:has(#look9:checked) .look9{display:block}
+.stage:has(#look10:checked) .look10{display:block}
+@supports not selector(:has(*)){.stage .control{display:none}.stage .preview figure{display:block;margin-bottom:20px}}</style></head><body id="start">
+<header class="top"><div class="bar wrap"><a class="brand" href="https://github.com/skylight0331/RisuPost"><img src="screens/logo.png" alt="" width="192" height="192" decoding="async" loading="eager" class="logo">RisuPost <small>2.0.0</small></a>
+<nav aria-label="자료"><a href="https://github.com/skylight0331/RisuPost/blob/v2.0.0/docs/ko/story-tools.md">사용법</a><a href="https://github.com/skylight0331/RisuPost/compare/v1.7.1...v2.0.0">변경 내역</a><a href="#install">업데이트 ↓</a></nav></div></header>
+<div class="hero"><svg aria-hidden="true" class="horizon" viewBox="0 0 1600 260" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#a6465d" stop-opacity="0"/><stop offset="1" stop-color="#eb906d"/></linearGradient><radialGradient id="halo"><stop stop-color="#ffd28d" stop-opacity=".58"/><stop offset="1" stop-color="#ec8e7a" stop-opacity="0"/></radialGradient></defs>
+ <path d="M0 0h1600v260H0z" fill="url(#sky)"/><circle cx="1301" cy="118" r="92" fill="url(#halo)"/><circle cx="1301" cy="118" r="34" fill="#ffdfa6"/>
+ <path d="M0 185l140-51 120 36 67-22 144 20 120-37 101 38 183-48 112 42 54-21 155 35 79-16 85 12 105-38 135 36v89H0" fill="#6c425d"/>
+ <path d="M0 195l189-15 262 20 148-32 204 22 99-23 147 9 164-15 101 44 95-41 191 14v84H0" fill="#442c45"/>
+ <path d="M0 110Q590 181 748 96Q975 149 1195 136Q1400 176 1600 126" stroke="#281d2c" stroke-width="1.7"/><path d="M747 237V86h38v17" fill="none" stroke="#201826" stroke-width="5"/><ellipse cx="785" cy="104" rx="9" ry="4" fill="#ffde94"/><circle cx="785" cy="104" r="30" fill="url(#halo)"/><path d="M969 237V106h38v17" fill="none" stroke="#201826" stroke-width="5"/><ellipse cx="1007" cy="124" rx="9" ry="4" fill="#ffde94"/><circle cx="1007" cy="124" r="30" fill="url(#halo)"/><path d="M1195 237V126h38v17" fill="none" stroke="#201826" stroke-width="5"/><ellipse cx="1233" cy="144" rx="9" ry="4" fill="#ffde94"/><circle cx="1233" cy="144" r="30" fill="url(#halo)"/><path d="M1390 237V145h38v17" fill="none" stroke="#201826" stroke-width="5"/><ellipse cx="1428" cy="163" rx="9" ry="4" fill="#ffde94"/><circle cx="1428" cy="163" r="30" fill="url(#halo)"/>
+ <rect x="0" y="156" width="599" height="71" rx="12" fill="#2f2438"/><path d="M0 152h546q32 0 47 25l23 35q5 12-12 12H0z" fill="#d38177"/><path d="M0 160h543q30 0 43 23l9 17H0z" fill="#392638"/><rect x="48" y="168" width="28" height="25" rx="3" fill="#da8a74"/><rect x="90" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="132" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="174" y="168" width="28" height="25" rx="3" fill="#da8a74"/><rect x="216" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="258" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="300" y="168" width="28" height="25" rx="3" fill="#da8a74"/><rect x="342" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="384" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="426" y="168" width="28" height="25" rx="3" fill="#da8a74"/><rect x="468" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="510" y="168" width="28" height="25" rx="3" fill="#ffdea4"/><rect x="552" y="168" width="28" height="25" rx="3" fill="#da8a74"/>
+ <path d="M0 208h610v6H0z" fill="#902e4b"/><circle cx="605" cy="217" r="4" fill="#fff0b4"/><circle cx="605" cy="217" r="38" fill="url(#halo)"/>
+ <path d="M145 154h32v70h-32zM393 154h32v70h-32z" fill="#a05961"/><path d="M152 166h18v26h-18zM400 166h18v26h-18z" fill="#ffce9e"/><path d="M0 224h1600v36H0z" fill="#211927"/><path d="M0 232h1600m-1600 7h1600" stroke="#a55a65" stroke-width="2"/></svg><div class="wrap"><div><div class="kicker">리스포스트　·　2.0.0 패치노트</div>
+<h1>밤새 나눈 대화가<br><em>한 편의 이야기로.</em></h1>
+<p>마음에 걸린 한 문단만 고치고, 기차 안에서 소설처럼 읽어 보세요. 잊고 싶지 않은 장면은 웹툰 한 화로 남길 수 있어요.</p>
+<div class="actions"><a href="https://github.com/skylight0331/RisuPost/releases/tag/v2.0.0" class="action main">2.0.0 받기 <span aria-hidden="true">↗</span></a><a href="https://skylight0331.github.io/RisuPost/app/" class="action">웹에서 시작</a></div><p class="note">업데이트 전에 전체 백업을 받아 두세요.</p>
+</div><div class="herofigure"><figure ><a href="screens/stage-6.png" class="device" aria-label="꽃갈피로 읽는 해무역의 마지막 열차 원본 보기"><img src="screens/stage-6.png" alt="꽃갈피로 읽는 해무역의 마지막 열차" width="390" height="844" decoding="async" loading="eager" class=""></a></figure></div></div></div>
+<nav class="jump" aria-label="패치노트 순서"><div class="wrap"><a href="#edit">문단 수정</a><a href="#book">이북</a><a href="#novel">비주얼노벨</a><a href="#comic">웹툰과 망가</a><a href="#wiki">위키와 복귀</a><a href="#proof">답변 교정</a><a href="#move">이사</a><a href="#settings">설정</a><a href="#install">업데이트</a></div></nav>
+<main>
+<section id="edit"><div class="wrap split">
+<div><div class="kicker">01　/　문단 수정</div><h2>고칠 이름은 하나.<br>답변은 8천 단어.</h2>
+<p>해무역에서 막차를 기다리는 장면을 읽고 있어요. 90번째 문단에서 서윤의 이름이 바뀌었네요.</p>
+<div class="message"><h3>한서윤의 답변　·　90 / 188 문단</h3><q><span class="mark"><s>서연</s>서윤</span>은 기차가 멈추기도 전에 봉투 한 장을 내 손에 쥐여 줬다.</q></div>
+<p>고칠 문단 위에 마우스를 올리거나 손가락으로 톡 누르세요. <strong>이 문단 수정</strong> 연필을 누르고 그 자리에서 고쳐요. 저장은 <span class="kbd">Ctrl / ⌘ + Enter</span>로도 할 수 있어요.</p>
+<details><summary>연필이 안 보이거나 다른 기기에서 수정했다면</summary><p>답변이 끝난 뒤 우클릭하거나 길게 눌러 <strong>문단 골라 수정</strong>을 열어 보세요. 번역이나 서식 때문에 위치가 헷갈리면 직접 원문을 고를 수 있어요. 다른 기기에서 같은 곳을 바꿨다면 원문과 현재 글, 내 수정을 비교해요. 저장 직후 되돌릴 수도 있어요.</p></details>
+<p class="note">같은 탭에서 새로고침한 뒤 그 문단을 열면 임시 수정이 남아 있어요. 탭을 닫기 전에는 저장해 주세요.</p></div>
+<div class="twin"><figure ><a href="screens/paragraph.png" class="device" aria-label="원문 90번째 문단만 고치는 편집기 원본 보기"><img src="screens/paragraph.png" alt="원문 90번째 문단만 고치는 편집기" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>문단 옆에서 수정</figcaption></figure><figure ><a href="screens/hub.png" class="device" aria-label="채팅에서 연 읽기와 이야기 도구 목록 원본 보기"><img src="screens/hub.png" alt="채팅에서 연 읽기와 이야기 도구 목록" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>이 대목에서 이어 읽기</figcaption></figure></div>
+</div></section>
+<section id="book" class="room"><div class="wrap split reverse">
+<div><div class="kicker">02　/　이북</div><h2>이제 책처럼<br>한 쪽씩 넘겨요.</h2>
+<p>채팅의 <strong>책 아이콘 → 이북으로 읽기</strong>를 여세요. 특정 구절에서 시작하려면 메시지 메뉴에서 <strong>이 대목에서 읽기 · 이야기 도구</strong>를 고르면 돼요.</p>
+<div class="stack"><article><h3>가운데를 누르면 도구가 열려요</h3><p>양옆을 누르거나 밀면 다음 쪽과 이전 쪽을 오가요. 키보드에서는 방향키나 스페이스를 쓸 수 있어요. 목차와 책갈피로 앞부분을 보고 읽던 문장으로 돌아오세요.</p></article><article><h3>오른손 엄지가 닿는 곳을 다음 쪽으로</h3><p><strong>가가</strong>에서 종이책, 밤 지하철, 넓은 책상, 대사 중심 프리셋을 골라 보세요. 누르는 구역을 바꾼 뒤 시험해 보고, 내 모양에 이름을 붙여 저장하세요.</p></article></div>
+<details><summary>읽기 화면에서 바꿀 수 있는 것들</summary><p>글꼴 파일, 크기, 줄·문단 간격, 자간, 너비와 여백, 종이와 글자색, 들여쓰기, 한 쪽·두 쪽, 세로쓰기, 화자와 삽화 표시를 조절해요. 이 기기의 기본으로 쓰거나 특정 채팅에만 적용할 수 있어요.</p></details>
+</div><div class="twin"><figure ><a href="screens/reader.png" class="device" aria-label="종이책으로 읽는 해무역의 마지막 열차 첫 쪽 원본 보기"><img src="screens/reader.png" alt="종이책으로 읽는 해무역의 마지막 열차 첫 쪽" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>종이책</figcaption></figure><figure ><a href="screens/looks.png" class="device" aria-label="밤 지하철 모양의 글꼴과 색 설정 원본 보기"><img src="screens/looks.png" alt="밤 지하철 모양의 글꼴과 색 설정" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>밤 지하철과 글꼴 설정</figcaption></figure></div>
+</div></section>
+<section id="novel" class="dark"><div class="wrap stage">
+<div class="explain"><div class="kicker">03　/　비주얼노벨</div><h2>같은 첫 대사,<br>열 가지 장면.</h2>
+<p>“모래사장에서 녹슨 열쇠를 주웠다.”</p><p>채팅에서 <strong>비주얼노벨 → 모양</strong>을 열면 대사창과 화면 구성이 달라져요. 여기서도 같은 문장을 열 가지 모습으로 볼 수 있어요.</p></div>
+<div class="control"><fieldset><legend>프리셋을 골라 보세요</legend><div class="looks"><label><input id="look1" type="radio" name="look" value="1" checked><i style="background:#ffaa97"></i>잔광</label><label><input id="look2" type="radio" name="look" value="2"><i style="background:#f4cc86"></i>영사실</label><label><input id="look3" type="radio" name="look" value="3"><i style="background:#b39377"></i>양장본</label><label><input id="look4" type="radio" name="look" value="4"><i style="background:#ffe6b8"></i>마주보기</label><label><input id="look5" type="radio" name="look" value="5"><i style="background:#89d5c0"></i>심야 전파</label><label><input id="look6" type="radio" name="look" value="6"><i style="background:#feacc3"></i>꽃갈피</label><label><input id="look7" type="radio" name="look" value="7"><i style="background:#ffd540"></i>컷인</label><label><input id="look8" type="radio" name="look" value="8"><i style="background:#ad979e"></i>묵독</label><label><input id="look9" type="radio" name="look" value="9"><i style="background:#83a5dd"></i>동행</label><label><input id="look10" type="radio" name="look" value="10"><i style="background:#91baf0"></i>수신함</label></div></fieldset></div>
+<div class="preview" aria-live="polite"><figure class="look1"><a href="screens/stage-1.png" class="device" aria-label="잔광 프리셋으로 연 대화 원본 보기"><img src="screens/stage-1.png" alt="잔광 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>01　잔광<br>별빛 아래 얇은 테두리의 대사창</figcaption></figure><figure class="look2"><a href="screens/stage-2.png" class="device" aria-label="영사실 프리셋으로 연 대화 원본 보기"><img src="screens/stage-2.png" alt="영사실 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>02　영사실<br>필름 카운트다운과 화면 아래 자막</figcaption></figure><figure class="look3"><a href="screens/stage-3.png" class="device" aria-label="양장본 프리셋으로 연 대화 원본 보기"><img src="screens/stage-3.png" alt="양장본 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>03　양장본<br>두꺼운 표지와 넓은 종이 여백</figcaption></figure><figure class="look4"><a href="screens/stage-4.png" class="device" aria-label="마주보기 프리셋으로 연 대화 원본 보기"><img src="screens/stage-4.png" alt="마주보기 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>04　마주보기<br>마주 선 두 얼굴과 금빛 선</figcaption></figure><figure class="look5"><a href="screens/stage-5.png" class="device" aria-label="심야 전파 프리셋으로 연 대화 원본 보기"><img src="screens/stage-5.png" alt="심야 전파 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>05　심야 전파<br>파형 아래 놓인 청록색 대사창</figcaption></figure><figure class="look6"><a href="screens/stage-6.png" class="device" aria-label="꽃갈피 프리셋으로 연 대화 원본 보기"><img src="screens/stage-6.png" alt="꽃갈피 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>06　꽃갈피<br>꽃 장식과 밝은 원고지</figcaption></figure><figure class="look7"><a href="screens/stage-7.png" class="device" aria-label="컷인 프리셋으로 연 대화 원본 보기"><img src="screens/stage-7.png" alt="컷인 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>07　컷인<br>큰 화면과 짧고 굵은 대사</figcaption></figure><figure class="look8"><a href="screens/stage-8.png" class="device" aria-label="묵독 프리셋으로 연 대화 원본 보기"><img src="screens/stage-8.png" alt="묵독 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>08　묵독<br>화자와 문장에 집중하는 여백</figcaption></figure><figure class="look9"><a href="screens/stage-9.png" class="device" aria-label="동행 프리셋으로 연 대화 원본 보기"><img src="screens/stage-9.png" alt="동행 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>09　동행<br>별자리를 따라 이어지는 대사</figcaption></figure><figure class="look10"><a href="screens/stage-10.png" class="device" aria-label="수신함 프리셋으로 연 대화 원본 보기"><img src="screens/stage-10.png" alt="수신함 프리셋으로 연 대화" width="390" height="844" decoding="async" loading="eager" class=""></a><figcaption>10　수신함<br>종이비행기와 메신저 말풍선</figcaption></figure></div>
+<div class="end"><p>대사를 눌러 진행하거나 자동으로 넘기세요. <strong>기록</strong>에서 지난 대사로 돌아가고 <strong>장면 조정</strong>에서 화자와 표정, 인물 위치와 배경을 고칠 수 있어요.</p>
+<p class="note">마지막 장면에서 답장할 수 있어요. 쓰던 글이나 첨부가 있으면 원래 채팅 입력창에서 이어 보내세요.</p></div>
+</div></section>
+<section id="comic"><div class="wrap split">
+<div><div class="kicker">04　/　웹툰 · 망가</div><h2>두 장의 승차권을<br>어느 컷에서 보여 줄까?</h2>
+<p>긴 여백 뒤에 편지를 보여 주거나, 한 쪽 아래를 통째로 승차권에 내줄 수 있어요. 같은 세 컷을 두 가지로 조판했어요. 그림을 누르면 큰 이미지로 볼 수 있어요.</p>
+<div class="stack"><article><h3>문단을 고르고 나누기</h3><p><strong>웹툰 · 망가 → 새 회차</strong>에서 여러 메시지를 선택하세요. 기기에서 콘티를 만들면 한 문단에 한 컷으로 시작해요. 컷을 나누고 합치거나 순서를 바꿔 보세요.</p></article><article><h3>그림과 대사를 따로 편집하기</h3><p>보관함을 쓰거나 파일을 가져오세요. <strong>NovelAI V5</strong>를 연결하면 한 컷 또는 망가 한 쪽씩 요청할 수 있어요. 인물과 장면 묘사를 확인한 뒤 그림을 요청하고, 대사와 말풍선은 따로 얹어요.</p></article><article><h3>채팅은 그대로, 다른 판본은 사본으로</h3><p>원문 대조로 빠진 대사를 찾고, <strong>읽기 · 저장</strong>에서 한 장은 PNG, 전체는 ZIP으로 받아요. 회차 목록에서 다른 형식의 사본을 만들 수도 있어요.</p></article></div>
+<details><summary>컷 수와 출력 크기</summary><p>묶음은 자동 또는 1~6컷 범위를 선택해요. 웹툰은 폭 1,080px, 구간마다 높이 최대 4,096px예요. 망가는 한 쪽에 1,440 × 2,048px로 저장해요.</p></details>
+</div>
+<div><div class="posters"><figure ><a href="screens/toon.png" class="sheet" aria-label="해무역 세로 웹툰 세 컷 원본 보기"><img src="screens/toon.png" alt="해무역 세로 웹툰 세 컷" width="1080" height="3371" decoding="async" loading="lazy" class=""></a><figcaption>세로 웹툰 ↓</figcaption></figure><figure ><a href="screens/manga.png" class="sheet" aria-label="오른쪽 위의 기차부터 읽는 망가 원본 보기"><img src="screens/manga.png" alt="오른쪽 위의 기차부터 읽는 망가" width="1440" height="2048" decoding="async" loading="lazy" class=""></a><figcaption>일본식 망가 ←</figcaption></figure></div>
+<p class="note">예시 원화 세 장은 직접 만든 그림을 파일로 가져왔어요. 오른쪽 위에서 시작하는 망가와 세로 웹툰은 앱에서 조판한 결과예요.</p></div>
+</div>
+<div class="wrap"><details><summary>같은 대목을 앱에서 편집하고 저장한 화면 보기</summary><div class="trio"><figure ><a href="screens/artwork.png" class="device" aria-label="세 번째 컷의 그림 설정 원본 보기"><img src="screens/artwork.png" alt="세 번째 컷의 그림 설정" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>그림 · 말풍선 편집</figcaption></figure><figure ><a href="screens/print.png" class="device" aria-label="망가 한 쪽과 ZIP 내보내기 원본 보기"><img src="screens/print.png" alt="망가 한 쪽과 ZIP 내보내기" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>망가 한 쪽 저장</figcaption></figure><figure ><a href="screens/strip.png" class="device" aria-label="세로로 이어 놓은 컷과 대사 원본 보기"><img src="screens/strip.png" alt="세로로 이어 놓은 컷과 대사" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>웹툰 사본으로 읽기</figcaption></figure></div></details></div>
+</section>
+<section id="wiki" class="room"><div class="wrap">
+<div class="only"><div class="kicker">05　/　지난 이야기 · 세계관 위키</div><h2>그 편지, 누가 누구에게 맡겼지?</h2>
+<p>일주일 뒤 대화로 돌아오면 <strong>지난 이야기</strong>에서 마지막 장면과 인물, 남은 질문부터 확인해요. <strong>여기까지 읽음</strong>으로 범위를 정해 두면 뒤에 나올 사건은 숨겨요. 인용을 누르면 그 대목으로 돌아갈 수 있어요.</p></div>
+<div class="trio"><figure ><a href="screens/summary.png" class="device" aria-label="마지막으로 읽은 아홉 번째 메시지의 지난 이야기 원본 보기"><img src="screens/summary.png" alt="마지막으로 읽은 아홉 번째 메시지의 지난 이야기" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>읽은 곳까지의 요약</figcaption></figure><figure ><a href="screens/graph.png" class="device" aria-label="선장이 한서윤에게 편지를 맡긴 관계도 원본 보기"><img src="screens/graph.png" alt="선장이 한서윤에게 편지를 맡긴 관계도" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>인물관계도</figcaption></figure><figure ><a href="screens/timeline.png" class="device" aria-label="선장의 편지와 시간 순서 전환 원본 보기"><img src="screens/timeline.png" alt="선장의 편지와 시간 순서 전환" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>사건 연표</figcaption></figure></div>
+<div class="two" style="margin-top:38px"><div><h3>사건이 일어난 때와 알게 된 때</h3><p>예전 일을 나중에 들었다면 연표에서 두 순서를 나눠 보세요. 위키는 원문을 직접 인용해 채울 수도 있고, 보조 모델에 보낼 대목과 요청 횟수를 확인한 뒤 정리할 수도 있어요.</p></div>
+<div><h3>복귀 제안은 대화별로</h3><p>기본은 7일이에요. <strong>분량과 알림</strong>에서 이 대화의 시점과 분량을 조절하거나 제안을 끄세요. 지난 이야기는 기기에 있는 기록으로 시작하고, <strong>보조 모델로 1회 요약</strong>은 직접 선택할 때 요청해요.</p></div></div>
+</div></section>
+<section id="proof"><div class="wrap split">
+<div><div class="kicker">06　/　답변 교정</div><h2>표를 받겠다고<br>한 적은 없는데요.</h2>
+<p>“나는 고개를 끄덕이며 표를 받았다.”</p>
+<p>이렇게 AI가 내 행동을 대신 정해 버렸다면 <strong>이번만 검사</strong>를 눌러 보세요. 원문과 제안을 나란히 검토하고, 쓸 부분만 적용하거나 직접 고칠 수 있어요.</p>
+<p>이름, 반복, 역할 사칭, 설정과 말투 등 필요한 항목을 골라요. “내가 대답하기 전에 수락 여부를 정하지 않기” 같은 개인 기준과 위키의 근거도 추가할 수 있어요.</p>
+<details><summary>자동으로 바뀔 수 있는 부분</summary><p>직접 허용한 고정 표기, 연속된 동일 지문, 선택지 번호 중 검증을 통과한 부분만 자동으로 바꿔요. 역할 사칭, 설정과 말투는 직접 확인해요. 자동 교정은 표시 전 최대 8초 기다려요. 검사 기록에서 원문을 복원할 수 있어요. 복원 정보도 함께 지워지므로 기록을 지우기 전에 확인해 주세요.</p></details>
+</div>
+<figure ><a href="screens/repair.png" class="device" aria-label="내 행동을 대신 쓴 한 구절의 교정 제안 원본 보기"><img src="screens/repair.png" alt="내 행동을 대신 쓴 한 구절의 교정 제안" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>예시 응답을 넣어 비교한 교정 화면</figcaption></figure>
+</div></section>
+<section id="move" class="white"><div class="wrap split reverse">
+<div><div class="kicker">07　/　원클릭 이사</div><h2>대화 하나만 골라서<br>기존 캐릭터에 연결해요.</h2>
+<p>사용하던 앱이나 서버를 종료한 뒤 <strong>설정 → 데이터와 기기 → 원클릭 이사</strong>를 여세요. 첫 실행에서는 <strong>기존 대화 가져오기</strong>로 시작할 수 있어요.</p>
+<div class="stack"><article><h3>PC 설치판에서 이 기기 검색</h3><p>RisuAI, Haejeok, RisuNest의 알려진 저장 위치를 찾아요. 지원하는 저장 폴더나 서버의 save 폴더는 직접 고를 수도 있어요.</p></article><article><h3>필요한 것만 골라 담기</h3><p>캐릭터, 대화, 페르소나, 로어북, 모듈, 프롬프트, 테마 중에서 골라요. 빠진 그림과 중복을 살피고, 이 PC나 브라우저 또는 연결한 서버 중 어디에 저장할지 확인하세요.</p></article><article><h3>가져온 대화부터 열어 보기</h3><p>잘못 가져왔다면 이사 기록에서 되돌릴 항목을 확인하세요. 그 뒤에 고친 대화와 여기에 필요한 캐릭터는 남아요.</p></article></div>
+<p class="note">웹과 휴대폰은 다른 앱이나 사이트의 비공개 저장소를 직접 볼 수 없어요. 접근 가능한 폴더나 백업을 선택하세요. RisuTanium 전용 형식은 감지만 해요. API 키와 로그인, 스크립트 실행 권한은 복사하지 않아요. <a href="https://github.com/skylight0331/RisuPost/blob/v2.0.0/docs/ko/story-tools.md#원클릭-이사">원본별 지원 범위</a></p>
+</div>
+<div class="twin"><figure ><a href="screens/scope.png" class="device" aria-label="한서윤과 대화 한 개 골라 담기 원본 보기"><img src="screens/scope.png" alt="한서윤과 대화 한 개 골라 담기" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>자료 선택</figcaption></figure><figure ><a href="screens/imported.png" class="device" aria-label="저장한 대화 확인 후 이사 완료 원본 보기"><img src="screens/imported.png" alt="저장한 대화 확인 후 이사 완료" width="390" height="844" decoding="async" loading="lazy" class=""></a><figcaption>저장 확인과 되돌리기</figcaption></figure></div>
+</div></section>
+<section id="settings"><div class="wrap">
+<div class="only"><div class="kicker">08　/　설정과 화면</div><h2>예전 설정이 더 편할 때도 있으니까요.</h2>
+<p>설정을 다섯 그룹으로 정리했어요. 자주 여는 페이지를 고정하고, 최근에 본 항목과 검색으로 필요한 설정을 바로 찾으세요.</p></div>
+<div class="wide"><figure ><a href="screens/settings.png" class="wide-link" aria-label="설정 홈의 검색과 예전 레이아웃으로 돌아가기 버튼 원본 보기"><img src="screens/settings.png" alt="설정 홈의 검색과 예전 레이아웃으로 돌아가기 버튼" width="1416" height="800" decoding="async" loading="lazy" class=""></a><figcaption>목록 맨 위에서 레이아웃을 바꿀 수 있어요.</figcaption></figure></div>
+<div class="two" style="margin-top:35px"><div><h3>예전 레이아웃으로 돌아가기</h3><p>설정 목록 맨 위에 버튼이 있어요. 휴대폰에서 항목을 보고 있다면 한 번 뒤로 가세요. 같은 자리에서 새 설정으로 전환할 수 있어요. 레이아웃은 기기별로 기억하고 채팅과 테마는 유지해요.</p></div><div><h3>위로 밀리던 화면 수정</h3><p>New UI에서 입력칸 등으로 포커스가 이동할 때 앱 화면 전체가 위로 올라가고 맨 아래에 빈 띠가 생기던 문제를 고쳤어요.</p></div></div></div></section>
+<section class="room"><div class="wrap two">
+<div><h3>모델 호출과 비용</h3><p>위키 자동 정리와 새 답변 자동 검사는 처음에 꺼져 있어요. 이 기기에서 이 채팅에만 허용하면 하루 한도 안에서 동작해요. 보조 모델과 그림 생성은 관련 내용을 선택한 제공자에게 전송하며 비용이 들 수 있어요. 수동 요청과 그림은 자동 한도와 별개예요.</p>
+<details><summary>자동 요청은 언제, 몇 번까지 보내나요?</summary><p>위키는 새로 다 읽고 확정한 본문 8개마다 하루 최대 1~3회, 자동 검사는 새 AI 답변마다 최대 한 번씩 하루 1~10회로 정해요. 두 기능의 합산 한도는 채팅마다 하루 1~10회예요. 개별 한도와 합계 중 먼저 찬 쪽에서 멈춰요. 이미 보낸 요청은 중지해도 비용이 들 수 있어요.</p></details></div>
+<div><h3>기기를 바꾸기 전에</h3><p>읽기 위치·책갈피, 위키, 교정 기록, 만화 편집 정보는 기본적으로 이 기기에 저장돼요. <strong>이 채팅의 위치와 책갈피 공유</strong>를 켜거나 <strong>위키 → 관리 → 사본 저장</strong>으로 기록을 채팅에 넣어 두세요. 채팅을 동기화하거나 백업하면 함께 이동해요. 웹툰과 망가 완성본은 따로 내보내세요.</p><p><a href="https://github.com/skylight0331/RisuPost/blob/v2.0.0/docs/ko/story-tools.md">도구별 설정과 사용법 →</a></p></div>
+</div></section></main>
+<footer class="foot" id="install"><div class="wrap">
+<div class="kicker">RISUPOST　/　2.0.0</div><h2>읽던 자리에서 이어 가세요.</h2>
+<p><strong>업데이트 전에는 전체 백업을 만들어 주세요.</strong> 1.6.x에서 바로 올린다면 필요한 PostMemory 카드도 미리 내보내세요. 카드 관리 기능은 1.7.0부터 빠졌어요.</p>
+<div class="actions"><a href="https://github.com/skylight0331/RisuPost/releases/tag/v2.0.0" class="action main">2.0.0 받기 <span aria-hidden="true">↗</span></a><a href="https://skylight0331.github.io/RisuPost/app/" class="action">웹에서 시작</a></div>
+<div class="two"><div><h3>설치 앱</h3>
+<p><a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_windows_x64-setup.exe">Windows x64</a> · <a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_android_arm64.apk">Android 휴대폰 ARM64</a></p>
+<p>0.7.0 이상은 설정 → 앱 → 지금 확인에서 업데이트하세요. Android는 7.0 이상과 최신 System WebView가 필요해요. x86_64 APK는 에뮬레이터용이에요.</p>
+<p><a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_macos_universal.dmg">macOS 15 이상</a> · <a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_linux_x86_64.AppImage">Linux AppImage</a> · <a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_linux_amd64.deb">Debian</a> · <a href="https://github.com/skylight0331/RisuPost/blob/v2.0.0/ios/README.md">iPhone과 iPad</a></p>
+<small>macOS 공용 DMG는 Apple 공증을 받지 않았어요. iOS와 iPadOS 18 이상용 IPA는 개인 서명이 필요한 실험판이에요.</small></div>
+<div><h3>브라우저와 개인 웹 서버</h3>
+<p>브라우저 단독판은 이 기기 저장 및 백업에서 .risuweb 백업을 받은 뒤 <strong>저장 후 업데이트</strong>를 누르세요.</p>
+<p>개인 웹 서버는 종료 후 같은 패키지의 실행 파일과 dist.zip을 함께 교체하세요. dist.zip은 풀지 않아요.</p>
+<p><a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_web_windows_x64.zip">Windows x64 서버</a> · <a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_web_linux_x64.tar.gz">Linux x64</a> · <a href="https://github.com/skylight0331/RisuPost/releases/download/v2.0.0/RisuPost_2.0.0_web_linux_arm64.tar.gz">Linux ARM64</a></p><small><a href="https://github.com/skylight0331/RisuPost/blob/v2.0.0/docs/ko/web.md">웹 단독판과 개인 서버 안내</a></small></div></div>
+<div class="endline"><div><a href="https://github.com/skylight0331/RisuPost">저장소</a><a href="https://github.com/skylight0331/RisuPost/compare/v1.7.1...v2.0.0">전체 변경 내역</a><a href="https://skylight0331.github.io/RisuPost/patch-notes/1.7.1/">이전 패치노트</a></div><a href="#start">맨 위로 ↑</a></div>
+</div></footer>
+</body></html>
