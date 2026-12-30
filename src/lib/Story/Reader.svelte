@@ -28,17 +28,21 @@
     } from 'src/ts/story/pagination'
     import { loadLocalFont, lowContrast } from 'src/ts/story/font'
     import { inlineIllustrations, type Illustration } from 'src/ts/postTools/illustrations'
-    import { anchor, locate, type Anchor } from 'src/ts/story/passages'
+    import { anchor, locate, linesForTurns, type Anchor } from 'src/ts/story/passages'
     import { inChat, openMode, storyBack } from 'src/ts/story/navigation'
-    import type { Desk } from 'src/ts/story/desk'
+    import type { ReaderDesk } from 'src/ts/story/desk'
     import StageImage from './StageImage.svelte'
     import BookLooks from './BookLooks.svelte'
     import ArtImage from '../PostTools/ArtImage.svelte'
 
-    let { desk }: { desk: Desk } = $props()
+    let { desk }: { desk: ReaderDesk } = $props()
     const ko = $derived(desk.ko)
     const t = (a: string, b: string) => (ko ? a : b)
     const lines = $derived(desk.lines)
+    const pos = $derived(desk.chapterPos)
+    const chapter = $derived(desk.chapters[pos])
+    const nextChapter = $derived(desk.chapters[pos + 1])
+    const episode = (n: number) => ko ? `제 `{n}화` : `Episode `{n}`
     const chat = $derived(desk.chat)
     const shelf = $derived(desk.shelf)
     const look = $derived(shelf.data.custom ?? $prefs.reader)
@@ -58,10 +62,8 @@
     let fontError = $state(false)
     let fontTick = $state(0)
     let index = $state(untrack(() => desk.focus))
-    let offset = $state(
-        untrack(() => desk.page.spot?.offset ?? (desk.page.at == null ? shelf.mark.cursor?.offset : 0) ?? 0)
-    )
-    let temporary = $state.raw<Anchor>()
+    let offset = $state(untrack(() => desk.focusOffset))
+    let temporary = $state.raw<Anchor>(untrack(() => desk.returnSpot))
     let cap = $state.raw<{ index: number; offset: number }>()
     let initialized = false
     let notice = $state(untrack(() => desk.missing))
@@ -119,37 +121,38 @@
     const bookmarked = $derived(shelf.mark.bookmarks?.some((b) => locate(lines, b.spot) === index))
     const toc = $derived.by(() => {
         if (overlay !== 'toc') return []
-        const entries: { i: number; name: string; spot: Anchor }[] = []
+        const entries: { pos: number; label: string; spot?: Anchor }[] = []
+        const value = query.trim().toLocaleLowerCase()
+        const bookmarks = new Map<string, number>()
+        for (const [j, ch] of desk.chapters.entries()) {
+            const turns = look.hideUserTurns ? ch.charTurns : ch.turns
+            if (listTab === 'books') {
+                for (const at of turns) bookmarks.set(chat.message[at].chatId, j)
+            } else if (!value) {
+                entries.push({ pos: j, label: ch.lastAt <= desk.end ? ch.leadSpeaker : t('읽지 않은 곳', 'Unread') })
+            } else {
+                // Search only on demand. Never evaluate CBS for search or expose unread text.
+                const read = turns.filter(at => at <= desk.end)
+                for (const p of linesForTurns(chat, { user: '', char: '' }, read)) {
+                    const hit = p.text.toLocaleLowerCase().indexOf(value)
+                    if (hit >= 0) entries.push({ pos: j, spot: anchor(p, hit), label: p.text.slice(Math.max(0, hit - 20), hit + 54) })
+                }
+            }
+        }
         if (listTab === 'books') {
             for (const b of shelf.mark.bookmarks ?? []) {
-                const i = locate(lines, b.spot)
-                if (i >= 0)
-                    entries.push({
-                        i,
-                        spot: b.spot,
-                        name:
-                            lines[i].at <= desk.end ? b.name || lines[i].text.slice(0, 72) : t('읽지 않은 곳', 'Unread')
-                    })
-            }
-        } else {
-            const value = query.trim().toLocaleLowerCase()
-            for (let i = 0; i < lines.length; i++) {
-                const p = lines[i]
-                if (p.at > desk.end) {
-                    if (!value) entries.push({ i, spot: anchor(p), name: t('여기부터 읽지 않음', 'Unread from here') })
-                    break
-                }
-                const found = p.text.toLocaleLowerCase().indexOf(value)
-                if (value ? found < 0 : p.at === lines[i - 1]?.at) continue
-                entries.push({
-                    i,
-                    spot: anchor(p, Math.max(found, 0)),
-                    name: p.speaker + ' · ' + p.text.slice(Math.max(0, found - 20), Math.max(0, found) + 54)
-                })
+                const j = bookmarks.get(b.spot.id)
+                if (j == null) continue
+                const read = desk.chapters[j].lastAt <= desk.end
+                entries.push({ pos: j, spot: b.spot, label: read ? b.name || t('책갈피', 'Bookmark') : t('읽지 않은 곳', 'Unread') })
             }
         }
         return entries
     })
+    function jump(j: number, spot?: Anchor) {
+        if (pos === j) moveTo(spot ?? anchor(lines[0]), true)
+        else desk.openChapter(j, { spot, returnSpot: temporary ?? anchor(part, offset) })
+    }
     function setOverlay(panel: typeof overlay) {
         if (panel === 'look' && overlay !== 'look') {
             const tail = shown.at(-1)?.at(-1)
@@ -166,6 +169,11 @@
     function moveTo(spot: Anchor, remember = false) {
         const i = locate(lines, spot)
         if (i < 0) {
+            const j = desk.chapters.findIndex(ch => ch.turns.some(at => chat.message[at].chatId === spot.id))
+            if (j >= 0 && j !== pos) {
+                desk.openChapter(j, { spot })
+                return
+            }
             notice = true
             return
         }
@@ -187,13 +195,22 @@
     }
     function turn(direction: number) {
         if (!pages.length || isBusy || turning || overlay) return
+        if (direction < 0 && !ending && !current && pos > 0) {
+            desk.openChapter(pos - 1, { fromEnd: true })
+            return
+        }
         if (ending) {
             if (direction < 0) ending = false
+            else if (nextChapter) desk.openChapter(pos + 1)
             return
         }
         const page = direction < 0 ? spreadStart(current - 1, two) : nextPage
         if (direction > 0) markPages()
         if (page >= pages.length) {
+            if (slots.end && nextChapter) {
+                desk.openChapter(pos + 1)
+                return
+            }
             ending = !slots.end
             tools = true
             return
@@ -356,7 +373,7 @@
             ending = false
             pages = book
             if (!all[old]) index = Math.max(0, all.length - 1)
-            current = spreadStart(pageFor(book, index, offset), spread)
+            current = spreadStart(!initialized && desk.fromEnd ? book.length - 1 : pageFor(book, index, offset), spread)
             pending = false
             if (!initialized) {
                 initialized = true
@@ -403,7 +420,7 @@
                     >{desk.page.back ? t('돌아가기', 'Back') : t('채팅으로', 'Chat')}</span
                 ></button
             >
-            <h2>{desk.chat.name || desk.char.name}</h2>
+            <h2>{episode(chapter.number)} · {desk.chat.name || desk.char.name}</h2>
             <div>
                 <button
                     class="hidden-tight"
@@ -476,6 +493,7 @@
                     {/if}
                     <strong>{desk.char.name}</strong>
                     <small>{desk.chat.name}</small>
+                    <strong>{episode(chapter.number)}</strong>
                 </div>
             {/if}
             {#each ending ? [] : shown as sheet, n}
@@ -527,11 +545,16 @@
             {#if ending || slots.end}
                 <div class="page last">
                     <strong>{t('(마지막 페이지)', '(Last page)')}</strong>
-                    <button onclick={() => moveTo(anchor(lines[0]), true)}>
+                    {#if nextChapter}
+                        <button class="st-primary" onclick={() => turn(1)}>
+                            {t('다음 화', 'Next')} · {episode(nextChapter.number)} <ChevronRightIcon size={16} />
+                        </button>
+                    {/if}
+                    <button onclick={() => jump(0)}>
                         <BookOpenIcon size={16} />{t('처음부터 다시 읽기', 'Read again')}
                     </button>
                     <button onclick={() => shelf.confirm(lines.at(-1).at)}>
-                        {t('마지막까지 읽음', 'Mark all read')}
+                        {t('이 화까지 읽음', 'Mark through this chapter')}
                     </button>
                     <button class="st-primary" onclick={() => { if (!ending) markPages(); void inChat('focus') }}>
                         <MessageCircleIcon size={16} />{t('채팅에서 답하기', 'Reply in chat')}
@@ -550,7 +573,7 @@
             >
         {/if}
         <footer>
-            <button aria-label={t('이전 쪽', 'Previous page')} disabled={(!current && !ending) || isBusy} onclick={() => turn(-1)}
+            <button aria-label={t('이전 쪽', 'Previous page')} disabled={(!current && !ending && !pos) || isBusy} onclick={() => turn(-1)}
                 ><ChevronLeftIcon size={18} />{t('이전', 'Previous')}</button
             >
             <button
@@ -560,7 +583,9 @@
             >
                 {#if look.progress}{current + 1}{shown.length > 1 ? '–' + (current + 2) : ''} / {pages.length}{:else}•••{/if}
             </button>
-            {#if ending || slots.end}
+            {#if (ending || slots.end) && nextChapter}
+                <button onclick={() => turn(1)}>{t('다음 화', 'Next episode')}<ChevronRightIcon size={16} /></button>
+            {:else if ending || slots.end}
                 <button onclick={() => { if (!ending) markPages(); void inChat('focus') }}>
                     <MessageCircleIcon size={16} />{t('채팅으로', 'Chat')}
                 </button>
@@ -633,10 +658,10 @@
                         {#each toc as row}
                             <button
                                 class="chapter"
-                                class:selected={row.i === index}
-                                onclick={() => moveTo(row.spot, true)}
+                                class:selected={row.pos === pos}
+                                onclick={() => jump(row.pos, row.spot)}
                             >
-                                <small>#{lines[row.i].at + 1}</small><span>{row.name}</span>
+                                <small>{episode(desk.chapters[row.pos].number)}</small><span>{row.label}</span>
                             </button>
                         {:else}
                             <p class="st-muted">{t('아직 표시할 대목이 없어요.', 'Nothing to show yet.')}</p>

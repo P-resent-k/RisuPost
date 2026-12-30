@@ -38,6 +38,7 @@ export type ReaderLook = {
     swipe: boolean
     reduced: boolean
     names: 'change' | 'always' | 'never'
+    hideUserTurns?: boolean
     images: boolean
     progress: boolean
     imageSize?: 'small' | 'fit'
@@ -64,6 +65,7 @@ const base: ReaderLook = {
     swipe: true,
     reduced: false,
     names: 'change',
+    hideUserTurns: false,
     images: true,
     progress: true
 }
@@ -90,6 +92,7 @@ export function sameLook(a: ReaderLook, b: ReaderLook) {
     return (Object.keys({ ...base, ...a, ...b }) as (keyof ReaderLook)[]).every((k) => {
         if (k === 'taps') return a.taps.join() === b.taps.join()
         if (k === 'vertical') return !!a.vertical === !!b.vertical
+        if (k === 'hideUserTurns') return !!a.hideUserTurns === !!b.hideUserTurns
         if (k === 'imageSize') return (a.imageSize ?? 'fit') === (b.imageSize ?? 'fit')
         return a[k] === b[k]
     })
