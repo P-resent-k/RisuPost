@@ -42,7 +42,7 @@
     const pos = $derived(desk.chapterPos)
     const chapter = $derived(desk.chapters[pos])
     const nextChapter = $derived(desk.chapters[pos + 1])
-    const episode = (n: number) => ko ? `제 `{n}화` : `Episode `{n}`
+    const episode = (n: number) => ko ? '제 ' + n + '화' : 'Episode ' + n
     const chat = $derived(desk.chat)
     const shelf = $derived(desk.shelf)
     const look = $derived(shelf.data.custom ?? $prefs.reader)
