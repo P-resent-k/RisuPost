@@ -53,3 +53,34 @@ it('reserves the first left page and uses only an unoccupied right page for the 
         }
     }
 })
+
+it('places inline spoiler chip slots without disturbing text offsets or pageFor lookups', async () => {
+    const items = [
+        { text: 'First paragraph.', speaker: 'A', spoilers: [{ id: 's1', title: 'Secret', text: 'Hidden text' }] },
+        { text: 'Second paragraph.', speaker: 'A' },
+    ] as Passage[]
+    const result = await layoutBook(
+        items,
+        look,
+        {
+            capacity: 200,
+            line: 20,
+            label: 26,
+            gap: 18,
+            picture: () => 0,
+            spoilers: (i) => (items[i].spoilers?.length ? [44] : []),
+            extent: () => 20,
+        },
+        ctl.signal
+    )
+    const spoilerFrags = result.flat().filter((f) => f.spoiler)
+    expect(spoilerFrags).toHaveLength(1)
+    expect(spoilerFrags[0]).toMatchObject({ index: 0, spoiler: 44, spoilerIndex: 0 })
+    expect(pageFor(result, 0, 0)).toBe(0)
+    expect(pageFor(result, 1, 0)).toBe(0)
+})
+
+it('restores a card-only location without treating it as prose', () => {
+    const first = { index: 0, start: 0, end: 10, speaker: true }
+    expect(pageFor([[first], [{ ...first, index: 1, timeSkip: 100 }]], 1)).toBe(1)
+})

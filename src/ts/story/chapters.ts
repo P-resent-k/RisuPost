@@ -30,7 +30,7 @@ export function splitChapters(
     names: { user: string; char: string; members?: ReadonlyMap<string, string> },
     end = Infinity
 ): StoryChapter[] {
-    const turns = visibleTurns(chat, end)
+    const turns = visibleTurns(chat, end, true)
     if (!turns.length) return []
 
     const rawGroups: { turns: number[]; userTurns: number[]; charTurns: number[] }[] = []

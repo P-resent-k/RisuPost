@@ -1,3 +1,4 @@
+import type { ReaderArt } from './inlayArt'
 import type { character, Chat } from '../storage/databaseTypes'
 import type { Shelf } from './library.svelte'
 import type { StoryChapter } from './chapters'
@@ -17,6 +18,8 @@ export type Desk = {
 }
 
 export type ReaderDesk = Desk & {
+    inlays: Map<string, ReaderArt>
+    statsHtml: string
     chapters: StoryChapter[]
     chapterPos: number
     focusOffset: number

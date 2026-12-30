@@ -27,7 +27,10 @@
         type Fragment
     } from 'src/ts/story/pagination'
     import { loadLocalFont, lowContrast } from 'src/ts/story/font'
-    import { inlineIllustrations, type Illustration } from 'src/ts/postTools/illustrations'
+    import StatsShadowView from './StatsShadowView.svelte'
+    import type { ReaderArt } from 'src/ts/story/inlayArt'
+    import type { StorySpoilerRef } from 'src/ts/story/passages'
+    import { inlineIllustrations } from 'src/ts/postTools/illustrations'
     import { anchor, locate, linesForTurns, type Anchor } from 'src/ts/story/passages'
     import { inChat, openMode, storyBack } from 'src/ts/story/navigation'
     import type { ReaderDesk } from 'src/ts/story/desk'
@@ -53,10 +56,11 @@
     let meter = $state<HTMLElement>(),
         frame = $state<HTMLElement>()
     let tools = $state(true)
-    let overlay = $state<'look' | 'toc' | 'more' | 'image' | ''>('')
+    let overlay = $state<'look' | 'toc' | 'more' | 'image' | 'spoiler' | ''>('')
     let query = $state('')
     let listTab = $state<'toc' | 'books'>('toc')
-    let image = $state.raw<Illustration>()
+    let image = $state.raw<ReaderArt>()
+    let spoiler = $state.raw<StorySpoilerRef>()
     let low = $state(false)
     let pending = $state(true)
     let fontError = $state(false)
@@ -95,24 +99,35 @@
                 : 'system-ui,sans-serif'
     )
     const art = $derived.by(() => {
-        const map = new Map<number, Illustration>()
-        if (!look.images || DBState.db.hideAllImages || !chat.postArt?.items?.length) return map
-        let current = -1,
-            items: Illustration[] = []
-        for (let i = 0; i < lines.length; i++) {
-            const p = lines[i]
-            if (current !== p.at) {
-                current = p.at
-                items = inlineIllustrations(chat, chat.message[p.at])
+        const map = new Map<number, ReaderArt[]>()
+        if (!look.images || DBState.db.hideAllImages) return map
+        for (let start = 0; start < lines.length;) {
+            const at = lines[start].at
+            let end = start
+            while (lines[end + 1]?.at === at) end++
+            const seen = new Set<string>()
+            const add = (i: number, item?: ReaderArt) => {
+                if (!item || seen.has(item.ref)) return
+                seen.add(item.ref)
+                map.set(i, [...(map.get(i) ?? []), item])
             }
-            const item = items.find(
-                (it) => it.paragraph === p.paragraph || (!it.paragraph && lines[i + 1]?.at !== p.at)
-            )
-            if (item) map.set(i, item)
+            for (const item of inlineIllustrations(chat, chat.message[at])) {
+                const slot = item.paragraph
+                    ? lines.slice(start, end + 1).findIndex(p => p.sourceParagraph === item.paragraph)
+                    : -1
+                add(slot < 0 ? end : start + slot, item)
+            }
+            for (let i = start; i <= end; i++) {
+                for (const ref of lines[i].images ?? []) add(i, desk.inlays.get(ref.id))
+            }
+            start = end + 1
         }
         return map
     })
     const part = $derived(lines[index] ?? lines[0])
+    // ParagraphTools addresses the original, not the rendered paragraph ordinal.
+    const sourceSpot = $derived(part.sourceParagraph == null ? undefined
+        : { ...anchor(part, offset), paragraph: part.sourceParagraph })
     const slots = $derived(spreadSlots(current, pages.length, two))
     const shown = $derived(pages.slice(current, current + slots.length))
     let ending = $state(false)
@@ -134,6 +149,7 @@
                 // Search only on demand. Never evaluate CBS for search or expose unread text.
                 const read = turns.filter(at => at <= desk.end)
                 for (const p of linesForTurns(chat, { user: '', char: '' }, read)) {
+                    if (/@(?:Hidden|히든|숨겨진)|<(?:stats|status|lb-)|\[LBDATA START\]/i.test(chat.message[p.at].data)) continue
                     const hit = p.text.toLocaleLowerCase().indexOf(value)
                     if (hit >= 0) entries.push({ pos: j, spot: anchor(p, hit), label: p.text.slice(Math.max(0, hit - 20), hit + 54) })
                 }
@@ -189,7 +205,10 @@
         shelf.read(
             shown.flat().flatMap((f) => {
                 const p = lines[f.index]
-                return !p || f.picture ? [] : [{ p, start: f.start, end: f.end, last: lines[f.index + 1]?.at !== p.at }]
+                if (!p || f.picture || f.spoiler || f.timeSkip) return []
+                let next = f.index + 1
+                while (lines[next]?.at === p.at && !lines[next].text) next++
+                return [{ p, start: f.start, end: f.end, last: lines[next]?.at !== p.at }]
             })
         )
     }
@@ -235,8 +254,11 @@
     function openFragment(f: Fragment) {
         index = f.index
         offset = f.start
-        if (f.picture) {
-            image = art.get(index)
+        if (f.spoiler) {
+            spoiler = lines[index].spoilers[f.spoilerIndex]
+            setOverlay('spoiler')
+        } else if (f.picture) {
+            image = art.get(index)?.[f.pictureIndex ?? 0]
             setOverlay('image')
         } else setOverlay('more')
     }
@@ -247,7 +269,7 @@
         }
         if (window.getSelection()?.toString() || overlay || e.defaultPrevented) return
         const target = e.target as HTMLElement
-        if (target.closest('button,a,input,select')) return
+        if (target.closest('button,a,input,select,.time-skip,.status')) return
         const rect = frame.getBoundingClientRect()
         const what = tapAt(look, (e.clientX - rect.left) / rect.width)
         if (!what) return
@@ -256,7 +278,7 @@
     }
     function start(e: PointerEvent) {
         skipClick = false
-        if (!e.isPrimary || e.button !== 0) {
+        if ((e.target as Element).closest('.status,.time-skip') || !e.isPrimary || e.button !== 0) {
             pointer = undefined
             return
         }
@@ -353,18 +375,14 @@
                     label: 29,
                     gap: style.gap * style.size,
                     extent: measure,
-                    picture: (i) => {
-                        const pic = pictures.get(i)
-                        return pic
-                            ? Math.floor(
-                                  Math.min(
-                                      (verticalText ? w : h) * 0.54,
-                                      (verticalText ? (h * pic.width) / pic.height : (w * pic.height) / pic.width) *
-                                          (style.imageSize === 'small' ? 0.5 : 1)
-                                  )
-                              )
-                            : 0
-                    }
+                    picture: () => 0,
+                    pictures: (i) => (pictures.get(i) ?? []).map(pic => Math.floor(Math.min(
+                        (verticalText ? w : h) * 0.54,
+                        (verticalText ? h * pic.width / pic.height : w * pic.height / pic.width)
+                            * (style.imageSize === 'small' ? 0.5 : 1)
+                    ))),
+                    spoilers: (i) => all[i].spoilers?.map(() => 44) ?? [],
+                    timeSkips: (i) => all[i].timeSkips?.map(() => Math.min(420, (verticalText ? w : h) * 0.8)) ?? []
                 },
                 ctl.signal
             )
@@ -501,8 +519,22 @@
                     {#each sheet as f}
                         {@const p = lines[f.index]}
                         {#if p && (!cap || f.index < cap.index || (f.index === cap.index && f.start < cap.offset))}
-                            {#if f.picture && art.get(f.index)}
-                                {@const pic = art.get(f.index)}
+                            {#if f.spoiler}
+                                <button class="spoiler-chip" onclick={() => openFragment(f)}>
+                                    {t('스포일러', 'Spoiler')} · {p.spoilers[f.spoilerIndex].title}
+                                </button>
+                            {:else if f.timeSkip}
+                                {@const card = p.timeSkips[f.timeSkipIndex]}
+                                <section class="time-skip" style:block-size={f.timeSkip + 'px'}>
+                                    <small>{card.eyebrow} {card.badge ?? ''}</small>
+                                    {#if card.title}<h3>{card.title}</h3>{/if}
+                                    {#each card.sections as section}
+                                        {#if section.heading}<h4>{section.heading}</h4>{/if}
+                                        {#each section.items as item}<p>{item}</p>{/each}
+                                    {/each}
+                                </section>
+                            {:else if f.picture && art.get(f.index)?.[f.pictureIndex]}
+                                {@const pic = art.get(f.index)[f.pictureIndex]}
                                 <button
                                     class="picture"
                                     style:inline-size={Math.min(vertical ? capacity : textWidth, f.picture * (vertical ? pic.height / pic.width : pic.width / pic.height)) + 'px'}
@@ -510,7 +542,7 @@
                                     onclick={() => openFragment(f)}
                                     aria-label={t('삽화 크게 보기', 'Expand illustration')}
                                 >
-                                    <ArtImage item={art.get(f.index)} {ko} />
+                                    <ArtImage item={pic} {ko} />
                                 </button>
                             {:else if !f.picture}
                                 <section
@@ -545,6 +577,11 @@
             {#if ending || slots.end}
                 <div class="page last">
                     <strong>{t('(마지막 페이지)', '(Last page)')}</strong>
+                    {#if desk.statsHtml && (look.showStatsOnEnd ?? true)}
+                        <section class="status" aria-label={t('현재 상태', 'Status')}>
+                            <StatsShadowView html={desk.statsHtml} />
+                        </section>
+                    {/if}
                     {#if nextChapter}
                         <button class="st-primary" onclick={() => turn(1)}>
                             {t('다음 화', 'Next')} · {episode(nextChapter.number)} <ChevronRightIcon size={16} />
@@ -601,10 +638,10 @@
     </div>
     {#if overlay}
         <button class="veil" aria-label={t('닫기', 'Close')} onclick={() => setOverlay('')}></button>
-        <aside class:big={overlay === 'image'}>
+        <aside class:big={overlay === 'image'} class:spoiler={overlay === 'spoiler'}>
             <header>
                 <h3>
-                    {overlay === 'toc'
+                    {overlay === 'spoiler' ? spoiler.title : overlay === 'toc'
                         ? t('목차와 책갈피', 'Contents & bookmarks')
                         : overlay === 'look'
                           ? t('읽기 모양', 'Reading preferences')
@@ -667,6 +704,8 @@
                             <p class="st-muted">{t('아직 표시할 대목이 없어요.', 'Nothing to show yet.')}</p>
                         {/each}
                     </div>
+                {:else if overlay === 'spoiler' && spoiler}
+                    <p class="prose-line">{spoiler.text}</p>
                 {:else if overlay === 'image' && image}
                     <ArtImage item={image} {ko} />
                 {:else}
@@ -677,11 +716,11 @@
                                     ? t('책갈피 지우기', 'Remove bookmark')
                                     : t('책갈피 추가', 'Add bookmark')}</button
                             >
-                            <button onclick={() => inChat('show', { spot: anchor(part, offset) })}
+                            <button onclick={() => inChat('show', { at: part.at, spot: sourceSpot })}
                                 >{t('이 문장을 채팅에서 보기', 'Show in chat')}</button
                             >
-                            {#if part.role === 'char'}
-                                <button onclick={() => inChat('edit', { spot: anchor(part, offset) })}
+                            {#if part.role === 'char' && part.sourceParagraph != null}
+                                <button onclick={() => inChat('edit', { spot: sourceSpot })}
                                     ><PencilIcon size={16} />{t(
                                         '채팅에서 이 문단 수정',
                                         'Edit paragraph in chat'
@@ -690,7 +729,7 @@
                             {/if}
                             <button
                                 onclick={() =>
-                                    openMode({ mode: 'vn', spot: anchor(part, offset) }, anchor(part, offset))}
+                                    openMode({ mode: 'vn', at: part.at, spot: sourceSpot, paragraph: part.sourceParagraph }, anchor(part, offset))}
                                 ><ClapperboardIcon size={16} />{t(
                                     '이 장면부터 비주얼노벨',
                                     'Open in visual novel'
@@ -941,6 +980,34 @@
     .reduced aside, .reduced .skeleton::after { animation: none; }
     @media (prefers-reduced-motion: reduce) {
         .reader aside, .reader .skeleton::after { animation: none; }
+    }
+    .reader .spoiler-chip {
+        max-width: 100%;
+        height: 44px;
+        border-radius: 22px;
+        overflow: hidden;
+        color: var(--accent);
+    }
+    .time-skip {
+        overflow: auto;
+        padding: 1.2em;
+        border-block: 1px solid var(--accent);
+        font: var(--size)/var(--leading) var(--type);
+        background: var(--st-raise);
+        overflow-wrap: anywhere;
+    }
+    .time-skip small { color: var(--accent); letter-spacing: .12em; }
+    .time-skip h3, .time-skip h4 { color: var(--accent); margin-block: .6em; font-weight: bold; }
+    .time-skip p { margin-block: .3em; }
+    .status { width: 100%; overflow: auto; flex: none; max-height: 60%; contain: content; }
+    aside.spoiler {
+        animation: none;
+        inset: 0;
+        margin: auto;
+        width: min(92vw, 580px);
+        height: fit-content;
+        max-height: 80dvh;
+        border-radius: 14px;
     }
     .reader .picture {
         display: block;

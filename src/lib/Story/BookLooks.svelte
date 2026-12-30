@@ -290,6 +290,13 @@
             onchange={(e) => update({ hideUserTurns: e.currentTarget.checked })}
         /></label
     >
+    <label
+        >{t('끝 페이지에 상태창 표시', 'Show status panel on last page')}<input
+            type="checkbox"
+            checked={look.showStatsOnEnd ?? true}
+            onchange={(e) => update({ showStatsOnEnd: e.currentTarget.checked })}
+        /></label
+    >
     <details>
         <summary>{t('글과 삽화', 'Text & pictures')}</summary>
         <div class="st-stack">
